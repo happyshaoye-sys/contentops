@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>内容运营中台 · 执行端</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header class="head">
+    <div>
+      <h1>集团店执行端</h1>
+      <p id="status-text">连接中…</p>
+    </div>
+    <span class="dot" id="status-dot"></span>
+  </header>
+
+  <section class="card">
+    <h2>连接与店铺</h2>
+    <label>中台地址<input id="server" type="text" spellcheck="false"></label>
+    <label>执行店铺标识<input id="shop" type="text" spellcheck="false" placeholder="例如 basichouse_jituan"></label>
+    <div class="row">
+      <label class="check"><input id="auto-run" type="checkbox">自动领取任务</label>
+      <label class="check"><input id="auto-submit" type="checkbox">页面自动提交</label>
+    </div>
+    <button class="primary" id="save">保存设置</button>
+    <p class="hint">关闭「页面自动提交」时，执行端只上传成片并填写文案，发布按钮留给运营在页面上确认。</p>
+  </section>
+
+  <section class="card">
+    <h2>动作</h2>
+    <div class="grid">
+      <button id="ping">检测连接</button>
+      <button id="poll">领取并执行一次</button>
+      <button id="collect">采集当前商品素材</button>
+      <button id="identify">读取店铺身份</button>
+    </div>
+    <p id="identity" class="hint"></p>
+  </section>
+
+  <section class="card">
+    <h2>执行日志</h2>
+    <ul id="log" class="log"></ul>
+  </section>
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>

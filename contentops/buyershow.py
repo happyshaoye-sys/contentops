@@ -1,0 +1,1622 @@
+"""买家秀 · 中台侧编排（状态机 / 幂等 / 点数差额记账 / 流水线调度）。
+
+设计取向（照搬素材大师里验证过的语义，但落在中台）：
+- 一单固定 4 张，**不重试已建单的篇**：建单成功就落 task_id，重跑只轮询不重建（防重复扣点）。
+- 幂等键 `req_id = run:pid:p{序号}:a{第几次}` 透传给后端 client_request_id。
+- 点数**差额记账**：先按建单回执记一笔，出图完成用服务端 charged_points 覆盖；失败归零。
+- 场景与文案按商品做一次，4 篇共用（场景逐篇不同，文案逐篇取不同 variant）。
+- 20 分钟没出图 → 该篇标 unconfirmed，不再重建、不换号重下。
+
+对外接口（engine.tick 每轮调用 tick()）：
+  create_run(connection, shop_id, product_inputs, count, style, publish_mode, prompts, mode)
+  tick(connection)           推进所有 running 状态的 run
+  run_state(connection, run_id)
+  review(connection, run_id, action, selected, picks)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import workflow as flow
+from . import buyershow_client as client
+from . import const
+from . import db
+from . import jimeng_image
+
+CONCURRENCY = 3                # 同时在飞最多 3 单（与素材大师一致）
+POLL_INTERVAL = 3              # 秒
+TASK_TIMEOUT_MIN = 20          # 单篇出图超时
+COLLECT_COOLDOWN_MIN = 15      # 同一商品 15 分钟内不重复派「采集商品素材」
+MISSING_IMAGE_HINT = "没有主图"
+MAX_COUNT = 20
+MAX_PRODUCTS = 200
+ASPECT = "3:4"
+
+# 即梦可选的图像模型（`dreamina-canvas model ls --type image` 实测可用）
+JIMENG_MODELS = [
+    ("seedream_4.7", "Seedream 4.7（默认）"),
+    ("seedream_4.5", "Seedream 4.5"),
+    ("high_aes_general_v50_flash", "Seedream 5.0 Flash"),
+    ("jimeng_smart_image_v1", "即梦 ImageMax 1.0"),
+    ("jm_image_model_lib_26_s", "图片模型 2.6 Pro"),
+    ("jm_image_model_lib_26_f", "图片模型 2.6 Flash"),
+    ("jm_image_model_lib_s", "图片模型 2.5 Pro"),
+    ("jm_image_model_lib_f", "图片模型 2.5 Flash"),
+    ("jm_image_model_oa_it", "图片模型 2"),
+    ("jm_image_model_yc_mj82", "图片美学模型 V8.2"),
+    ("jm_image_model_gg_bp_21", "图片模型 N-2.1"),
+    ("jm_image_model_gg_bp", "图片模型 N-Pro"),
+    ("jm_image_model_anycook", "Anycook 1.0"),
+]
+GEN_RATIOS = ["3:4", "1:1", "4:3", "9:16", "2:3", "16:9"]
+GEN_RESOLUTIONS = ["1K", "2K", "4K"]
+
+
+def _now():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _ts(value):
+    try:
+        return datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return datetime.now(timezone.utc)
+
+
+def _retry_locked(action, attempts=8, base=0.4):
+    """写库撞上 database is locked 就退避重试：图已经生成了，不能因为写锁丢一篇。"""
+    for attempt in range(1, attempts + 1):
+        try:
+            return action()
+        except sqlite3.OperationalError as error:
+            if "locked" not in str(error).lower() or attempt == attempts:
+                raise
+            time.sleep(base * attempt)
+
+
+def _publish_url(origin, key):
+    """上传图片空间时给扩展的取图地址。
+
+    - 平台后端产的图（OSS key）→ 后端 `/api/image/<key>?raw=1`；
+    - 即梦产的图（`local:` 前缀）→ 中台同源代理，扩展在千牛页面里 fetch 它。
+    """
+    if str(key).startswith("local:"):
+        from urllib.parse import quote
+        base = os.environ.get("CONTENTOPS_BASE", "http://127.0.0.1:18765").rstrip("/")
+        return f"{base}/api/buyershow/image?key={quote(str(key), safe='')}"
+    return client.image_url(origin, key) + "?raw=1"
+
+
+def ensure_tables(connection):
+    connection.executescript("""
+        CREATE TABLE IF NOT EXISTS buyershow_runs (
+            run_id TEXT PRIMARY KEY,
+            shop_id TEXT, status TEXT, mode TEXT, style TEXT, publish_mode TEXT,
+            count INTEGER, aspect_ratio TEXT, unit_points INTEGER,
+            prompts TEXT, product_ids TEXT, points INTEGER DEFAULT 0,
+            error TEXT DEFAULT '', review_of TEXT DEFAULT '',
+            provider TEXT DEFAULT 'platform',
+            created_at TEXT, updated_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS buyershow_items (
+            run_id TEXT, product_id TEXT, input_oss_key TEXT,
+            scenes TEXT, product_meta TEXT, copies TEXT,
+            error TEXT DEFAULT '', updated_at TEXT,
+            PRIMARY KEY (run_id, product_id)
+        );
+        CREATE TABLE IF NOT EXISTS buyershow_posts (
+            run_id TEXT, product_id TEXT, idx INTEGER,
+            req_id TEXT, task_id TEXT, status TEXT, attempts INTEGER DEFAULT 1,
+            image_keys TEXT, points INTEGER DEFAULT 0, charged INTEGER DEFAULT 0,
+            title TEXT DEFAULT '', body TEXT DEFAULT '', topics TEXT,
+            publish TEXT DEFAULT 'pending', pick TEXT, error TEXT DEFAULT '',
+            next_at TEXT, created_at TEXT, updated_at TEXT,
+            PRIMARY KEY (run_id, product_id, idx)
+        );
+        CREATE INDEX IF NOT EXISTS idx_buyershow_posts_status
+            ON buyershow_posts (run_id, status);
+    """)
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_posts)")}
+    for name in ("space_keyword", "space_rpa", "space_state", "submitted_at", "archive_dir",
+                 "video_key", "video_status", "video_prompt", "video_archive_dir",
+                 "guanghe_work_id", "guanghe_work_status", "guanghe_checked_at",
+                 "soutui_status", "soutui_at",
+                 # 原样存下发出去的出图提示词：以后核对"这张图是哪句 prompt 出的"不用再猜代码
+                 "image_prompt"):
+        if name not in columns:
+            connection.execute(f"ALTER TABLE buyershow_posts ADD COLUMN {name} TEXT DEFAULT ''")
+    run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_runs)")}
+    if "provider" not in run_columns:
+        connection.execute("ALTER TABLE buyershow_runs ADD COLUMN provider TEXT DEFAULT 'platform'")
+
+
+def resolve_main_image(product_id, shop_id):
+    """没手工给主图时，从已采集的素材库里取一张**最干净的**（返回本地路径或原始 URL）。
+
+    淘宝主图第一张通常压着促销贴图（BASIC HOUSE 大字 / 超级立减 / 价格 179.9），
+    即梦是图生图，参考图上有什么它就会画回来——贴图会原样出现在生成结果里。
+    同一个商品一般采了 4–6 张主图，第 2 张往后多是干净棚拍图，
+    所以这里交给 `image_clean.pick_cleanest()` 按贴图特征挑，而不是死取第一张。
+    """
+    try:
+        import workflow as flow  # 延迟导入，避免与 engine 循环依赖
+    except Exception:  # noqa: BLE001
+        return ""
+    try:
+        materials = flow.load_browser_materials(str(product_id), str(shop_id)) or {}
+    except Exception:  # noqa: BLE001
+        return ""
+    images = materials.get("images") or []
+    if not images:
+        # 默认店铺是 local，但素材可能采在别的店铺目录下：扫一遍同商品的所有店铺
+        try:
+            base = flow.DATA / "browser-materials"
+            folders = sorted(base.iterdir()) if base.is_dir() else []
+            for folder in folders:
+                if not folder.is_dir() or folder.name == str(shop_id):
+                    continue
+                candidate = flow.load_browser_materials(str(product_id), folder.name) or {}
+                if candidate.get("images"):
+                    materials = candidate
+                    images = candidate["images"]
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+    if not images:
+        return ""
+    from . import image_clean
+
+    first = image_clean.pick_cleanest(images) or images[0]
+    references = materials.get("browser_references") or {}
+    return str(references.get(str(first)) or first)
+
+
+def provider_of(connection):
+    """生图通道：platform（原后端）| jimeng（即梦图生图）。"""
+    value = str(db.get_setting(connection, "buyershow_provider", "platform") or "platform")
+    return "jimeng" if value.strip().lower() == "jimeng" else "platform"
+
+
+def text_provider_of(connection):
+    """文本通道：beicai（素材大师 scene-plan/copy）| local（中台自建规划器+文案）。"""
+    value = str(db.get_setting(connection, "buyershow_text_provider", "beicai") or "beicai")
+    return "local" if value.strip().lower() == "local" else "beicai"
+
+
+def _product_title(product_id, shop_id=""):
+    """取商品标题做画像来源：素材库 → 任务表 → 兜底空。带质量校验（素材库可能存成「用户评价·100+」）。"""
+    from . import scene_planner
+
+    def _looks_like_product(text):
+        return bool(text) and scene_planner.title_ok(text)
+
+    try:
+        materials = flow.load_browser_materials(str(product_id), str(shop_id or const.DEFAULT_SHOP)) or {}
+        title = str(materials.get("title") or "").strip()
+        if _looks_like_product(title):
+            return title
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with db.connect() as connection:
+            for row in connection.execute(
+                    "SELECT title FROM tasks WHERE product_id=? AND title<>''"
+                    " ORDER BY created_at DESC LIMIT 5", (str(product_id),)):
+                if _looks_like_product(str(row["title"] or "")):
+                    return str(row["title"])
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _local_profile(product_id, shop_id=""):
+    from . import scene_planner
+    title = _product_title(product_id, shop_id)
+    return scene_planner.profile_from_title(title)
+
+
+def gen_settings(connection):
+    """即梦生图参数：模型 / 画幅 / 清晰度 / 风格补充词（页面可改，不用动代码）。"""
+    model = str(db.get_setting(connection, "buyershow_jimeng_model", "seedream_4.7") or "").strip()
+    known = {value for value, _label in JIMENG_MODELS}
+    ratio = str(db.get_setting(connection, "buyershow_gen_ratio", ASPECT) or "").strip()
+    resolution = str(db.get_setting(connection, "buyershow_gen_resolution", "2K") or "").strip()
+    return {
+        "model": model if model in known else "seedream_4.7",
+        "ratio": ratio if ratio in GEN_RATIOS else ASPECT,
+        "resolution": resolution if resolution in GEN_RESOLUTIONS else "2K",
+        "style_extra": str(db.get_setting(connection, "buyershow_style_extra", "") or "").strip()[:200],
+    }
+
+
+def _origin_token(connection):
+    origin = str(db.get_setting(connection, "buyershow_origin", "") or client.DEFAULT_ORIGIN)
+    token = str(db.get_setting(connection, "buyershow_token", "") or "")
+    return origin.rstrip("/"), token
+
+
+def _charge(connection, run_id, product_id, idx, points):
+    """差额记账：p.charges[req_id] 换成新值，差值进 run.points。"""
+    row = connection.execute(
+        "SELECT points, charged FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+        (run_id, product_id, idx)).fetchone()
+    if row is None:
+        return
+    previous = int(row["charged"] or 0)
+    delta = int(points) - previous
+    connection.execute(
+        "UPDATE buyershow_posts SET points=?, charged=?, updated_at=? "
+        "WHERE run_id=? AND product_id=? AND idx=?",
+        (max(0, int(row["points"] or 0) + delta), int(points), _now(), run_id, product_id, idx))
+    connection.execute("UPDATE buyershow_runs SET points=points+?, updated_at=? WHERE run_id=?",
+                       (delta, _now(), run_id))
+
+
+def _as_jpeg(path, quality=92):
+    """把即梦下回来的图统一转成真正的 JPEG（不是改后缀）。
+
+    `jimeng_image.download()` 会按服务端 contentType 纠正扩展名——2K 图回的是 png，
+    于是同一批里会出现 png/jpg 混着（实测 `...-p1-4.jpg` 和 `...-p1-1.png` 并存）。
+    下游（图片空间上传、光合编辑器、共享盘归档）都按 jpg 对账，混格式既难点名也难搜，
+    所以在落库前统一转一次。转换失败就保留原文件，绝不因为格式挡住出图。
+    """
+    path = Path(str(path))
+    if path.suffix.lower() in (".jpg", ".jpeg") or not path.is_file():
+        return path
+    try:
+        from PIL import Image
+    except Exception:  # noqa: BLE001
+        return path
+    target = path.with_suffix(".jpg")
+    try:
+        with Image.open(path) as image:
+            image.convert("RGB").save(target, "JPEG", quality=quality,
+                                      optimize=True, progressive=True)
+    except Exception:  # noqa: BLE001
+        try:
+            if target.is_file():
+                target.unlink()
+        except OSError:
+            pass
+        return path
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return target
+
+
+def create_run(connection, shop_id, product_inputs, count=4, style="product", publish_mode="review",
+               prompts=None, mode="free"):
+    """product_inputs: [{product_id, image}] —— image 是本地路径或 http(s) URL。"""
+    ensure_tables(connection)
+    if mode not in ("free", "replica"):
+        raise ValueError("mode 只能是 free 或 replica")
+    count = max(1, min(MAX_COUNT, int(count)))
+    if not product_inputs:
+        raise ValueError("至少给一个商品")
+    if len(product_inputs) > MAX_PRODUCTS:
+        raise ValueError(f"单批最多 {MAX_PRODUCTS} 个商品")
+    if mode == "free" and style not in ("product", "model"):
+        raise ValueError("style 只能是 product 或 model")
+    origin, token = _origin_token(connection)
+    if not token:
+        raise ValueError("还没有平台 token：先调用 /api/buyershow/token 让执行端读一次")
+
+    provider = provider_of(connection)
+    # 即梦走即梦自己的积分，不扣中台点数
+    unit = 0 if provider == "jimeng" else int(
+        db.get_setting(connection, "buyershow_unit_points", 4) or 4)
+    run_id = f"bs-{int(datetime.now().timestamp())}-{uuid4().hex[:8]}"
+    now = _now()
+    products = [str(item["product_id"]) for item in product_inputs]
+    connection.execute(
+        "INSERT INTO buyershow_runs (run_id, shop_id, status, mode, style, publish_mode, count,"
+        " aspect_ratio, unit_points, prompts, product_ids, points, provider, created_at, updated_at)"
+        " VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        (run_id, shop_id, mode, style, publish_mode, count, ASPECT, unit,
+         json.dumps(prompts or [], ensure_ascii=False), json.dumps(products), provider, now, now))
+
+    uploaded = []
+    collecting = []
+    for item in product_inputs:
+        product_id = str(item["product_id"])
+        image = str(item.get("image") or "")
+        row_error = ""
+        key = ""
+        used_image = image
+        if not used_image:
+            used_image = resolve_main_image(product_id, shop_id)
+        try:
+            if not used_image:
+                # 素材库里没这个商品 → 立刻派一次「采集商品素材」，篇先记失败但会被引擎自动重排
+                # （tick 里的 _recover_missing_images 负责闭环），不需要人工再点一次。
+                error = client.PlatformError(
+                    f"{MISSING_IMAGE_HINT}：素材库里没这个商品的图，已自动排队采集，采完会自动重排出图",
+                    code="NO_IMAGE")
+                if _enqueue_collect_once(connection, product_id, shop_id, run_id):
+                    collecting.append(product_id)
+                else:
+                    error = client.PlatformError(
+                        f"{MISSING_IMAGE_HINT}：素材库里没这个商品的图，采集任务已在排队中，等它跑完会自动重排",
+                        code="NO_IMAGE")
+                raise error
+            key = client.upload_image(origin, token, used_image)
+        except client.PlatformError as error:
+            row_error = str(error)
+        uploaded.append({"product_id": product_id, "input_oss_key": key, "error": row_error,
+                         "image": str(used_image)[:80]})
+        connection.execute(
+            "INSERT INTO buyershow_items (run_id, product_id, input_oss_key, error, updated_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (run_id, product_id, key, row_error, now))
+        for idx in range(1, count + 1):
+            req_id = f"{run_id}:{product_id}:p{idx}:a1"
+            connection.execute(
+                "INSERT INTO buyershow_posts (run_id, product_id, idx, req_id, status,"
+                " image_keys, topics, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?)",
+                (run_id, product_id, idx, req_id,
+                 "new" if key else "failed", now, now))
+            if not key:
+                connection.execute(
+                    "UPDATE buyershow_posts SET error=? WHERE run_id=? AND product_id=? AND idx=?",
+                    (row_error, run_id, product_id, idx))
+    db.log(connection, shop_id, "rpa", "买家秀 · 开跑", "排队",
+           detail=f"{len(products)} 个商品 × {count} 篇｜{mode}/{style}/{publish_mode}｜{run_id}"
+                  + (f"｜{len(collecting)} 个商品缺主图，已自动派采集" if collecting else ""))
+    return {"run_id": run_id, "uploaded": uploaded, "collecting": collecting,
+            "count": count, "unit_points": unit,
+            "provider": provider,
+            "quote_points": len(products) * count * unit}
+
+
+# ------------------------------------------------------------------ 流水线推进
+def _plan_scenes(connection, origin, token, run, item_row):
+    """规划这一篇的场景。
+
+    关键点（2026-12-03 改）：**场景轴由中台整批排好**，不再让上游按商品各排一次。
+    以前走素材大师时它一次只看一个商品，于是 20 个商品撞成 17 个地点 / 5 种光线；
+    现在 `scene_planner.batch_axes()` 先用批次种子把地点/动作/光线/机位/人物洗牌、
+    (地点,动作) 组合全批去重、并且每款保证「1 个远景 + 1 个近景」。
+    - 本地规划器：直接把轴交给 `plan()`；
+    - 素材大师：把轴压成一句中文 brief 塞进 `prompts[篇]`（它把 prompts 当场景锚点），
+      用户自己填的 prompts 优先，没填的位置才用 brief。
+    """
+    from . import scene_planner
+
+    product_id = item_row["product_id"]
+    count = int(run["count"] or 1)
+    prompts = json.loads(run["prompts"] or "[]") or []
+    profile = _local_profile(product_id, run.get("shop_id") or "")
+    season = scene_planner.season_of(profile.get("title") or "", when=run.get("created_at"))
+    # 全批序号：同批商品按 product_id 排序取位置 × 每商品篇数
+    siblings = [str(row["product_id"]) for row in connection.execute(
+        "SELECT DISTINCT product_id FROM buyershow_items WHERE run_id=? ORDER BY product_id",
+        (run["run_id"],))]
+    try:
+        slot = siblings.index(str(product_id))
+    except ValueError:
+        slot = 0
+    axes = scene_planner.batch_axes(len(siblings) * count, count=count, style=run["style"],
+                                    season=season, seed=f"{run['run_id']}|axes")
+    mine = axes[slot * count:(slot + 1) * count]
+    if text_provider_of(connection) == "local":
+        # 中台自建规划器：不调素材大师，画像来自商品标题
+        plan = scene_planner.plan(profile, count, style=run["style"], prompts=prompts,
+                                  seed=f"{run['run_id']}|{product_id}", offset=slot * count,
+                                  axes=mine)
+        plan["unit_points"] = 0
+    else:
+        # 素材大师：用本地 brief 当 prompts（用户填的优先），把多样性交给中台兜
+        values = []
+        for index in range(count):
+            if index < len(prompts) and str(prompts[index] or "").strip():
+                values.append(prompts[index])
+            else:
+                values.append(scene_planner.brief(mine[index % len(mine)], profile,
+                                                  style=run["style"]) if mine else None)
+        plan = client.scene_plan(origin, token, item_row["input_oss_key"], product_id,
+                                 count, prompts=values, style=run["style"],
+                                 run_id=run["run_id"])
+        plan.setdefault("product", {})["season"] = season
+    connection.execute(
+        "UPDATE buyershow_items SET scenes=?, product_meta=?, updated_at=? "
+        "WHERE run_id=? AND product_id=?",
+        (json.dumps(plan["scenes"], ensure_ascii=False),
+         json.dumps(plan.get("product") or {}, ensure_ascii=False), _now(),
+         run["run_id"], product_id))
+    if plan.get("unit_points") and str(run.get("provider") or "") != "jimeng":
+        connection.execute("UPDATE buyershow_runs SET unit_points=? WHERE run_id=?",
+                           (int(plan["unit_points"]), run["run_id"]))
+    return plan
+
+
+def _plan_copy(connection, origin, token, run, item_row):
+    if text_provider_of(connection) == "local":
+        # 中台自建文案：用标题画像 + 已规划的场景拼 3 条变体
+        from . import copy_writer
+        profile = _local_profile(item_row["product_id"], run.get("shop_id") or "")
+        try:
+            scenes = json.loads(item_row["scenes"] or "[]")
+        except (TypeError, ValueError):
+            scenes = []
+        variants = copy_writer.write(profile, scenes, 3,
+                                     seed=f"{run['run_id']}|{item_row['product_id']}")
+    else:
+        variants = client.copy(origin, token, item_row["input_oss_key"])
+    if variants:
+        connection.execute(
+            "UPDATE buyershow_items SET copies=?, updated_at=? WHERE run_id=? AND product_id=?",
+            (json.dumps(variants, ensure_ascii=False), _now(), run["run_id"], item_row["product_id"]))
+    return variants
+
+
+def make_video(connection, run_id, product_id, idx, picks=None, prompt="",
+               duration=8, ratio="", resolution="", model="", timeout=900):
+    """把这一篇勾选的图转成一条视频（后台线程跑，接口秒回）。
+
+    picks：选哪几张（0 起下标），不给就是整篇 4 张；只发前 9 张（模型上限）。
+    """
+    import threading
+
+    from . import video_gen
+
+    ensure_tables(connection)
+    run = connection.execute("SELECT * FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
+    post = connection.execute(
+        "SELECT * FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+        (run_id, str(product_id), int(idx))).fetchone()
+    if run is None or post is None:
+        raise ValueError("批次或篇不存在")
+    try:
+        keys = json.loads(post["image_keys"] or "[]")
+    except (TypeError, ValueError):
+        raise ValueError("图片 keys 不是合法 JSON") from None
+    root = Path(flow.ROOT)
+    paths = []
+    for key in keys:
+        text = str(key or "")
+        if text.startswith("local:"):
+            candidate = (root / text.split(":", 1)[1]).resolve()
+            if candidate.is_file():
+                paths.append(candidate)
+    if not paths:
+        raise ValueError("本地没有图，先出图再生成视频")
+    chosen = list(range(len(paths)))
+    if picks:
+        wanted = []
+        for value in picks:
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= number < len(paths) and number not in wanted:
+                wanted.append(number)
+        if wanted:
+            chosen = sorted(wanted)[:video_gen.MAX_REFS]
+    picked_paths = [paths[index] for index in chosen]
+    gen = gen_settings(connection)
+    options = {
+        "prompt": str(prompt or "").strip()[:1500],
+        "duration": int(duration or 8),
+        "ratio": str(ratio or gen["ratio"] or video_gen.DEFAULT_RATIO),
+        "resolution": str(resolution or ("720p")),
+        "model": str(model or video_gen.DEFAULT_MODEL),
+        "timeout": int(timeout or 900),
+    }
+    connection.execute(
+        "UPDATE buyershow_posts SET video_status='generating', video_prompt=?, updated_at=?"
+        " WHERE run_id=? AND product_id=? AND idx=?",
+        (options["prompt"], _now(), run_id, str(product_id), int(idx)))
+    connection.commit()
+    db.log(connection, str(run["shop_id"] or ""), "rpa", "买家秀 · 生视频", "排队",
+           detail=f"{product_id} 第 {idx} 篇｜{len(picked_paths)} 张参考图｜"
+                  f"{options['model']} {options['ratio']} {options['resolution']} {options['duration']}s")
+
+    def worker():
+        from . import db as database
+        try:
+            with database.connect() as own:
+                _run_video_post(own, run_id, product_id, int(idx), picked_paths, options)
+        except Exception as error:  # noqa: BLE001
+            with database.connect() as own:
+                own.execute(
+                    "UPDATE buyershow_posts SET video_status='failed', error=?, updated_at=?"
+                    " WHERE run_id=? AND product_id=? AND idx=?",
+                    (f"生视频失败：{str(error)[:180]}", _now(), run_id, str(product_id), int(idx)))
+
+    threading.Thread(target=worker, name=f"video-{product_id}-{idx}", daemon=True).start()
+    return {"run_id": run_id, "product_id": str(product_id), "idx": int(idx),
+            "images": len(picked_paths), "options": options}
+
+
+def video_provider_of(connection):
+    """视频通道：jimeng（即梦 CLI，已实测）/ gemini（Veo API，需 key）/ gemini_web（网页 RPA）。"""
+    value = str(db.get_setting(connection, "buyershow_video_provider", "jimeng") or "jimeng")
+    value = value.strip().lower()
+    if value in ("gemini", "gemini_web"):
+        return value
+    return "jimeng"
+
+
+def _run_video_post(connection, run_id, product_id, idx, picked_paths, options):
+    """真正干活：按通道生成 → 下载 → 归档 → 回写 video_key。"""
+    from . import archive as archive_module
+    from . import video_gen
+
+    provider = video_provider_of(connection)
+    if provider == "gemini_web":
+        # 网页 RPA：交给执行端在集团店浏览器里跑（和服务端线程互斥，一条一条来）
+        from . import engine as engine_module
+        run_row = connection.execute("SELECT shop_id FROM buyershow_runs WHERE run_id=?",
+                                     (run_id,)).fetchone()
+        shop_id = str(dict(run_row)["shop_id"]) if run_row is not None else ""
+        download_dir = Path(db.DATA) / "tmp" / "gemini-downloads"
+        download_dir.mkdir(parents=True, exist_ok=True)
+        rpa_id = engine_module.enqueue_gemini_video(
+            connection, shop_id, run_id, str(product_id), int(idx),
+            str(picked_paths[0]), options["prompt"], timeout_min=8,
+            download_dir=str(download_dir))
+        engine_module.wake()
+        return {"queued": rpa_id, "provider": provider}
+    if provider == "gemini":
+        api_key = str(db.get_setting(connection, "gemini_api_key", "") or "")
+        model = str(db.get_setting(connection, "gemini_video_model",
+                                  "veo-3.0-generate-001") or "veo-3.0-generate-001")
+        result = video_gen.generate_gemini(
+            options["prompt"], picked_paths, model=model, aspect=options["ratio"],
+            duration=max(4, min(8, int(options["duration"]) or 8)), api_key=api_key,
+            timeout=options["timeout"])
+        folder = video_gen.make_video_dir(run_id)
+        saved = video_gen.download_gemini(result["video_uri"], folder / f"{product_id}-p{idx}.mp4",
+                                          api_key=api_key)
+        credits = 0
+    else:
+        project = jimeng_image.project_id()
+        resources = []
+        for order, path in enumerate(picked_paths, 1):
+            resources.append(jimeng_image.upload_reference(
+                str(path), project=project, name=f"{product_id}-p{idx}-v{order}"))
+        # 先报价：视频按条扣即梦积分（实测 5s/720p = 100），超过上限就不跑
+        quote = {}
+        ceiling = int(db.get_setting(connection, "buyershow_video_credit_ceiling", 300) or 300)
+        try:
+            quote = video_gen.quote(options["prompt"], resources, model=options["model"],
+                                    ratio=options["ratio"], resolution=options["resolution"],
+                                    duration=options["duration"], project=project)
+        except Exception as error:  # noqa: BLE001
+            quote = {"ok": False, "error": str(error)[:120]}
+        credits = int((quote or {}).get("max_credits") or 0)
+        if credits and ceiling and credits > ceiling:
+            raise RuntimeError(
+                f"报价 {credits} 积分超过上限 {ceiling}（可在设置 buyershow_video_credit_ceiling 调整）")
+        result = video_gen.generate(
+            options["prompt"], resources, model=options["model"], ratio=options["ratio"],
+            resolution=options["resolution"], duration=options["duration"],
+            project=project, timeout=options["timeout"])
+        folder = video_gen.make_video_dir(run_id)
+        saved = video_gen.download_video(result["resource_ids"][0],
+                                         folder / f"{product_id}-p{idx}.mp4", project=project)
+    relative = saved["path"].relative_to(jimeng_image.ROOT).as_posix()
+    key = f"local:{relative}"
+    archive_dir = ""
+    run = connection.execute("SELECT shop_id FROM buyershow_runs WHERE run_id=?",
+                             (run_id,)).fetchone()
+    shop_id = str(dict(run)["shop_id"]) if run is not None else ""
+    try:
+        info = archive_module.archive_images(
+            connection, shop_id=shop_id, product_id=str(product_id),
+            paths=[saved["path"]], run_id=run_id)
+        archive_dir = str(info.get("dir") or "")
+    except Exception:  # noqa: BLE001
+        archive_dir = ""
+    connection.execute(
+        "UPDATE buyershow_posts SET video_key=?, video_status='ready', video_archive_dir=?,"
+        " error='', updated_at=? WHERE run_id=? AND product_id=? AND idx=?",
+        (key, archive_dir, _now(), run_id, str(product_id), int(idx)))
+    db.log(connection, shop_id, "rpa", "买家秀 · 生视频", "完成",
+           detail=f"{product_id} 第 {idx} 篇｜{saved['path'].name}｜"
+                  f"{saved['path'].stat().st_size // 1024}KB｜消耗 {credits or '-'} 积分"
+                  + (f"｜归档 {archive_dir}" if archive_dir else ""))
+    # 同步进视频仓库（坑位发布在那里做）
+    try:
+        from . import videos as videos_module
+        videos_module.register(connection, path=key, run_id=run_id, product_id=str(product_id),
+                               idx=int(idx), archive_dir=archive_dir, source=provider,
+                               prompt=options["prompt"], note="买家秀生视频",
+                               poster=str(keys[0]) if keys else "")
+    except Exception:  # noqa: BLE001
+        pass
+    return key
+    return key
+
+
+def _submit_jimeng(connection, run, item_row, post):
+    """即梦模式：标记 generating + 起线程（生成 40s 级别，不能卡住调度线程）。"""
+    import threading
+    run_id, product_id, idx = run["run_id"], item_row["product_id"], int(post["idx"])
+    # 即梦要「本地文件或公网 URL」：优先用素材库主图，退一步用后端图床直链
+    ref_source = resolve_main_image(product_id, str(run.get("shop_id") or ""))
+    if not ref_source:
+        fallback_origin, _fallback_token = _origin_token(connection)
+        ref_source = client.image_url(fallback_origin, item_row["input_oss_key"])
+    copies = json.loads(item_row["copies"] or "[]")
+    copy_item = copies[(idx - 1) % len(copies)] if copies else {}
+    connection.execute(
+        "UPDATE buyershow_posts SET status='generating', submitted_at=?, updated_at=?, next_at=?,"
+        " title=?, body=?, topics=? WHERE run_id=? AND product_id=? AND idx=?",
+        (_now(), _now(), _now(),
+         str(copy_item.get("title") or "")[:60], str(copy_item.get("body") or "")[:1000],
+         json.dumps(copy_item.get("topics") or [], ensure_ascii=False),
+         run_id, product_id, idx))
+    connection.commit()
+
+    def worker():
+        from . import db as database
+        try:
+            with database.connect() as own:
+                _run_jimeng_post(own, run_id, product_id, idx, ref_source)
+        except Exception as error:  # noqa: BLE001
+            with database.connect() as own:
+                own.execute(
+                    "UPDATE buyershow_posts SET status='failed', error=?, updated_at=? "
+                    "WHERE run_id=? AND product_id=? AND idx=?",
+                    (f"即梦生成失败：{str(error)[:180]}", _now(), run_id, product_id, idx))
+
+    threading.Thread(target=worker, name=f"jimeng-{idx}", daemon=True).start()
+    return {"task_id": f"jimeng-{run_id[-6:]}-p{idx}", "unit_points": 0, "provider": "jimeng"}
+
+
+
+# 即梦 CLI 是「单画布会话」：多个篇同时跑会互相踩状态，报
+# `The request conflicts with the current state`（下载/提交阶段的状态机冲突）。
+# 所以对即梦的调用做进程内串行 + 撞上冲突退避重试一次。
+_JIMENG_LOCK = None
+
+
+def _jimeng_call(action, attempts=3, base=6.0):
+    """串行执行即梦调用；遇到「状态冲突」类错误退避重试。"""
+    global _JIMENG_LOCK
+    import threading
+    import time as _time
+
+    if _JIMENG_LOCK is None:
+        _JIMENG_LOCK = threading.Lock()
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with _JIMENG_LOCK:
+                return action()
+        except Exception as error:  # noqa: BLE001 - 只有状态冲突才重试，其它原样抛出
+            last = error
+            message = str(error).lower()
+            if "conflict" not in message or attempt == attempts:
+                raise
+            _time.sleep(base * attempt)
+    if last is not None:
+        raise last
+
+
+def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
+    """真正干活：主图登记 → 图生图 4 张 → 下载到本地 → 更新 status/keys。"""
+    run = connection.execute("SELECT * FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
+    item = connection.execute(
+        "SELECT * FROM buyershow_items WHERE run_id=? AND product_id=?",
+        (run_id, product_id)).fetchone()
+    if run is None or item is None:
+        return
+    scenes = json.loads(item["scenes"] or "[]")
+    scene = scenes[idx - 1] if len(scenes) >= idx else (scenes[-1] if scenes else {})
+    prompt = str((scene or {}).get("en") or (scene or {}).get("zh") or "").strip()
+    if not prompt:
+        raise RuntimeError("场景为空，无法出图")
+    # 每篇换一个「拍摄介质/质感」，但**不重复写光线**（光线已经在场景句里了，
+    # 两处都写就会互相打架：场景说"正午树荫"，这里再说"室内暖黄灯"）。
+    LOOKS = (
+        "手机随手拍，轻微噪点，不是棚拍",
+        "胶片质感，颗粒感明显，轻微漏光",
+        "生活抓拍，抓拍感强，允许轻微手抖",
+        "干净的数码直出，锐度高，色彩克制",
+        "前置摄像头自拍的轻微广角畸变",
+        "旧手机拍的，肤色略暖，暗部有噪点",
+        "长焦压缩感，主体边缘干净",
+        "对焦略浅，前景轻微失焦",
+        "高快门定格，布料褶皱清晰",
+    )
+    # 用 sha256 而不是 hash()：内置 hash 对 str 每进程随机，重启后同一商品的 look 会变
+    look_seed = hashlib.sha256(f"{run_id}|{product_id}".encode("utf-8")).hexdigest()
+    look_index = (int(look_seed[:8], 16) + max(0, int(idx) - 1)) % len(LOOKS)
+    look = LOOKS[look_index]
+    style_hint = ("真人穿着，镜子自拍/半身为主，生活化光"
+                  if str(run["style"]) == "model"
+                  else "只拍商品本身，不出人，静物摆放")
+    gen = gen_settings(connection)
+    full_prompt = (prompt
+                   + "\n\nRealistic casual snapshot of this exact product. "
+                   + style_hint
+                   + "."
+                   + f" Look: {look}."
+                   + " Not a studio render, no text overlay, no watermark."
+                   # 中文再说一遍：即梦对中文否定指令跟随更稳。
+                   # 参考图上如果带促销贴图（品牌大字/价格/满减条），只靠英文这条压不住。
+                   + "\n画面中不要出现任何文字、字母、品牌字样、logo、价格、折扣标签、"
+                     "促销贴纸、横幅、水印、二维码；参考图里的促销信息一律不要画进结果，"
+                     "只还原商品本身的款式、颜色、面料和工艺细节。")
+    if gen["style_extra"]:
+        full_prompt += f"\n{gen['style_extra']}"
+    # 原样落库：核对/复现这张图到底用了哪句 prompt 时直接查库，不信手抄代码
+    try:
+        connection.execute(
+            "UPDATE buyershow_posts SET image_prompt=?, updated_at=? "
+            "WHERE run_id=? AND product_id=? AND idx=?",
+            (full_prompt[:4000], _now(), run_id, product_id, idx))
+        connection.commit()
+    except sqlite3.OperationalError:
+        pass
+    folder = jimeng_image.make_run_dir(run_id)
+
+    def _series():
+        """主图登记 → 图生图 → 逐张下载；整段在即梦锁里跑，避免状态冲突。"""
+        project = jimeng_image.project_id()
+        resource = jimeng_image.upload_reference(input_source, project=project,
+                                                 name=f"{product_id}-{idx}")
+        result = jimeng_image.generate(full_prompt, resource, count=4,
+                                       title=f"{product_id} p{idx}", project=project,
+                                       model=gen["model"], ratio=gen["ratio"],
+                                       resolution=gen["resolution"])
+        saved = []
+        for index, rid in enumerate(result["resource_ids"], 1):
+            destination = folder / f"{product_id}-p{idx}-{index}.jpg"
+            # 上一轮失败留下的同名文件会让 CLI 报
+            # 「The request conflicts with the current state. The download destination already exists」
+            if destination.exists():
+                try:
+                    destination.unlink()
+                except OSError:
+                    pass
+            one = jimeng_image.download(rid, destination, project=project)
+            # 2K 图回来是 png：落库前统一转 jpg，避免一批里 png/jpg 混着
+            one["path"] = _as_jpeg(one.get("path"))
+            saved.append(one)
+        return saved
+
+    saved_list = _jimeng_call(_series)
+    keys = []
+    for saved in saved_list:
+        relative = saved["path"].relative_to(jimeng_image.ROOT).as_posix()
+        keys.append(f"local:{relative}")
+    keys = keys[:4]
+    if len(keys) != 4:
+        raise RuntimeError(f"即梦只产出 {len(keys)} 张（需要 4 张）")
+    # 先把「已生成」落到盘上的 sidecar：写库失败（database is locked 等）也能认回来，
+    # 不用再花一次即梦积分
+    sidecar = folder / f"{product_id}-p{idx}.json"
+    try:
+        sidecar.write_text(json.dumps(
+            {"run_id": run_id, "product_id": product_id, "idx": idx, "image_keys": keys},
+            ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+    # 共享盘再存一份（目录：Ai\<年>\<月>月\<MMDD>\<款号>-<商品ID>\）；失败只记日志，不影响出图
+    archive_info = {}
+    try:
+        from . import archive as archive_module
+        shop_for_archive = str(run["shop_id"] or "")
+        if not archive_module.style_code_for(connection, shop_for_archive, str(product_id)):
+            # 归档目录是 <款号>-<商品ID>，没有款号就只能是裸商品 ID：
+            # 顺手派一条「补款号」，采完再点「重排」/补归档就能用上正确前缀
+            try:
+                from . import engine as engine_module
+                engine_module.enqueue_style_code_fetch(connection, str(product_id),
+                                                      shop_for_archive, run_id)
+            except Exception:  # noqa: BLE001
+                pass
+        local_paths = [jimeng_image.ROOT / key.split(":", 1)[1]
+                       for key in keys if str(key).startswith("local:")]
+        archive_info = archive_module.archive_images(
+            connection, shop_id=shop_for_archive, product_id=str(product_id),
+            paths=local_paths, run_id=run_id)
+        if not archive_info.get("ok"):
+            db.log(connection, shop_for_archive, "rpa", "买家秀 · 出图归档", "跳过",
+                   detail=str(archive_info.get("error") or "未知原因")[:200])
+    except Exception as error:  # noqa: BLE001
+        archive_info = {"ok": False, "error": str(error)[:200]}
+
+    def _mark_generated():
+        connection.execute(
+            "UPDATE buyershow_posts SET status='generated', image_keys=?, error='', points=0,"
+            " charged=0, updated_at=?, archive_dir=? WHERE run_id=? AND product_id=? AND idx=?",
+            (json.dumps(keys), _now(), str(archive_info.get("dir") or ""), run_id, product_id, idx))
+        connection.commit()
+
+    _retry_locked(_mark_generated)
+
+
+def recover_jimeng(connection, run_id=None):
+    """把「图已落盘、但写库失败」的即梦篇认回来（sidecar JSON 兜底）。
+
+    不清除 sidecar：重复调用是幂等的，只会补 status != generated 的篇。
+    """
+    ensure_tables(connection)
+    if run_id:
+        run_ids = [str(run_id)]
+    else:
+        run_ids = [row["run_id"] for row in connection.execute(
+            "SELECT run_id FROM buyershow_runs WHERE provider='jimeng'"
+            " ORDER BY created_at DESC LIMIT 20")]
+    adopted = []
+    for rid in run_ids:
+        folder = jimeng_image.run_dir(rid)
+        if not folder.exists():
+            continue
+        for path in sorted(folder.glob("*-p*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                product_id = str(data.get("product_id") or "")
+                idx = int(data.get("idx") or 0)
+                keys = [str(key) for key in (data.get("image_keys") or [])]
+            except (OSError, ValueError, TypeError):
+                continue
+            if not product_id or idx < 1 or len(keys) != 4:
+                continue
+            row = connection.execute(
+                "SELECT status FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+                (rid, product_id, idx)).fetchone()
+            if row is None or row["status"] == "generated":
+                continue
+            connection.execute(
+                "UPDATE buyershow_posts SET status='generated', image_keys=?, error='', points=0,"
+                " charged=0, updated_at=? WHERE run_id=? AND product_id=? AND idx=?",
+                (json.dumps(keys, ensure_ascii=False), _now(), rid, product_id, idx))
+            adopted.append({"run_id": rid, "product_id": product_id, "idx": idx,
+                            "from": row["status"]})
+        # 兜底②：没有 sidecar（老批次/写库失败还没落 sidecar）就看盘上 4 张图在不在
+        for post in connection.execute(
+                "SELECT product_id, idx, status FROM buyershow_posts"
+                " WHERE run_id=? AND status<>'generated'", (rid,)):
+            product_id, idx = str(post["product_id"]), int(post["idx"])
+            files = sorted(folder.glob(f"{product_id}-p{idx}-*"))
+            if len(files) != 4:
+                continue
+            keys = []
+            for path in files:
+                try:
+                    keys.append("local:" + path.relative_to(jimeng_image.ROOT).as_posix())
+                except ValueError:
+                    keys = []
+                    break
+            if len(keys) != 4:
+                continue
+            connection.execute(
+                "UPDATE buyershow_posts SET status='generated', image_keys=?, error='', points=0,"
+                " charged=0, updated_at=? WHERE run_id=? AND product_id=? AND idx=?",
+                (json.dumps(keys, ensure_ascii=False), _now(), rid, product_id, idx))
+            adopted.append({"run_id": rid, "product_id": product_id, "idx": idx,
+                            "from": post["status"]})
+    if adopted:
+        _backfill_archive(connection, adopted)
+    return adopted
+
+
+def _backfill_archive(connection, adopted):
+    """认回来的篇补归档：没有 archive_dir 的补一次（共享盘不通只记日志）。"""
+    from . import archive as archive_module
+
+    for item in adopted:
+        row = connection.execute(
+            "SELECT archive_dir, image_keys FROM buyershow_posts"
+            " WHERE run_id=? AND product_id=? AND idx=?",
+            (item["run_id"], item["product_id"], item["idx"])).fetchone()
+        if row is None or str(row["archive_dir"] or ""):
+            continue
+        try:
+            keys = json.loads(row["image_keys"] or "[]")
+        except (TypeError, ValueError):
+            keys = []
+        paths = [jimeng_image.ROOT / str(key).split(":", 1)[1]
+                 for key in keys if str(key).startswith("local:")]
+        paths = [path for path in paths if path.is_file()]
+        if not paths:
+            continue
+        run = connection.execute("SELECT shop_id FROM buyershow_runs WHERE run_id=?",
+                                 (item["run_id"],)).fetchone()
+        try:
+            info = archive_module.archive_images(
+                connection, shop_id=str((run["shop_id"] if run else "") or ""),
+                product_id=str(item["product_id"]), paths=paths, run_id=str(item["run_id"]))
+        except Exception:  # noqa: BLE001
+            continue
+        if info.get("ok") and info.get("dir"):
+            connection.execute(
+                "UPDATE buyershow_posts SET archive_dir=?, updated_at=?"
+                " WHERE run_id=? AND product_id=? AND idx=?",
+                (str(info["dir"]), _now(), item["run_id"], item["product_id"], item["idx"]))
+    try:
+        connection.commit()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _submit(connection, origin, token, run, item_row, post):
+    scenes = json.loads(item_row["scenes"] or "[]")
+    copies = json.loads(item_row["copies"] or "[]")
+    idx = int(post["idx"])
+    scene = scenes[idx - 1] if len(scenes) >= idx else (scenes[-1] if scenes else {})
+    meta = json.loads(item_row["product_meta"] or "{}")
+    copy_item = copies[(idx - 1) % len(copies)] if copies else {}
+    body = {
+        "client_request_id": post["req_id"],
+        "mode": run["mode"],
+        "input_oss_key": item_row["input_oss_key"],
+        "aspect_ratio": run["aspect_ratio"] or ASPECT,
+        "item_id": str(item_row["product_id"]),
+        "post_index": idx,
+    }
+    if run["mode"] == "free":
+        body["scene"] = str((scene or {}).get("en") or (scene or {}).get("zh") or "")
+        body["style"] = run["style"]
+        for key, field in (("features", "product_features"), ("wearer", "product_wearer"),
+                           ("is_intimate", "product_is_intimate")):
+            value = (meta or {}).get(key)
+            if value not in (None, ""):
+                body[field] = value
+    order = client.grid4(origin, token, body)
+    connection.execute(
+        "UPDATE buyershow_posts SET task_id=?, status='submitted', next_at=?, updated_at=?,"
+        " submitted_at=COALESCE(NULLIF(submitted_at,''), ?),"
+        " title=?, body=?, topics=? WHERE run_id=? AND product_id=? AND idx=?",
+        (order["task_id"], (datetime.now(timezone.utc) + timedelta(seconds=POLL_INTERVAL)).isoformat(),
+         _now(), _now(),
+         str(copy_item.get("title") or "")[:60], str(copy_item.get("body") or "")[:1000],
+         json.dumps(copy_item.get("topics") or [], ensure_ascii=False),
+         run["run_id"], item_row["product_id"], idx))
+    _charge(connection, run["run_id"], item_row["product_id"], idx,
+            order.get("unit_points") or run["unit_points"] or 4)
+    return order
+
+
+def _poll(connection, origin, token, run, post):
+    result = client.task(origin, token, post["task_id"])
+    run_id, product_id, idx = run["run_id"], post["product_id"], int(post["idx"])
+    if result["status"] == "running":
+        # 按「建单时间」算超时：updated_at 每轮都刷新，拿它算永远不到期
+        started = _ts(post.get("submitted_at") or post.get("created_at"))
+        waited = datetime.now(timezone.utc) - started
+        if waited > timedelta(minutes=TASK_TIMEOUT_MIN):
+            connection.execute(
+                "UPDATE buyershow_posts SET status='unconfirmed', error=?, updated_at=? "
+                "WHERE run_id=? AND product_id=? AND idx=?",
+                (f"出图等待超过 {TASK_TIMEOUT_MIN} 分钟，结果待确认；不重建不换号重下",
+                 _now(), run_id, product_id, idx))
+            return {"status": "unconfirmed"}
+        connection.execute(
+            "UPDATE buyershow_posts SET next_at=?, updated_at=? "
+            "WHERE run_id=? AND product_id=? AND idx=?",
+            ((datetime.now(timezone.utc) + timedelta(seconds=POLL_INTERVAL)).isoformat(),
+             _now(), run_id, product_id, idx))
+        return {"status": "running"}
+
+    if result["status"] == "done":
+        keys = result["image_keys"]
+        if len(keys) != 4:
+            connection.execute(
+                "UPDATE buyershow_posts SET status='failed', error=?, updated_at=? "
+                "WHERE run_id=? AND product_id=? AND idx=?",
+                (f"出图完成但不是 4 张（{len(keys)} 张）", _now(), run_id, product_id, idx))
+            _charge(connection, run_id, product_id, idx, 0)
+            return {"status": "failed"}
+        charged = result.get("charged_points")
+        _charge(connection, run_id, product_id, idx,
+                charged if isinstance(charged, int) and charged >= 0
+                else (run["unit_points"] or 4))
+        connection.execute(
+            "UPDATE buyershow_posts SET status='generated', image_keys=?, error='', updated_at=? "
+            "WHERE run_id=? AND product_id=? AND idx=?",
+            (json.dumps(keys), _now(), run_id, product_id, idx))
+        return {"status": "generated"}
+
+    connection.execute(
+        "UPDATE buyershow_posts SET status='failed', error=?, updated_at=? "
+        "WHERE run_id=? AND product_id=? AND idx=?",
+        (result.get("error") or "出图失败", _now(), run_id, product_id, idx))
+    _charge(connection, run_id, product_id, idx, 0)
+    return {"status": "failed"}
+
+
+def _follow_uploads(connection):
+    """把「等上传」的篇跟上传任务回执对齐。"""
+    rows = connection.execute(
+        "SELECT * FROM buyershow_posts WHERE publish='uploading' AND space_rpa<>'' LIMIT 40").fetchall()
+    for post in rows:
+        job = connection.execute(
+            "SELECT status, result FROM rpa_queue WHERE rpa_id=?", (post["space_rpa"],)).fetchone()
+        if job is None or job["status"] in ("queued", "claimed"):
+            continue
+        state = ""
+        detail = ""
+        try:
+            payload = json.loads(job["result"] or "{}")
+            state = str(payload.get("state") or "")
+            detail = str(payload.get("message") or "")[:200]
+        except json.JSONDecodeError:
+            detail = "回执解析失败"
+        good = job["status"] == "done" and state == "ok"
+        connection.execute(
+            "UPDATE buyershow_posts SET publish=?, space_state=?, error=?, updated_at=? "
+            "WHERE run_id=? AND product_id=? AND idx=?",
+            ("space_ready" if good else "upload_failed",
+             job["status"], "" if good else detail or state or job["status"], _now(),
+             post["run_id"], post["product_id"], post["idx"]))
+
+
+def _enqueue_collect_once(connection, product_id, shop_id, run_id=""):
+    """派一次「采集商品素材」，同一商品 COLLECT_COOLDOWN_MIN 分钟内不重复派。
+
+    去重必须查 `rpa_queue` 而不是买家秀表：采集任务是引擎侧的动作，
+    没有去重的话 tick 每隔几秒就会再开一次商品页。
+    """
+    from . import engine      # 延迟导入：engine 反过来 import buyershow，模块级导入会成环
+
+    since = (datetime.now(timezone.utc) - timedelta(minutes=COLLECT_COOLDOWN_MIN)).isoformat(
+        timespec="seconds")
+    try:
+        recent = connection.execute(
+            "SELECT 1 FROM rpa_queue WHERE action='collect_product' AND created_at>=?"
+            " AND payload LIKE ? LIMIT 1", (since, f'%"{product_id}"%')).fetchone()
+    except sqlite3.OperationalError:
+        recent = None
+    if recent is not None:
+        return False
+    try:
+        rpa_id, error = engine.enqueue_collect_materials(connection, product_id, shop_id,
+                                                         run_id=run_id)
+    except Exception:  # noqa: BLE001 —— 派不出去也不能把出图流水线带崩
+        return False
+    return bool(rpa_id) and not error
+
+
+def _recover_missing_images(connection, run, items):
+    """「没有主图」的篇自愈：本地已有素材 → 自动重排；还没有 → 派一次采集。
+
+    建批时 15 个商品没采过素材，就会直接变成 60 篇失败——以前只能人工点
+    「补采 + 重排失败篇」。这里做成闭环：采完 `data/browser-materials/<shop>/<商品>/`
+    落盘，下一轮 tick 自己把篇放回 `new`，不用人管。
+    返回是否有篇被重开（调用方据此重新读 items/posts）。
+    """
+    run_id = str(run.get("run_id") or "")
+    shop = str(run.get("shop_id") or "")
+    stuck = [str(product_id) for product_id, item in items.items()
+             if not str(item.get("input_oss_key") or "")
+             and MISSING_IMAGE_HINT in str(item.get("error") or "")]
+    if not stuck:
+        return False
+    ready = [product_id for product_id in stuck if resolve_main_image(product_id, shop)]
+    if ready:
+        try:
+            result = retry_missing(connection, run_id, picks_products=ready)
+        except ValueError:
+            return False
+        if result.get("retried"):
+            return True
+    # 剩下还没素材的：派采集（冷却期内不会重复派）
+    for product_id in stuck:
+        _enqueue_collect_once(connection, product_id, shop, run_id)
+    return False
+
+
+def _has_pending_collect(connection, run_id):
+    """批次里还有篇在等素材，且对应采集任务仍在队列/执行中 → 先别把批次收掉。"""
+    is_missing = connection.execute(
+        "SELECT 1 FROM buyershow_items WHERE run_id=? AND COALESCE(input_oss_key,'')=''"
+        " AND error LIKE ? LIMIT 1", (run_id, f"%{MISSING_IMAGE_HINT}%")).fetchone()
+    if is_missing is None:
+        return False
+    since = (datetime.now(timezone.utc) - timedelta(minutes=COLLECT_COOLDOWN_MIN)).isoformat(
+        timespec="seconds")
+    return connection.execute(
+        "SELECT 1 FROM rpa_queue WHERE action='collect_product'"
+        " AND status IN ('queued','claimed') AND created_at>=? LIMIT 1", (since,)).fetchone() is not None
+
+
+def regenerate_post(connection, run_id, product_id, idx):
+    """把一篇「已出图」的篇打回 new 重出（用于成品带了促销贴图/明显跑偏的情况）。
+
+    重新出图会重新花积分；`charged` 归零是为了让下一次回执按真实报价记账，
+    不然这一篇会同时记两次钱。封面 key 也清掉，避免前端还显示旧图。
+    """
+    ensure_tables(connection)
+    row = connection.execute(
+        "SELECT status FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+        (run_id, str(product_id), int(idx))).fetchone()
+    if row is None:
+        raise ValueError("这篇不存在")
+    if str(row["status"]) in ("submitted", "generating"):
+        raise ValueError("这篇正在生成中，等它出完再重出")
+    connection.execute(
+        "UPDATE buyershow_posts SET status='new', error='', next_at=NULL, image_keys='[]',"
+        " points=0, charged=0, updated_at=? WHERE run_id=? AND product_id=? AND idx=?",
+        (_now(), run_id, str(product_id), int(idx)))
+    connection.execute("UPDATE buyershow_runs SET status='running', updated_at=? WHERE run_id=?",
+                       (_now(), run_id))
+    _retry_locked(lambda: db.log(
+        connection, "", "local", "买家秀 · 重出单篇", f"第{int(idx)}篇 {product_id}",
+        detail=f"{run_id}：用干净主图重新出图（会重新花积分）"))
+    return {"run_id": run_id, "product_id": str(product_id), "idx": int(idx)}
+
+
+def reset_orphan_jimeng(connection):
+    """中台重启后收尾：把被重启打断的即梦篇标失败，不要干等 20 分钟超时。
+
+    即梦出图是在中台进程的线程里跑 CLI 的，进程一退这条篇就永远等不到结果；
+    平台后端通道不受影响（`submitted` 有远端 task_id，重启后照样能轮询），所以只动 jimeng。
+    先把已经落盘的认回来（`recover_jimeng`），剩下的才判死。
+    """
+    ensure_tables(connection)
+    try:
+        recover_jimeng(connection)
+    except Exception:  # noqa: BLE001
+        pass
+    rows = connection.execute(
+        "SELECT p.run_id, p.product_id, p.idx FROM buyershow_posts p"
+        " JOIN buyershow_runs r ON r.run_id=p.run_id"
+        " WHERE p.status='generating' AND COALESCE(r.provider,'')='jimeng'").fetchall()
+    for row in rows:
+        connection.execute(
+            "UPDATE buyershow_posts SET status='failed', error=?, updated_at=?"
+            " WHERE run_id=? AND product_id=? AND idx=?",
+            ("中台重启打断了这篇的即梦出图（图没下回来），重排失败篇即可重试", _now(),
+             row["run_id"], row["product_id"], row["idx"]))
+    if rows:
+        db.log(connection, "", "local", "买家秀 · 重启收尾", "已标记失败",
+               detail=f"{len(rows)} 篇即梦出图被重启打断，等重排")
+    return len(rows)
+
+
+def tick(connection):
+    """推进所有 running 的买家秀批次；返回是否有活干（供调度线程决定等待时长）。"""
+    ensure_tables(connection)
+    try:
+        _follow_uploads(connection)
+    except Exception:  # noqa: BLE001
+        pass
+    runs = connection.execute(
+        "SELECT * FROM buyershow_runs WHERE status='running' ORDER BY created_at LIMIT 4").fetchall()
+    if not runs:
+        return False
+    origin, token = _origin_token(connection)
+    if not token:
+        return False
+    busy = False
+    for run in runs:
+        run = dict(run)
+        # 即梦篇若图已落盘但写库失败过，先认回来再判进度
+        if str(run.get("provider") or "") == "jimeng":
+            try:
+                recover_jimeng(connection, run["run_id"])
+            except sqlite3.OperationalError:
+                pass
+        items = {row["product_id"]: dict(row) for row in connection.execute(
+            "SELECT * FROM buyershow_items WHERE run_id=?", (run["run_id"],))}
+        posts = [dict(row) for row in connection.execute(
+            "SELECT * FROM buyershow_posts WHERE run_id=? ORDER BY product_id, idx",
+            (run["run_id"],))]
+        # ⓪ 缺主图的篇先自愈：素材到了就回到 new，还没到就（再）派一次采集
+        try:
+            if _recover_missing_images(connection, run, items):
+                items = {row["product_id"]: dict(row) for row in connection.execute(
+                    "SELECT * FROM buyershow_items WHERE run_id=?", (run["run_id"],))}
+                posts = [dict(row) for row in connection.execute(
+                    "SELECT * FROM buyershow_posts WHERE run_id=? ORDER BY product_id, idx",
+                    (run["run_id"],))]
+        except sqlite3.OperationalError:
+            pass
+        in_flight = [post for post in posts if post["status"] in ("submitted", "generating")]
+        # 只有平台后端下单的篇才走 task 轮询；即梦由独立线程自己收尾
+        pollable = [post for post in in_flight if post["status"] == "submitted"]
+        pending = [post for post in posts if post["status"] == "new"]
+        active = [post for post in posts if post["status"] in ("new", "submitted", "generating")]
+        if not active:
+            # 还在等「采集商品素材」：别把批次收掉，采集落盘后会自动重排出图
+            if _has_pending_collect(connection, run["run_id"]):
+                busy = True
+                continue
+            _finish_run(connection, run)
+            continue
+        busy = True
+        # ⓪ 即梦线程若挂了，别让篇永远卡在 generating
+        for post in in_flight:
+            if post["status"] != "generating":
+                continue
+            started = _ts(post.get("submitted_at") or post.get("updated_at"))
+            if datetime.now(timezone.utc) - started > timedelta(minutes=TASK_TIMEOUT_MIN):
+                connection.execute(
+                    "UPDATE buyershow_posts SET status='failed', error=?, updated_at=? "
+                    "WHERE run_id=? AND product_id=? AND idx=?",
+                    (f"即梦生成超过 {TASK_TIMEOUT_MIN} 分钟未回，先记失败", _now(),
+                     run["run_id"], post["product_id"], post["idx"]))
+        # ① 轮询到期的在飞篇
+        for post in pollable:
+            if _ts(post.get("next_at") or post["updated_at"]) > datetime.now(timezone.utc):
+                continue
+            try:
+                _poll(connection, origin, token, run, post)
+            except client.PlatformError as error:
+                connection.execute(
+                    "UPDATE buyershow_posts SET error=?, next_at=?, updated_at=? "
+                    "WHERE run_id=? AND product_id=? AND idx=?",
+                    (str(error)[:200],
+                     (datetime.now(timezone.utc) + timedelta(seconds=POLL_INTERVAL * 2)).isoformat(),
+                     _now(), run["run_id"], post["product_id"], post["idx"]))
+        # ② 补位：把 new 的提交上去（在飞不超过 CONCURRENCY）
+        for post in pending:
+            if len(in_flight) >= CONCURRENCY:
+                break
+            item = items.get(post["product_id"])
+            if item is None or not item.get("input_oss_key"):
+                continue
+            try:
+                # 场景/文案两通道都要（纯文本，走原后端）；生图再分流
+                if not item.get("scenes"):
+                    _plan_scenes(connection, origin, token, run, item)
+                if not item.get("copies"):
+                    _plan_copy(connection, origin, token, run, item)
+                item = items[post["product_id"]] = dict(connection.execute(
+                    "SELECT * FROM buyershow_items WHERE run_id=? AND product_id=?",
+                    (run["run_id"], post["product_id"])).fetchone())
+                if str(run.get("provider") or "platform") == "jimeng":
+                    _submit_jimeng(connection, run, item, post)
+                    in_flight.append(post)
+                    continue
+                _submit(connection, origin, token, run, item, post)
+                in_flight.append(post)
+            except (client.PlatformError, RuntimeError) as error:
+                retryable = getattr(error, "retryable", False)
+                connection.execute(
+                    "UPDATE buyershow_posts SET status=?, error=?, updated_at=? "
+                    "WHERE run_id=? AND product_id=? AND idx=?",
+                    ("failed" if not retryable else "new", str(error)[:200], _now(),
+                     run["run_id"], post["product_id"], post["idx"]))
+    return busy
+
+
+def _finish_run(connection, run):
+    rows = connection.execute(
+        "SELECT status, publish, product_id FROM buyershow_posts WHERE run_id=?",
+        (run["run_id"],)).fetchall()
+    if any(row["status"] in ("new", "submitted", "generating") for row in rows):
+        return
+    generated = sum(1 for row in rows if row["status"] == "generated")
+    failed = sum(1 for row in rows if row["status"] in ("failed", "unconfirmed"))
+    points = int(connection.execute(
+        "SELECT points FROM buyershow_runs WHERE run_id=?", (run["run_id"],)).fetchone()["points"] or 0)
+    spent = ("即梦积分（不扣中台点数）" if str(run.get("provider") or "") == "jimeng"
+             else f"{points} 点")
+    connection.execute(
+        "UPDATE buyershow_runs SET status='done', updated_at=? WHERE run_id=?",
+        (_now(), run["run_id"]))
+    db.log(connection, run["shop_id"], "rpa", "买家秀 · 出图",
+           "完成" if not failed else "部分失败",
+           detail=f"出图 {generated}/{len(rows)} 篇，失败 {failed} 篇，消耗 {spent}")
+    if generated:
+        db.alert(connection, "info", "buyershow_review",
+                 f"买家秀出图完成：{generated} 篇待审核（消耗 {spent}）",
+                 shop_id=run["shop_id"])
+
+
+def todo(connection, limit=50):
+    """待人工处理的篇：图已进图片空间（space_ready）或上传失败（upload_failed）。"""
+    ensure_tables(connection)
+    origin, _token = _origin_token(connection)
+    rows = connection.execute(
+        "SELECT p.run_id, p.product_id, p.idx, p.status, p.publish, p.space_keyword,"
+        " p.space_state, p.title, p.body, p.topics, p.image_keys, p.error, p.updated_at,"
+        " r.shop_id, r.status AS run_status"
+        " FROM buyershow_posts p JOIN buyershow_runs r ON r.run_id = p.run_id"
+        " WHERE p.publish IN ('space_ready', 'upload_failed')"
+        " ORDER BY p.updated_at DESC LIMIT ?", (int(limit),)).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        try:
+            keys = json.loads(item.get("image_keys") or "[]")
+        except json.JSONDecodeError:
+            keys = []
+        try:
+            item["topics"] = json.loads(item.get("topics") or "[]")
+        except json.JSONDecodeError:
+            item["topics"] = []
+        item["image_urls"] = [client.local_image_url(key) for key in keys]
+        item["text"] = "\n".join(part for part in [item.get("title") or "",
+                                                    item.get("body") or "",
+                                                    " ".join(item["topics"])] if part).strip()
+        item.pop("image_keys", None)
+        out.append(item)
+    return {"count": len(out), "posts": out}
+
+
+def mark_published(connection, run_id, product_id, idx, note=""):
+    """人审后手动发布完成：记回执，publish → published。"""
+    ensure_tables(connection)
+    row = connection.execute(
+        "SELECT status, space_keyword FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+        (run_id, product_id, idx)).fetchone()
+    if row is None:
+        raise ValueError("这一篇不存在")
+    if row["status"] != "generated":
+        raise ValueError(f"这一篇还没出图（status={row['status']}）")
+    connection.execute(
+        "UPDATE buyershow_posts SET publish='published', space_state=?, error='', updated_at=? "
+        "WHERE run_id=? AND product_id=? AND idx=?",
+        (str(note or "人工确认已发布")[:200], _now(), run_id, product_id, idx))
+    left = connection.execute(
+        "SELECT COUNT(*) AS n FROM buyershow_posts WHERE run_id=? AND publish NOT IN "
+        "('published','discarded')", (run_id,)).fetchone()["n"]
+    if not left:
+        connection.execute("UPDATE buyershow_runs SET status='published', updated_at=? WHERE run_id=?",
+                           (_now(), run_id))
+    db.log(connection, "basichouse_jituan", "rpa", "买家秀 · 标记已发布", "成功",
+           detail=f"{run_id} 第{idx}篇 {row['space_keyword'] or ''}")
+    return {"ok": True, "run_id": run_id, "product_id": product_id, "idx": idx, "remaining": left}
+
+
+def image_src(key):
+    """回执里的图地址：local: 开头是本机文件（走本地代理），其它走后端代理。"""
+    key = str(key or "")
+    return client.local_image_url(key)
+
+
+def run_state(connection, run_id):
+    ensure_tables(connection)
+    run = connection.execute("SELECT * FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
+    if run is None:
+        return None
+    origin, _token = _origin_token(connection)
+    items = [dict(row) for row in connection.execute(
+        "SELECT * FROM buyershow_items WHERE run_id=?", (run_id,))]
+    posts = [dict(row) for row in connection.execute(
+        "SELECT * FROM buyershow_posts WHERE run_id=? ORDER BY product_id, idx", (run_id,))]
+    for item in items:
+        for key in ("scenes", "copies", "product_meta"):
+            try:
+                item[key] = json.loads(item.get(key) or "[]")
+            except json.JSONDecodeError:
+                item[key] = []
+    for post in posts:
+        for key in ("image_keys", "topics", "pick"):
+            try:
+                post[key] = json.loads(post.get(key) or "[]")
+            except json.JSONDecodeError:
+                post[key] = []
+        post["image_urls"] = [client.local_image_url(key) for key in (post["image_keys"] or [])]
+    total = len(posts)
+    generated = sum(1 for post in posts if post["status"] == "generated")
+    failed = sum(1 for post in posts if post["status"] in ("failed", "unconfirmed"))
+    queued = sum(1 for post in posts if post["status"] == "new")
+    running = sum(1 for post in posts if post["status"] in ("submitted", "generating"))
+    cancelled = sum(1 for post in posts if post["status"] == "cancelled")
+    points = int(dict(run).get("points") or 0)
+    spent = ("即梦积分（不扣中台点数）" if str(dict(run).get("provider") or "") == "jimeng"
+             else f"实扣 {points} 点")
+    return {
+        "run": dict(run),
+        "items": items,
+        "posts": posts,
+        "summary": {
+            "total": total,
+            "generated": generated,
+            "failed": failed,
+            "queued": queued,
+            "running": running,
+            "cancelled": cancelled,
+            "points": points,
+            "line": (f"买家秀 · 出图 {generated}/{total} 篇 · 出图中 {running} 篇"
+                     f" · 排队 {queued} 篇 · 失败 {failed} 篇"
+                     + (f" · 已取消 {cancelled} 篇" if cancelled else "")
+                     + f" · 消耗 {spent}"),
+        },
+    }
+
+
+def retry_missing(connection, run_id, picks_products=None):
+    """把「没有主图」拦下来的篇救回来：重新取主图 → 传 OSS → 篇回到 new，pipeline 会重新排。
+
+    先跑一次采集（`engine.enqueue_collect_materials`）再调它，就形成「采集 → 重试」的闭环。
+    """
+    ensure_tables(connection)
+    run = connection.execute("SELECT * FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
+    if run is None:
+        raise ValueError("批次不存在")
+    run = dict(run)
+    origin, token = _origin_token(connection)
+    if not token:
+        raise ValueError("还没有平台 token：先在买家秀页点「读平台 token」")
+    wanted = set(str(item) for item in (picks_products or []))
+    items = [dict(row) for row in connection.execute(
+        "SELECT * FROM buyershow_items WHERE run_id=?", (run_id,))]
+    retried, missing, failed = [], [], []
+    for item in items:
+        product_id = str(item["product_id"])
+        if wanted and product_id not in wanted:
+            continue
+        # 只处理「还有失败篇」的商品；同一商品已经生好的篇不动
+        broken = connection.execute(
+            "SELECT COUNT(*) AS n FROM buyershow_posts WHERE run_id=? AND product_id=?"
+            " AND status='failed'", (run_id, product_id)).fetchone()["n"]
+        if not broken:
+            continue
+        key = str(item.get("input_oss_key") or "")
+        if not key:
+            source = resolve_main_image(product_id, run.get("shop_id") or "")
+            if not source:
+                missing.append(product_id)
+                continue
+            try:
+                key = client.upload_image(origin, token, source)
+            except client.PlatformError as error:
+                failed.append({"product_id": product_id, "error": str(error)[:120]})
+                continue
+            connection.execute(
+                "UPDATE buyershow_items SET input_oss_key=?, error='', updated_at=?"
+                " WHERE run_id=? AND product_id=?", (key, _now(), run_id, product_id))
+        connection.execute(
+            "UPDATE buyershow_posts SET status='new', error='', next_at=NULL, updated_at=?"
+            " WHERE run_id=? AND product_id=? AND status='failed'", (_now(), run_id, product_id))
+        retried.append(product_id)
+    if retried:
+        connection.execute("UPDATE buyershow_runs SET status='running', updated_at=? WHERE run_id=?",
+                           (_now(), run_id))
+    _retry_locked(lambda: db.log(
+        connection, run.get("shop_id") or "", "rpa", "买家秀 · 重试缺图篇",
+        "已重排" if retried else "没有可重排的篇",
+        detail=f"恢复 {len(retried)} 个商品｜仍缺主图 {len(missing)} 个｜失败 {len(failed)} 个"))
+    return {"retried": retried, "missing": missing, "failed": failed}
+
+
+def resume_run(connection, run_id):
+    """「暂停」之后接着跑：把人工终止取消掉的篇放回 new，批次回到 running。
+
+    只恢复**已经有主图**的商品（items.input_oss_key 非空）；没有素材的篇留着 cancelled，
+    免得又把一轮失败刷出来。
+    """
+    ensure_tables(connection)
+    run = connection.execute("SELECT * FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
+    if run is None:
+        raise ValueError("批次不存在")
+    origin, token = _origin_token(connection)
+    if not token:
+        raise ValueError("还没有平台 token：先在买家秀页点「读平台 token」")
+    ready = [row["product_id"] for row in connection.execute(
+        "SELECT product_id FROM buyershow_items WHERE run_id=? AND COALESCE(input_oss_key,'')!=''",
+        (run_id,))]
+    restored = 0
+    for product_id in ready:
+        restored += connection.execute(
+            "UPDATE buyershow_posts SET status='new', error='', next_at=NULL, updated_at=?"
+            " WHERE run_id=? AND product_id=? AND status='cancelled'",
+            (_now(), run_id, product_id)).rowcount
+    left = connection.execute(
+        "SELECT COUNT(*) AS n FROM buyershow_posts WHERE run_id=? AND status='cancelled'",
+        (run_id,)).fetchone()["n"]
+    if restored:
+        connection.execute("UPDATE buyershow_runs SET status='running', updated_at=? WHERE run_id=?",
+                           (_now(), run_id))
+    _retry_locked(lambda: db.log(
+        connection, run["shop_id"] or "", "local", "买家秀 · 恢复批次",
+        "已恢复" if restored else "没有可恢复的篇",
+        detail=f"{run_id}：放回队列 {restored} 篇｜仍取消 {left} 篇（缺主图）"))
+    return {"run_id": run_id, "restored": restored, "left": left}
+
+
+def stop_run(connection, run_id):
+    """人工终止一批：没出图的篇直接取消，队列里属于本批的采集任务一起撤掉。
+
+    注意「叫不回来」的部分：已经提交给平台的在飞篇（`submitted`/`generating`）钱已经付了，
+    平台不会退点，它们会在下一轮 `_poll` 落成 generated/failed；
+    但批次转 `cancelled` 之后 `tick` 不再推进它，也不会再往平台上提交新的篇。
+    """
+    ensure_tables(connection)
+    run = connection.execute("SELECT * FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
+    if run is None:
+        raise ValueError("批次不存在")
+    before = {row["status"]: row["n"] for row in connection.execute(
+        "SELECT status, COUNT(*) AS n FROM buyershow_posts WHERE run_id=? GROUP BY 1", (run_id,))}
+    active = connection.execute(
+        "UPDATE buyershow_posts SET status='cancelled', error='人工终止', updated_at=?"
+        " WHERE run_id=? AND status IN ('new','submitted','generating')",
+        (_now(), run_id)).rowcount
+    connection.execute("UPDATE buyershow_runs SET status='cancelled', updated_at=? WHERE run_id=?",
+                       (_now(), run_id))
+    # 撤掉还在排队、属于本批的采集任务（已经采完的不动，图留着还能复用到别的批次）
+    dropped = 0
+    for row in connection.execute(
+            "SELECT rpa_id, payload FROM rpa_queue WHERE action='collect_product'"
+            " AND status='queued'").fetchall():
+        try:
+            queued = json.loads(row["payload"] or "{}")
+        except ValueError:
+            continue
+        if str(queued.get("run_id") or "") != run_id:
+            continue
+        dropped += connection.execute(
+            "UPDATE rpa_queue SET status='cancelled', result=?, updated_at=?"
+            " WHERE rpa_id=? AND status='queued'",
+            (json.dumps({"cancelled": "批次已终止，不再采集"}, ensure_ascii=False),
+             _now(), row["rpa_id"])).rowcount
+    _retry_locked(lambda: db.log(
+        connection, run["shop_id"] or "", "local", "买家秀 · 终止批次", "已终止",
+        detail=f"{run_id}：取消 {active} 篇｜撤销排队采集 {dropped} 个｜"
+               f"终止前 生成中 {before.get('generating', 0)} 已提交 {before.get('submitted', 0)}"))
+    return {"run_id": run_id, "cancelled_posts": active, "cancelled_jobs": dropped,
+            "inflight": int(before.get("generating", 0)) + int(before.get("submitted", 0))}
+
+
+def review(connection, run_id, action, selected=None, picks=None):
+    """审核：publish=按勾选派生新批次发布；discard=这批不发（图与点数保留）。"""
+    ensure_tables(connection)
+    run = connection.execute("SELECT * FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
+    if run is None:
+        raise ValueError("批次不存在")
+    if action == "discard":
+        connection.execute("UPDATE buyershow_runs SET status='discarded', updated_at=? WHERE run_id=?",
+                           (_now(), run_id))
+        # 注意：不要在这里塞 ok=True —— api 层是 jsonify(ok=True, **result),
+        # 会撞成「got multiple values for keyword argument 'ok'」直接 500
+        return {"action": "discard"}
+    if action != "publish":
+        raise ValueError("action 只能是 publish 或 discard")
+    wanted = set(selected or [])
+    for key, value in (picks or {}).items():
+        wanted.add(key)
+    rows = connection.execute(
+        "SELECT * FROM buyershow_posts WHERE run_id=? ORDER BY product_id, idx", (run_id,)).fetchall()
+    chosen = [dict(row) for row in rows if f"{row['product_id']}:{row['idx']}" in wanted]
+    if not chosen:
+        raise ValueError("没有勾选任何一篇")
+    origin, _token = _origin_token(connection)
+    short = str(run_id).replace("bs-", "")[-6:]
+    queued = []
+    skipped = []
+    for row in chosen:
+        # 幂等：正在传/已经传好（space_ready）/已发布的篇不再重复下单
+        if str(row.get("publish") or "") in ("uploading", "uploaded", "space_ready", "published"):
+            skipped.append({"product_id": row["product_id"], "idx": row["idx"],
+                            "publish": row["publish"]})
+            continue
+        pick = (picks or {}).get(f"{row['product_id']}:{row['idx']}")
+        images = json.loads(row.get("image_keys") or "[]")
+        if pick is not None:
+            if len(set(pick)) < 3:
+                raise ValueError("每篇至少保留 3 张图")
+            images = [images[int(value)] for value in sorted({int(value) for value in pick})
+                      if 0 <= int(value) < len(images)]
+        if len(images) != 4:
+            raise ValueError(f"第 {row['idx']} 篇按勾选剩 {len(images)} 张，发布要 4 张")
+        # 关键词必须**带上商品**：同一批次里两个商品都有「第 1 篇」，
+        # 只用 run 尾号 + 篇号会撞成同一个关键词，图片空间回查就分不清是谁的图
+        keyword = f"种草{short}-{str(row['product_id'])[-4:]}p{row['idx']}"
+        urls = [_publish_url(origin, key) for key in images]
+        names = [f"{keyword}-{index}.jpg" for index in range(1, len(images) + 1)]
+        from . import engine as engine_module
+        rpa_id = engine_module.enqueue_buyershow_space_upload(
+            connection, run["shop_id"], keyword, urls, names)
+        connection.execute(
+            "UPDATE buyershow_posts SET pick=?, publish='uploading', space_keyword=?,"
+            " space_rpa=?, space_state='queued', updated_at=? "
+            "WHERE run_id=? AND product_id=? AND idx=?",
+            (json.dumps(sorted({int(value) for value in (pick or [0, 1, 2, 3])})), keyword,
+             rpa_id, _now(), run_id, row["product_id"], row["idx"]))
+        queued.append({"product_id": row["product_id"], "idx": row["idx"],
+                       "keyword": keyword, "rpa_id": rpa_id})
+    connection.execute("UPDATE buyershow_runs SET status='reviewed', updated_at=? WHERE run_id=?",
+                       (_now(), run_id))
+    return {"action": "publish", "queued": len(queued), "uploads": queued, "skipped": skipped}

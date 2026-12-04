@@ -1,0 +1,42 @@
+:root {
+  color-scheme: light;
+  font: 13px/1.55 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  color: #0f172a;
+  background: #f4f5f8;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+
+.head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.head h1 { margin: 0; font-size: 16px; }
+.head p { margin: 2px 0 0; color: #6b7690; font-size: 11.5px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: #94a3b8; box-shadow: 0 0 0 4px rgba(148, 163, 184, .18); }
+.dot.ok { background: #12805c; box-shadow: 0 0 0 4px rgba(18, 128, 92, .18); }
+.dot.off { background: #c02525; box-shadow: 0 0 0 4px rgba(192, 37, 37, .16); }
+.dot.busy { background: #b45309; box-shadow: 0 0 0 4px rgba(180, 83, 9, .16); }
+
+.card { background: #fff; border: 1px solid #e5e8f0; border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 9px; }
+.card h2 { margin: 0; font-size: 12.5px; color: #334155; }
+label { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: #526176; }
+input[type=text] { border: 1px solid #d3d8e6; border-radius: 8px; padding: 6px 8px; font: inherit; color: #0f172a; }
+input:focus { outline: none; border-color: #4f46e5; box-shadow: 0 0 0 3px rgba(79, 70, 229, .12); }
+.row { display: flex; gap: 14px; flex-wrap: wrap; }
+.check { flex-direction: row; align-items: center; gap: 5px; color: #334155; }
+
+button {
+  padding: 7px 11px; border: 1px solid #d3d8e6; border-radius: 8px; background: #fff;
+  color: #312e81; font: inherit; font-weight: 550; cursor: pointer;
+}
+button:hover { border-color: #a9b2c8; }
+button:disabled { opacity: .55; cursor: not-allowed; }
+button.primary { background: #4f46e5; border-color: #4f46e5; color: #fff; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+
+.hint { margin: 0; color: #6b7690; font-size: 11px; line-height: 1.5; }
+.log { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 260px; overflow-y: auto; }
+.log li { border-left: 3px solid #cbd5e1; padding: 4px 0 4px 8px; font-size: 11.5px; color: #334155; }
+.log li.error, .log li.failed { border-color: #c02525; color: #991b1b; }
+.log li.submitted, .log li.collect { border-color: #12805c; color: #065f46; }
+.log li.needs_review, .log li.claim { border-color: #b45309; }
+.log time { display: block; color: #93a0b8; font-size: 10px; }

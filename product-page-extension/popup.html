@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>内容运营中台 · 执行端</title>
+  <style>
+    :root { color-scheme: light; font: 13px/1.5 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; color: #0f172a; }
+    body { box-sizing: border-box; width: 286px; margin: 0; padding: 14px; }
+    h1 { margin: 0; font-size: 14px; }
+    p { margin: 6px 0 0; color: #6b7690; font-size: 11.5px; }
+    .stack { display: flex; flex-direction: column; gap: 7px; margin-top: 12px; }
+    button { padding: 8px 10px; border: 1px solid #d3d8e6; border-radius: 8px; background: #fff; color: #312e81; font: inherit; font-weight: 550; cursor: pointer; }
+    button.primary { background: #4f46e5; border-color: #4f46e5; color: #fff; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    #status { font-weight: 650; color: #0f172a; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>内容运营中台 · 执行端</h1>
+  <p id="status">读取中…</p>
+  <div class="stack">
+    <button class="primary" id="collect">采集当前商品素材到中台</button>
+    <button id="poll">领取并执行一次发布任务</button>
+    <button id="panel">打开侧栏面板</button>
+    <button id="open">打开中台控制台</button>
+  </div>
+  <p id="hint"></p>
+  <script src="popup.js"></script>
+</body>
+</html>

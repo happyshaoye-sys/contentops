@@ -1,0 +1,56 @@
+{
+  "manifest_version": 3,
+  "name": "内容运营中台 · 集团店执行端",
+  "version": "3.78.1",
+  "minimum_chrome_version": "116",
+  "description": "内容运营中台的 RPA 执行端：采集商品素材回传中台、领取并执行发布任务、批量提报商机与新品报名、回传平台回执。",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms",
+    "sidePanel",
+    "activeTab",
+    "debugger",
+    "cookies"
+  ],
+  "host_permissions": [
+    "https://item.taobao.com/*",
+    "https://detail.tmall.com/*",
+    "https://qn.taobao.com/*",
+    "https://myseller.taobao.com/*",
+    "https://creator.guanghe.taobao.com/*",
+    "https://sale.tmall.com/*",
+    "http://127.0.0.1:18765/*",
+    "http://localhost:18765/*",
+    "https://h5api.m.taobao.com/*",
+    "https://*.taobao.com/*",
+    "https://app.petermiao1996.top/*",
+    "https://gemini.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "内容运营中台 · 执行端",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://creator.guanghe.taobao.com/*",
+        "https://qn.taobao.com/*",
+        "https://myseller.taobao.com/*",
+        "https://sale.tmall.com/*"
+      ],
+      "js": [
+        "rpa_agent.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

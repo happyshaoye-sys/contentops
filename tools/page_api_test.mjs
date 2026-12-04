@@ -1,0 +1,126 @@
+// 验证 page_api.js：md5 正确性 + 三条接口（列表/商品/提报）+ 无 SDK 时的 fetch 兜底。
+// 用法：node tools/page_api_test.mjs
+import {createHash} from "node:crypto";
+import {pageOpportunityApi} from "../product-page-extension/page_api.js";
+
+const problems = [];
+const check = (ok, name, extra = "") => {
+  console.log(`${ok ? "ok  " : "FAIL"}  ${name}${extra ? ` · ${extra}` : ""}`);
+  if (!ok) problems.push(name);
+};
+
+// ---- 假页面：mtop SDK + fetch + cookie ----
+const calls = [];
+const fetchLog = [];
+globalThis.document = {
+  get cookie() { return "_m_h5_tk=abcdef123456_1795600000000; other=1"; },
+  querySelectorAll: () => [],
+};
+
+function fakeSuccess(api, params) {
+  if (api === "mtop.alibaba.spo.opportunity.list.query") {
+    return {ret: ["SUCCESS::调用成功"], data: {result: {opportunityList: [
+      {opportunityId: "167530321", opportunityName: "复古运动风", labelCount: 2, opportunityType: 14},
+      {opportunityId: "167530322", opportunityName: "费尔岛风", labelCount: 2, opportunityType: 14},
+    ]}}};
+  }
+  if (api === "mtop.alibaba.spo.opportunity.related.item.list.query") {
+    return {ret: ["SUCCESS::调用成功"], data: {result: {itemList: [
+      {itemId: "1014417112783", itemTitle: "百家好毛色简约长袖T恤女秋冬内搭"},
+      {itemId: "979734579639", itemTitle: "百家好连帽长袖T恤女士秋冬假两件"},
+      {itemId: "989171709858", itemTitle: "百家好轻薄羽绒半身裙冬季新款"},
+    ]}}};
+  }
+  if (api === "mtop.alibaba.spo.opportunity.item.report") {
+    return {ret: ["SUCCESS::调用成功"], data: {success: true, reportedCount: 2}};
+  }
+  return null;
+}
+
+globalThis.fetch = async (url) => {
+  fetchLog.push(url);
+  const parsed = new URL(url);
+  const api = parsed.searchParams.get("api");
+  const body = fakeSuccess(api, parsed.searchParams.get("data"));
+  return {ok: true, json: async () => body || {ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"], data: null},
+    text: async () => JSON.stringify(body || {ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"]})};
+};
+
+globalThis.lib = {mtop: {request(params, onSuccess, onError) {
+  calls.push({api: params.api, data: params.data, via: "sdk"});
+  const body = fakeSuccess(String(params.api));
+  if (body) onSuccess(body);
+  else onError({ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"], message: "api not found"});
+}}};
+
+// 1) 读取：列表 + 商品
+const discover = await pageOpportunityApi({mode: "discover", readProducts: true, maxCards: 5});
+check(!discover.error, "接口版读取没有报错", discover.error || "");
+check(discover.api === "mtop.alibaba.spo.opportunity.list.query", "自动找到商机列表接口", discover.api);
+check((discover.rows || []).length === 2, "读到 2 个商机", `${(discover.rows || []).length} 个`);
+const first = (discover.rows || [])[0] || {};
+check(first.opportunityId === "167530321", "商机带 opportunityId", first.opportunityId);
+check((first.items || []).length === 3, "首个商机读到 3 条商品", `${(first.items || []).length} 条`);
+check((first.items || [])[0]?.itemId === "1014417112783", "商品带真实 itemId",
+  (first.items || [])[0]?.itemId || "");
+check((first.items || [])[0]?.title?.includes("百家好"), "商品带标题",
+  (first.items || [])[0]?.title || "");
+check((discover.tried || []).length >= 1 && (discover.tried || [])[0].found > 0,
+  "记录候选接口探测结果", (discover.tried || []).map((row) => `${row.api.split(".").pop()}:${row.found}`).join(","));
+
+// 2) 提报
+const report = await pageOpportunityApi({mode: "report", opportunityId: "167530321",
+  itemIds: ["1014417112783", "979734579639"]});
+check(report.ok === true, "提报接口返回成功", JSON.stringify(report.result || {}).slice(0, 80));
+const reportCall = calls.filter((row) => row.api.endsWith("item.report")).pop();
+check(reportCall?.data?.itemIds === "1014417112783,979734579639", "提报参数是逗号分隔商品 ID",
+  reportCall?.data?.itemIds || "");
+check(reportCall?.data?.opportunityIds === "167530321", "提报参数带商机 ID",
+  reportCall?.data?.opportunityIds || "");
+check(Number(reportCall?.data?.opportunityType) === 14, "提报参数带 opportunityType=14",
+  String(reportCall?.data?.opportunityType));
+
+// 2b) 超过 50 件要自动拆批
+const manyIds = Array.from({length: 120}, (_, index) => String(1800000000000 + index));
+const batchReport = await pageOpportunityApi({mode: "report", opportunityId: "167530321", itemIds: manyIds});
+check(batchReport.batches === 3, "120 件自动拆成 3 批", `${batchReport.batches} 批`);
+check(batchReport.total === 120, "拆批后总件数不变", String(batchReport.total));
+const chunkSizes = (batchReport.results || []).map((row) => row.count);
+check(JSON.stringify(chunkSizes) === JSON.stringify([50, 50, 20]), "每批不超过 50 件", JSON.stringify(chunkSizes));
+
+// 3) 没有 SDK 时走 fetch 兜底，并且 sign 必须是 md5(token&t&appKey&data)
+const savedLib = globalThis.lib;
+globalThis.lib = {};
+const noSdk = await pageOpportunityApi({mode: "discover", readProducts: false, maxCards: 2});
+check((noSdk.rows || []).length === 2, "没有 SDK 时用 fetch 兜底也能读到列表", `${(noSdk.rows || []).length} 个`);
+check(fetchLog.length > 0, "确实发起了 fetch", `${fetchLog.length} 次`);
+const sample = new URL(fetchLog[0]);
+const dataText = sample.searchParams.get("data");
+const expectSign = createHash("md5")
+  .update(`abcdef123456&${sample.searchParams.get("t")}&12574478&${dataText}`)
+  .digest("hex");
+check(sample.searchParams.get("sign") === expectSign, "sign 与标准 md5 一致", sample.searchParams.get("sign"));
+check(sample.searchParams.get("appKey") === "12574478", "appKey 正确", sample.searchParams.get("appKey"));
+
+// 4) 回退链：前几个候选接口都失败时，还能靠后面的候选找到（SDK 与 fetch 都失败，只看候选顺序）
+const savedFetch = globalThis.fetch;
+globalThis.fetch = async () => ({ok: true, json: async () => ({ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"]})});
+globalThis.lib = {mtop: {request(params, onSuccess, onError) {
+  const api = String(params.api);
+  if (api === "mtop.alibaba.spo.opportunity.search.query") {
+    onSuccess({data: {result: {list: [{opportunityId: "999", opportunityName: "回退命中", opportunityType: 14}]}}});
+    return;
+  }
+  onError({ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"], message: "api not found"});
+}}};
+const fallback = await pageOpportunityApi({mode: "discover", readProducts: false, maxCards: 1});
+check(fallback.api === "mtop.alibaba.spo.opportunity.search.query", "回退到第 4 个候选接口才命中", fallback.api);
+check((fallback.rows || [])[0]?.opportunityId === "999", "回退结果正确", (fallback.rows || [])[0]?.opportunityId || "");
+check((fallback.tried || []).filter((row) => row.found === 0).length >= 3, "记录到 3 次失败尝试",
+  `${(fallback.tried || []).filter((row) => row.found === 0).length} 次`);
+globalThis.lib = savedLib;
+globalThis.fetch = savedFetch;
+
+console.log();
+console.log(problems.length ? `有 ${problems.length} 项不通过：${problems.join(" / ")}` : "接口逻辑全部通过");
+process.exitCode = problems.length ? 1 : 0;

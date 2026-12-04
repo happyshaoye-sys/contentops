@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>内容运营中台 · V2.4</title>
+  <link rel="stylesheet" href="/assets/css/style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M9 22V10h4l3 7 3-7h4v12h-3v-7l-2.6 6h-2.8L12 15v7H9z' fill='white'/%3E%3C/svg%3E">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">内</span>
+        <div class="brand-text">
+          <strong>内容运营中台</strong>
+          <small>V2.4 · 成片 / 光合 / 搜推 / 主图视频 / 商机发现</small>
+        </div>
+      </div>
+      <nav class="nav" id="nav" aria-label="主菜单"></nav>
+      <div class="sidebar-foot">
+        <div class="pulse" id="engine-pulse">
+          <span class="dot"></span><span id="engine-text">调度引擎连接中…</span>
+        </div>
+        <div class="sidebar-meta" id="sidebar-meta"></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="view-title">总览看板</h1>
+          <p id="view-subtitle">共享能力层与五大业务模块的实时状态</p>
+        </div>
+        <div class="topbar-actions">
+          <div class="shop-switch" id="shop-switch"></div>
+          <button class="btn btn-ghost" id="btn-refresh" type="button" title="刷新当前视图">
+            <span class="ico">⟳</span>刷新
+          </button>
+          <button class="btn btn-primary" id="btn-new-task" type="button">
+            <span class="ico">＋</span>新建生产任务
+          </button>
+        </div>
+      </header>
+      <div class="banner" id="banner" hidden></div>
+      <section class="view" id="view" aria-live="polite"></section>
+    </main>
+  </div>
+
+  <div class="drawer" id="drawer" hidden>
+    <div class="drawer-backdrop" data-close-drawer></div>
+    <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <header class="drawer-head">
+        <div>
+          <h2 id="drawer-title">任务详情</h2>
+          <p id="drawer-subtitle"></p>
+        </div>
+        <button class="icon-btn" type="button" data-close-drawer aria-label="关闭">✕</button>
+      </header>
+      <div class="drawer-body" id="drawer-body"></div>
+    </div>
+  </div>
+
+  <div class="modal" id="modal" hidden>
+    <div class="modal-backdrop" data-close-modal></div>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <header class="modal-head">
+        <h2 id="modal-title">新建</h2>
+        <button class="icon-btn" type="button" data-close-modal aria-label="关闭">✕</button>
+      </header>
+      <div class="modal-body" id="modal-body"></div>
+      <footer class="modal-foot" id="modal-foot"></footer>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+  <script type="module" src="/assets/js/app.js"></script>
+</body>
+</html>

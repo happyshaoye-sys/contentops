@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · 内容运营中台</title>
+  <link rel="stylesheet" href="/assets/css/style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M9 22V10h4l3 7 3-7h4v12h-3v-7l-2.6 6h-2.8L12 15v7H9z' fill='white'/%3E%3C/svg%3E">
+</head>
+<body class="login-body">
+  <main class="login-card">
+    <div class="login-brand">
+      <span class="brand-mark">内</span>
+      <div class="brand-text">
+        <strong>内容运营中台</strong>
+        <small>V2.4 · 成片 / 光合 / 搜推 / 主图视频 / 商机发现</small>
+      </div>
+    </div>
+    <form id="login-form" autocomplete="on">
+      <label class="field">用户名
+        <input id="login-user" name="username" type="text" value="admin"
+               autocomplete="username" autocapitalize="off" spellcheck="false" required>
+      </label>
+      <label class="field">密码
+        <input id="login-pass" name="password" type="password"
+               autocomplete="current-password" required>
+      </label>
+      <label class="login-remember">
+        <input id="login-remember" type="checkbox"> <span>在这台机器上保持登录 7 天</span>
+      </label>
+      <div id="login-error" class="notice danger" hidden></div>
+      <button class="btn btn-primary login-submit" type="submit" id="login-submit">登录</button>
+    </form>
+    <p class="hint login-foot">
+      第一次使用：初始密码在项目目录 <span class="mono">data/首次登录.txt</span>，登录后请立刻修改。<br>
+      忘记密码：在服务器上运行 <span class="mono">python tools/reset_admin.py</span>。
+    </p>
+  </main>
+  <script src="/assets/js/login.js"></script>
+</body>
+</html>

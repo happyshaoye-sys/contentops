@@ -1,0 +1,31 @@
+# 行尾统一：cmd/bat/ps1 必须是 CRLF（cmd.exe 读 LF 会解析错行，会变成 'uncher.cmd' 那种怪错误）
+* text=auto
+
+*.cmd   text eol=crlf
+*.bat   text eol=crlf
+*.ps1   text eol=crlf
+
+*.py    text eol=lf
+*.js    text eol=lf
+*.mjs   text eol=lf
+*.cjs   text eol=lf
+*.json  text eol=lf
+*.css   text eol=lf
+*.html  text eol=lf
+*.md    text eol=lf
+*.txt   text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+
+# 二进制：别做行尾/文本转换
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.webp  binary
+*.gif   binary
+*.mp4   binary
+*.mov   binary
+*.zip   binary
+*.exe   binary
+*.db    binary
+*.sqlite3 binary
