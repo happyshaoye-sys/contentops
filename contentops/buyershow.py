@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -128,7 +129,7 @@ def ensure_tables(connection):
     for name in ("space_keyword", "space_rpa", "space_state", "submitted_at", "archive_dir",
                  "video_key", "video_status", "video_prompt", "video_archive_dir",
                  "guanghe_work_id", "guanghe_work_status", "guanghe_checked_at",
-                 "soutui_status", "soutui_at",
+                 "soutui_status", "soutui_at", "soutui_detail",
                  # 原样存下发出去的出图提示词：以后核对"这张图是哪句 prompt 出的"不用再猜代码
                  "image_prompt"):
         if name not in columns:
@@ -136,6 +137,61 @@ def ensure_tables(connection):
     run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_runs)")}
     if "provider" not in run_columns:
         connection.execute("ALTER TABLE buyershow_runs ADD COLUMN provider TEXT DEFAULT 'platform'")
+
+
+def soutui_detail(status, payload, result):
+    """只存买家秀展示所需的信息。旧执行端的 index 包含预览、商品等图片，不能当原图号。"""
+    if status not in ("failed", "slot_full", "selfcheck"):
+        return ""
+    facts = result.get("facts") or {}
+    quality = facts.get("quality") or {}
+    flags = [item for item in quality.get("flagged") or [] if isinstance(item, dict)]
+    message = str(result.get("message") or "").strip()
+    hits = " ".join(str(hit) for hit in quality.get("textHits") or [])
+    labels = [str(item.get("text") or "") for item in flags]
+    evidence = " ".join([*labels, hits, message])
+    if re.search(r"疑似\s*劣质\s*AI", evidence, re.I):
+        label = "疑似劣质 AI"
+    else:
+        label = next((text[:40] for text in labels if text), "")
+    images = {}
+    if flags or hits or label:
+        label = label or "图片质量异常"
+        numbers = payload.get("image_numbers") or []
+        total = quality.get("total")
+        basis = quality.get("indexBasis")
+        drawer = []
+        for item in flags:
+            index = item.get("index")
+            if type(index) is not int or type(total) is not int or not 1 <= index <= total:
+                continue
+            if basis == "drawer":
+                drawer.append(index)
+            elif basis == "upload" and total == len(numbers) and type(numbers[index - 1]) is int:
+                text = str(item.get("text") or label)[:40]
+                images[numbers[index - 1]] = label if text.startswith("疑似劣质") else text
+        if images:
+            reason = "；".join(
+                "第 " + "、".join(str(i) for i in sorted(images) if images[i] == text) + " 张" + text
+                for text in dict.fromkeys(images.values()))
+        elif drawer:
+            positions = "、".join(map(str, sorted(set(drawer))))
+            reason = f"发布页第 {positions} 张{label}（未匹配原图）"
+        else:
+            reason = f"{label}（未定位到具体图片）"
+        if status == "slot_full":
+            reason = "坑位已满，" + reason
+    elif status == "selfcheck" and result.get("state") == "ok":
+        return ""
+    else:
+        reason = message.replace("搜推素材发视频出错：", "").removeprefix("搜推素材：")
+        steps = [s for s in facts.get("steps") or [] if isinstance(s, dict) and s.get("ok") is False]
+        if any("Another debugger is already attached" in str(s.get("detail")) for s in steps):
+            reason = "浏览器调试通道被占用，未能连接搜推发布页"
+        elif not reason and steps:
+            reason = str(steps[-1].get("detail") or steps[-1].get("name") or "")
+        reason = reason or str(result.get("error_type") or "回执未提供失败原因")
+    return json.dumps({"reason": reason[:300], "images": images}, ensure_ascii=False)
 
 
 def resolve_main_image(product_id, shop_id):
@@ -1144,7 +1200,7 @@ def regenerate_post(connection, run_id, product_id, idx):
         raise ValueError("这篇正在生成中，等它出完再重出")
     connection.execute(
         "UPDATE buyershow_posts SET status='new', error='', next_at=NULL, image_keys='[]',"
-        " points=0, charged=0, updated_at=? WHERE run_id=? AND product_id=? AND idx=?",
+        " points=0, charged=0, soutui_detail='', updated_at=? WHERE run_id=? AND product_id=? AND idx=?",
         (_now(), run_id, str(product_id), int(idx)))
     connection.execute("UPDATE buyershow_runs SET status='running', updated_at=? WHERE run_id=?",
                        (_now(), run_id))
@@ -1398,6 +1454,10 @@ def run_state(connection, run_id):
             except json.JSONDecodeError:
                 post[key] = []
         post["image_urls"] = [client.local_image_url(key) for key in (post["image_keys"] or [])]
+        try:
+            post["soutui_detail"] = json.loads(post.get("soutui_detail") or "{}")
+        except (TypeError, ValueError):
+            post["soutui_detail"] = {}
     total = len(posts)
     generated = sum(1 for post in posts if post["status"] == "generated")
     failed = sum(1 for post in posts if post["status"] in ("failed", "unconfirmed"))

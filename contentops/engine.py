@@ -1437,16 +1437,17 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
     except (TypeError, ValueError):
         return None, "图片不是合法 JSON"
     root = Path(db.DATA).resolve().parent
-    all_paths = []
-    for key in image_keys:
+    # 保留图墙原始下标，缺文件、只勾部分和压缩改名都不应改变原图号。
+    all_paths = {}
+    for index, key in enumerate(image_keys):
         text = str(key or "")
         if text.startswith("local:"):
             target = (root / text.split(":", 1)[1]).resolve()
             if target.is_file():
-                all_paths.append(str(target))
+                all_paths[index] = str(target)
     if not all_paths:
         return None, "本地一张图都没有，先确认出图是否落盘"
-    chosen = list(range(len(all_paths)))
+    chosen = list(all_paths)
     if picks is not None:
         wanted = []
         for value in picks if isinstance(picks, (list, tuple, set)) else [picks]:
@@ -1454,7 +1455,7 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
                 number = int(value)
             except (TypeError, ValueError):
                 continue
-            if 0 <= number < len(all_paths) and number not in wanted:
+            if number in all_paths and number not in wanted:
                 wanted.append(number)
         if not wanted:
             return None, "勾选的图片下标都无效"
@@ -1464,6 +1465,11 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
     # 图片空间里没有这批图（没走过光合上传）→ 只能本地上传；
     # 本地文件名带唯一前缀，传完在弹层里按文件名搜回来，勾选不会勾到别人的图
     local_keyword = "" if space_keyword else soutui_upload_keyword(run_id, product_id, idx)
+    # 子集压缩后会从 1 重新编号，不能按整套的关键词复用图片空间中的旧文件。
+    if chosen != list(range(len(image_keys))):
+        space_keyword = ""
+        local_keyword = soutui_upload_keyword(run_id, product_id, idx) + "s" + "".join(
+            str(index + 1) for index in chosen)
     compress_note = "未压缩"
     if str(db.get_setting(connection, "buyershow_compress", "1") or "1").strip() not in ("0", "false", "off"):
         max_side = int(db.get_setting(connection, "buyershow_compress_side", 1440) or 1440)
@@ -1481,6 +1487,7 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
     link_id = str(link_product_id or product_id)
     payload = {"module": "content", "shop_id": shop_id, "product_id": link_id,
                "form": "image", "image_paths": image_paths, "compress_note": compress_note,
+               "image_numbers": [index + 1 for index in chosen],
                # 图片空间里这批图的关键词（光合上传时打的），有它就能直接在素材库搜出来，不用重传
                "space_keyword": space_keyword,
                # 没有关键词时的本地上传文件名前缀（弹层里按它搜回来）
@@ -1574,10 +1581,11 @@ def finish_soutui_video(connection, row, result):
                 status = "published" if (state == "ok" and submitted) else "failed"
         else:
             status = "selfcheck"
+        detail = buyershow.soutui_detail(status, payload, result or {})
         connection.execute(
-            "UPDATE buyershow_posts SET soutui_status=?, soutui_at=?, updated_at=?"
+            "UPDATE buyershow_posts SET soutui_status=?, soutui_at=?, updated_at=?, soutui_detail=?"
             " WHERE run_id=? AND product_id=? AND idx=?",
-            (status, db.now(), db.now(), ref["run_id"], str(ref.get("product_id") or ""),
+            (status, db.now(), db.now(), detail, ref["run_id"], str(ref.get("product_id") or ""),
              int(ref.get("idx") or 0)))
     label = ("搜推素材 · 发图文" if str(row.get("action") or "") == "soutui_image"
              else "搜推素材 · 坑位探测" if str(row.get("action") or "") == "soutui_slots"

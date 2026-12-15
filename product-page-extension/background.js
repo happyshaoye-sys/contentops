@@ -5148,6 +5148,102 @@ function soutuiTextProbe(list, wantExact, longest) {
 }
 
 
+// 注入到发布抽屉。只认添加图片区域的缩略图，角标按中心点归属，不能读整组父节点文字。
+function readSoutuiQuality(prefix, pickerImages, expected) {
+  const text = node => String(node.innerText || "").replace(/\s+/g, " ").trim();
+  const bad = /疑似\s*劣质\s*AI|劣质\s*AI|疑似\s*AI|疑似劣质|劣质图像|质量待优化|待优化/i;
+  const nodes = [...document.querySelectorAll("div,span,label,p,strong,b,em,i,section,h3,h4,img,a")];
+  const visible = nodes.filter(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.width && rect.height && getComputedStyle(node).visibility !== "hidden";
+  });
+  const heading = pattern => visible.find(node => pattern.test(text(node))
+    || [...node.childNodes].some(child => child.nodeType === 3 && pattern.test(child.textContent.trim()))
+  )?.getBoundingClientRect();
+  const start = heading(/^\*?\s*添加图片\s*\*?$/);
+  const end = heading(/^\*?\s*添加标题\s*\*?$/);
+  const tiles = [];
+  const baseName = src => String(src || "").split(/[?#]/)[0].split("/").pop()
+    .replace(/(\.(?:jpe?g|png|webp))_.+$/i, "$1");
+  if (start && end) {
+    for (const node of visible) {
+      const rect = node.getBoundingClientRect();
+      if (rect.width < 40 || rect.height < 40 || rect.left < start.left - 12
+          || rect.top < start.top || rect.bottom > end.top + 2) continue;
+      const bg = getComputedStyle(node).backgroundImage || "";
+      const src = node.currentSrc || node.src || bg.match(/url\(["']?([^"')]+)/)?.[1];
+      if (!src) continue;
+      if (tiles.some(t => Math.abs(t.rect.left - rect.left) < 6 && Math.abs(t.rect.top - rect.top) < 6)) continue;
+      tiles.push({rect, src: baseName(src), name: [node.alt, node.title, baseName(src)].join(" ")});
+    }
+  }
+  tiles.sort((a, b) => Math.abs(a.rect.top - b.rect.top) < 10
+    ? a.rect.left - b.rect.left : a.rect.top - b.rect.top);
+  const flagged = [];
+  const textHits = [];
+  for (const node of visible) {
+    const value = text(node);
+    if (!value || value.length > 80) continue;
+    const hit = value.match(bad);
+    if (!hit || [...node.children].some(child => bad.test(text(child)))) continue;
+    const box = node.getBoundingClientRect();
+    const x = box.left + box.width / 2, y = box.top + box.height / 2;
+    const matches = tiles.filter(({rect}) => box.width <= rect.width + 8
+      && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom);
+    if (matches.length !== 1 && !/疑似|劣质/.test(hit[0])) continue;
+    if (!textHits.includes(hit[0])) textHits.push(hit[0]);
+    if (matches.length !== 1 || /请删除|请修改|再提交/.test(value)) continue;
+    const index = tiles.indexOf(matches[0]) + 1;
+    if (!flagged.some(f => f.index === index)) flagged.push({index, text: hit[0]});
+  }
+  // 有些提示是抽屉外的短时浮层，未能确定图片时只返回篇级原因。
+  const general = text(document.body).match(/疑似\s*劣质\s*AI|劣质\s*AI|疑似\s*AI|劣质图像/i);
+  if (general && !textHits.includes(general[0])) textHits.push(general[0]);
+  // 图片空间可能倒序。通过同一张 CDN 图片及其文件名前缀还原上传序号。
+  const indices = tiles.map(tile => {
+    if (!prefix) return 0;
+    const names = [tile.name, ...pickerImages.filter(p => tile.src && baseName(p.src) === tile.src)
+      .map(p => p.name)];
+    const numbers = new Set();
+    for (const name of names) {
+      for (const tail of String(name).split(prefix + "-").slice(1)) {
+        const number = Number(tail.match(/^(\d+)\b/)?.[1]);
+        if (number > 0 && number <= expected) numbers.add(number);
+      }
+    }
+    return numbers.size === 1 ? [...numbers][0] : 0;
+  });
+  const mapped = tiles.length === expected && !indices.includes(0) && new Set(indices).size === expected;
+  if (mapped) for (const flag of flagged) flag.index = indices[flag.index - 1];
+  return {total: tiles.length, flagged, textHits, indexBasis: mapped ? "upload" : "drawer"};
+}
+
+async function scanQualityBadges(tabId, frameId, prefix, pickerImages, expected) {
+  const target = Number.isFinite(frameId) ? {tabId, frameIds: [frameId]} : {tabId};
+  const rows = await chrome.scripting.executeScript({
+    target, func: readSoutuiQuality, args: [prefix, pickerImages, expected],
+  }).catch(() => []);
+  return rows?.[0]?.result || {total: 0, flagged: [], textHits: []};
+}
+
+/** 质量预检有没有问题：逐张命中，或者抽屉正文里就出现了「疑似劣质 AI」字样（没对上具体哪张）。 */
+function hasQualityProblem(quality) {
+  const value = quality || {};
+  return Boolean((value.flagged || []).length || (value.textHits || []).length);
+}
+
+/** 质量预检的一句话结论：回执、日志、任务提示都用它，免得各处各写一份还漏掉 textHits。 */
+function qualityProblemText(quality) {
+  const value = quality || {};
+  const flagged = value.flagged || [];
+  if (flagged.length) {
+    return `${flagged.length}/${value.total || 0} 张图被平台标「${flagged[0].text}」`;
+  }
+  const hits = value.textHits || [];
+  if (hits.length) return `抽屉里出现 ${hits.length} 处质量提示（${hits[0].slice(0, 24)}）`;
+  return "";
+}
+
 async function runSoutuiVideo(item, config, payload) {
   /** 搜推素材 → 发视频 / 发图文：发布素材 ▾ → 发视频|发图文 → 抽屉里上传素材 + 标题 + 内容描述 → 确认。
    *
@@ -5172,6 +5268,9 @@ async function runSoutuiVideo(item, config, payload) {
   const confirm = Boolean(payload.confirm);
   const skipLink = Boolean(payload.skip_link);
   const forceConfirm = Boolean(payload.force_confirm);
+  const qualityPrefix = String(payload.space_keyword || payload.local_keyword || "");
+  const pickerImages = [];
+  const inspectQuality = () => scanQualityBadges(tabId, drawerFrameId, qualityPrefix, pickerImages, uploadFiles.length);
   const fileName = uploadFiles.length ? String(uploadFiles[0]).split("\\").pop() : "";
   const menuLabels = form === "image"
     ? ["发图文", "上传图片素材"] : ["发视频", "上传视频素材"];
@@ -5855,7 +5954,17 @@ async function runSoutuiVideo(item, config, payload) {
           const pos = point(node);
           if (!pos) return;
           if (thumbs.some((row) => Math.abs(row.x - pos.x) < 8 && Math.abs(row.y - pos.y) < 8)) return;
-          thumbs.push({...pos, kind, alt: String(node.alt || "").slice(0, 20)});
+          // 文件名可能在图片旁边。保留最小卡片内的文件名，不把相邻图片的名字算进来。
+          const src = node.currentSrc || node.src || getComputedStyle(node).backgroundImage.match(/url\(["']?([^"')]+)/)?.[1] || "";
+          const names = [node.alt, node.title];
+          let card = node;
+          for (let depth = 0; card && depth < 5; depth++, card = card.parentElement) {
+            if (card.getBoundingClientRect().width > rect.width * 1.8) break;
+            names.push(card.title, textOf(card).slice(0, 120));
+            for (const child of card.querySelectorAll("[title]")) names.push(child.title);
+          }
+          thumbs.push({...pos, kind, alt: String(node.alt || "").slice(0, 20),
+            src, name: names.filter(Boolean).join(" ").slice(0, 400)});
         };
         // 图片空间里的图为两种渲染：<img> 或 div + background-image，两种都要认
         for (const node of box.querySelectorAll("img")) addThumb(node, "img");
@@ -7144,6 +7253,9 @@ async function runSoutuiVideo(item, config, payload) {
           (picker.thumbs || []).length)));
         // 记住最近一次「探到过的」弹层帧 id：探针偶尔会返回 open 但没有 frameId，
         // 直接拿来用会报 frameIds invalid，所以只接受整数帧 id
+        for (const {src, name} of cards) {
+          if (src && name) pickerImages.push({src, name});
+        }
         let goodFrame = Number.isInteger(picker.frameId) ? picker.frameId : undefined;
         for (const [index, card] of cards.entries()) {
           if (picked >= need) break;
@@ -7509,6 +7621,24 @@ async function runSoutuiVideo(item, config, payload) {
     }
     let submitted = false;
     let closed = false;
+    let quality = {total: 0, flagged: []};
+    let qualityBlocked = false;
+    // 质量预检（2026-12-14 用户要求）：平台会把个别图标成「疑似劣质 AI」，
+    // 提交时才弹「请删除或修改疑似劣质AI图片后再提交」。角标在提交前就在缩略图上。
+    // 2026-12-15 挪到 confirm 分支外面：**自检（confirm=false）也要报角标**，
+    // 这样「这套图会不会被拦」不用真发就能看出来（点「搜推图文自检」看回执里的这一步）。
+    if (form === "image" && !captureApi) {
+      quality = await inspectQuality();
+      const flaggedNote = quality.flagged.length
+        ? `${quality.flagged.length}/${quality.total} 张命中「${quality.flagged[0].text}」：`
+          + quality.flagged.map((row) => `第${row.index}张`).join("、")
+          + (confirm ? "｜未点确认（请删除或换图后再提交）" : "｜本次只填不发")
+        : ((quality.textHits || []).length
+          ? `抽屉正文里出现 ${(quality.textHits || []).length} 处「${quality.textHits[0].slice(0, 24)}」`
+            + `（共 ${quality.total} 个 img，没对上具体哪张）`
+          : `共 ${quality.total} 张，未发现质量角标`);
+      record("质量预检", !hasQualityProblem(quality), flaggedNote);
+    }
     if (confirm) {
       // 先看还有没有必填没配好（商品没关联就点确认只会被平台拦下来）
       const blocker = await chrome.scripting.executeScript({
@@ -7528,22 +7658,44 @@ async function runSoutuiVideo(item, config, payload) {
         record("提交前检查", true, `抽屉还提示「${(blocker.need || []).join("/")}」，`
           + `但任务带了 ${captureApi ? "capture_api" : "force_confirm"}，照样点确认`);
       }
+      // 质量预检结果已经在上面的 confirm 分支外扫好了：命中就**不点确认**（不自动重出图）
+      qualityBlocked = hasQualityProblem(quality) && !forceConfirm && !captureApi;
+      if (qualityBlocked) {
+        record("提交", false,
+          `质量预检命中（${qualityProblemText(quality)}），没点确认`);
+      }
       for (let attempt = 0; attempt < 4 && !hit
-        && !(blocked && !forceConfirm && !captureApi); attempt += 1) {
+        && !(blocked && !forceConfirm && !captureApi) && !qualityBlocked; attempt += 1) {
         hit = await findTextIn(drawerFrameId, ["确认", "确定"], {exact: true, maxLen: 8})
           || await findText(["确认", "确定"], {exact: true, maxLen: 8});
         if (!hit) await sleep(1500);
       }
-      if (!hit) {
+      if (!hit && !qualityBlocked) {
         record("提交", false, `没点确认（提示：${(blocker.need || []).join("/") || "无"}`
           + `｜候选：${(await shortTexts()).join("/")}）`);
-      } else {
+      } else if (hit) {
         await press(hit.frameId, hit, `点「${hit.text}」`);
-        await sleep(3500);
-        for (let attempt = 0; attempt < 10 && !closed; attempt += 1) {
+        // 有些角标在点击后才出现。趁提示还在读取，已被拦截时不再补点。
+        const checkRejection = async (checkOuter = false) => {
+          if (form !== "image" || captureApi) return false;
+          const latest = await inspectQuality();
+          if (checkOuter && !hasQualityProblem(latest)) {
+            const warning = await findTextIn(0, ["疑似劣质AI", "疑似劣质 AI"], {maxLen: 60}).catch(() => null);
+            if (warning) latest.textHits.push("疑似劣质 AI");
+          }
+          if (!hasQualityProblem(latest)) return false;
+          quality = latest;
+          qualityBlocked = true;
+          record("提交后质量提示", false, qualityProblemText(quality));
+          return true;
+        };
+        await sleep(700);
+        if (!await checkRejection(true)) await sleep(2800);
+        for (let attempt = 0; attempt < 10 && !closed && !qualityBlocked; attempt += 1) {
           await sleep(1500);
           const still = await findOpenDrawer();
           closed = !still;
+          if (!closed && await checkRejection()) break;
           if (!closed && attempt === 4) {
             // 还开着：可能真鼠标/合成点击没生效，再补一刀合成点击
             const retry = await syntheticClickAt(hit.frameId, hit.x, hit.y);
@@ -7552,9 +7704,9 @@ async function runSoutuiVideo(item, config, payload) {
         }
         const toast = await findText(["发布成功", "提交成功", "上传成功", "已提交", "审核中"],
           {maxLen: 14});
-        record("提交结果", closed || Boolean(toast), closed ? "抽屉已关闭"
+        submitted = !qualityBlocked && (closed || Boolean(toast));
+        record("提交结果", submitted, qualityBlocked ? qualityProblemText(quality) : closed ? "抽屉已关闭"
           : (toast ? `页面提示「${toast.text}」` : "抽屉还在（可能校验没通过）"));
-        submitted = closed || Boolean(toast);
       }
     } else {
       record("提交", false, "confirm=false：只填不提交（自检）");
@@ -7597,17 +7749,22 @@ async function runSoutuiVideo(item, config, payload) {
         : (slotFull
           ? `搜推素材：商品 ${productId} 搜推坑位已满（平台卡片标注「坑位已满」），${thing}已上传但挂不上商品，没有提交`
           : (confirm
-            ? (submitted ? `搜推素材：${thing}已上传并点「确认」` : `搜推素材：${thing}已上传，但「确认」没点成`)
-            : "搜推素材：抽屉已填好（confirm=false，未提交）")),
+            ? (qualityBlocked
+              ? `搜推素材：${qualityProblemText(quality)}，已停止提交（请删除或换图后重发）`
+              : (submitted ? `搜推素材：${thing}已上传并点「确认」` : `搜推素材：${thing}已上传，但「确认」没点成`))
+            : `搜推素材：抽屉已填好（confirm=false，未提交）`
+              + (hasQualityProblem(quality)
+                ? `｜质量预检：${qualityProblemText(quality)}`
+                : ""))),
       facts: {steps, frames: frameList.map((row) => ({frameId: row.frameId,
         href: String(row.href || "").slice(0, 120)})), drawerFrameId, uploaded, linked,
-        submitted, payload_title: title, calls: calls.slice(0, 60), traces, shot},
+        submitted, quality, payload_title: title, calls: calls.slice(0, 60), traces, shot},
     });
   } catch (error) {
     try {
       await report(config, item.rpa_id, {
         state: "failed", error_type: "soutui_video_error",
-        message: `搜推素材发视频出错：${String(error.message || error).slice(0, 220)}`,
+        message: `搜推素材发${form === "image" ? "图文" : "视频"}出错：${String(error.message || error).slice(0, 220)}`,
         facts: {steps, frames: frameList.map((row) => ({frameId: row.frameId,
           href: String(row.href || "").slice(0, 120)})), drawerFrameId, calls: calls.slice(0, 60)},
       });

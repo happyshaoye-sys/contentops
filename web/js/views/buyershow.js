@@ -185,6 +185,25 @@ function runsCard(runs) {
     </div>`;
 }
 
+function soutuiIssue(post) {
+  if (!["failed", "selfcheck", "slot_full"].includes(post.soutui_status)) return {};
+  return post.soutui_detail || {};
+}
+
+function postThumbs(post) {
+  const urls = post.image_urls || [];
+  if (!urls.length) return "";
+  const images = soutuiIssue(post).images || {};
+  return `<div class="bs-thumbs">${urls.map((url, i) => {
+    const reason = images[i + 1];
+    const label = `第${post.idx}篇第${i + 1}张` + (reason ? ` · 搜推提示：${reason}` : "");
+    return `<a href="${esc(url)}" target="_blank" rel="noopener" title="${esc(label)}"
+      class="${reason ? "bs-flagged" : ""}">
+      <img src="${esc(thumbSrc(url))}" alt="${esc(label)}" loading="lazy" />
+      ${reason ? `<span>第${i + 1}张</span>` : ""}</a>`;
+  }).join("")}</div>`;
+}
+
 function detailCard(detail) {
   if (!detail) return `<div class="card"><div class="card-body">批次不存在。</div></div>`;
   const run = detail.run || {};
@@ -287,11 +306,7 @@ function detailCard(detail) {
         { label: "出图", render: (row) => `<div>${POST_LABEL[row.status] || row.status}
           ${POST_HINT[row.status] ? `<div class="hint">${esc(POST_HINT[row.status])}</div>` : ""}
           ${row.error ? `<div class="hint" style="color:#dc2626">${esc(String(row.error).slice(0, 60))}</div>` : ""}
-          </div>${(row.image_urls || []).length ? `<div class="bs-thumbs">
-            ${(row.image_urls || []).slice(0, 4).map((url) => `<a href="${esc(url)}"
-              target="_blank" rel="noopener"><img src="${esc(thumbSrc(url))}" alt="第${fmt.n(row.idx)}篇"
-              loading="lazy" /></a>`).join("")}
-          </div>` : ""}` },
+          </div>${postThumbs(row)}` },
         { label: "张数", render: (row) => `${fmt.n((row.image_keys || []).length)} 张` },
         { label: "标题", render: (row) => `<span class="dim">${esc(String(row.title || "—").slice(0, 24))}</span>` },
         { label: "发布", render: (row) => `${PUBLISH_LABEL[row.publish] || esc(row.publish)}
@@ -301,6 +316,7 @@ function detailCard(detail) {
               {published: "已发布", queued: "发布中", failed: "失败", selfcheck: "自检",
                 slot_full: "坑位已满"}[row.soutui_status]
               || esc(row.soutui_status)}</span></div>` : ""}
+          ${soutuiIssue(row).reason ? `<div class="bs-soutui-reason">${esc(soutuiIssue(row).reason)}</div>` : ""}
           ${row.guanghe_work_id ? `<div class="hint">光合作品
             <span class="mono">${esc(row.guanghe_work_id)}</span>
             <span class="chip ${row.guanghe_work_status === "审核通过" || row.guanghe_work_status === "已发布"
@@ -371,6 +387,7 @@ function detailCard(detail) {
             const key = `${post.product_id}:${post.idx}`;
             const picked = view.picks[key];
             const chosen = Array.isArray(picked) ? picked : null;
+            const images = soutuiIssue(post).images || {};
             return (post.image_urls || []).map((url, index) => `
             <figure class="bs-item">
               <label class="bs-pick" title="勾选这张一起发布">
@@ -380,7 +397,9 @@ function detailCard(detail) {
               </label>
               <img src="${esc(url)}" alt="第${fmt.n(post.idx)}篇-${fmt.n(index + 1)}" loading="lazy" />
               <figcaption>第 ${fmt.n(post.idx)} 篇 · ${fmt.n(index + 1)}/${fmt.n((post.image_urls || []).length)}
-                <span class="hint" data-bs-count="${esc(key)}"></span></figcaption>
+                <span class="hint" data-bs-count="${esc(key)}"></span>
+                ${images[index + 1] ? `<strong class="bs-soutui-reason">搜推 · ${esc(images[index + 1])}</strong>` : ""}
+              </figcaption>
             </figure>`);
           }).join("") || '<span class="hint">还没有出图。</span>'}
         </div>
