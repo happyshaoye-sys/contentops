@@ -1323,10 +1323,7 @@ def buyershow_stop():
 
 @bp.post("/api/buyershow/regenerate")
 def buyershow_regenerate():
-    """单篇重出：成品带促销贴图/跑偏时用，会用（新的）干净主图重新生成一次。
-
-    body: {run_id, product_id, idx}
-    """
+    """原篇重出。replace_indices 表示需要替换的图位，从 0 开始。"""
     payload = json_payload()
     run_id = str(payload.get("run_id") or "")
     product_id = str(payload.get("product_id") or "")
@@ -1338,11 +1335,12 @@ def buyershow_regenerate():
         return jsonify(error="需要 run_id / product_id / idx。"), 400
     with db.connect() as connection:
         try:
-            result = buyershow.regenerate_post(connection, run_id, product_id, idx)
+            result = buyershow.regenerate_post(connection, run_id, product_id, idx,
+                                                payload.get("replace_indices"), payload.get("image_revision"))
         except ValueError as error:
             return jsonify(error=str(error)), 400
     engine.wake()
-    return jsonify(ok=True, **result, message=f"第 {idx} 篇已打回重出")
+    return jsonify(ok=True, **result, message=f"第 {idx} 篇已排队重出 {result['count']} 张")
 
 
 @bp.post("/api/buyershow/resume")

@@ -129,7 +129,7 @@ def ensure_tables(connection):
     for name in ("space_keyword", "space_rpa", "space_state", "submitted_at", "archive_dir",
                  "video_key", "video_status", "video_prompt", "video_archive_dir",
                  "guanghe_work_id", "guanghe_work_status", "guanghe_checked_at",
-                 "soutui_status", "soutui_at", "soutui_detail",
+                 "soutui_status", "soutui_at", "soutui_detail", "regen_plan", "image_revision",
                  # 原样存下发出去的出图提示词：以后核对"这张图是哪句 prompt 出的"不用再猜代码
                  "image_prompt"):
         if name not in columns:
@@ -707,6 +707,9 @@ def _submit_jimeng(connection, run, item_row, post):
         ref_source = client.image_url(fallback_origin, item_row["input_oss_key"])
     copies = json.loads(item_row["copies"] or "[]")
     copy_item = copies[(idx - 1) % len(copies)] if copies else {}
+    if post.get("regen_plan"):
+        copy_item = {"title": post["title"], "body": post["body"],
+                     "topics": json.loads(post["topics"] or "[]")}
     connection.execute(
         "UPDATE buyershow_posts SET status='generating', submitted_at=?, updated_at=?, next_at=?,"
         " title=?, body=?, topics=? WHERE run_id=? AND product_id=? AND idx=?",
@@ -725,8 +728,9 @@ def _submit_jimeng(connection, run, item_row, post):
             with database.connect() as own:
                 own.execute(
                     "UPDATE buyershow_posts SET status='failed', error=?, updated_at=? "
-                    "WHERE run_id=? AND product_id=? AND idx=?",
-                    (f"即梦生成失败：{str(error)[:180]}", _now(), run_id, product_id, idx))
+                    "WHERE run_id=? AND product_id=? AND idx=? AND status='generating' AND regen_plan=?",
+                    (f"即梦生成失败：{str(error)[:180]}", _now(), run_id, product_id, idx,
+                     post.get("regen_plan") or ""))
 
     threading.Thread(target=worker, name=f"jimeng-{idx}", daemon=True).start()
     return {"task_id": f"jimeng-{run_id[-6:]}-p{idx}", "unit_points": 0, "provider": "jimeng"}
@@ -762,14 +766,44 @@ def _jimeng_call(action, attempts=3, base=6.0):
         raise last
 
 
+def _finish_replacement(connection, identity, plan, keys, archive_dir=""):
+    """整套准备好才切换。正常生成和重启恢复走同一条路径。"""
+    row = connection.execute(
+        "SELECT regen_plan, soutui_detail FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+        identity).fetchone()
+    if not row or not plan or json.loads(row["regen_plan"] or "{}") != plan:
+        return False
+    detail = json.loads(row["soutui_detail"] or "{}")
+    if detail.get("images"):
+        replaced = {str(i + 1) for i in plan["slots"]}
+        remaining = {k: v for k, v in detail["images"].items() if k not in replaced}
+        reason = "；".join(f"第 {k} 张{v}" for k, v in remaining.items())
+        detail = {"reason": reason or "已补图，待重新自检", "images": remaining}
+    # 搜推保留上次发布结果，清除已换掉的旧角标和图片空间缓存。
+    return connection.execute(
+        "UPDATE buyershow_posts SET status='generated', image_keys=?, image_revision=?, regen_plan='',"
+        " error='', updated_at=?, archive_dir=?, space_keyword='', space_rpa='', space_state='', pick=NULL,"
+        " publish=CASE WHEN publish='published' THEN publish ELSE 'pending' END, soutui_detail=?"
+        " WHERE run_id=? AND product_id=? AND idx=? AND regen_plan=?",
+        (json.dumps(keys), plan["id"], _now(), archive_dir,
+         json.dumps(detail, ensure_ascii=False) if detail else "", *identity, row["regen_plan"])).rowcount == 1
+
+
 def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
-    """真正干活：主图登记 → 图生图 4 张 → 下载到本地 → 更新 status/keys。"""
+    """新篇生成四张，重出只请求需要替换的图位。"""
     run = connection.execute("SELECT * FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
     item = connection.execute(
         "SELECT * FROM buyershow_items WHERE run_id=? AND product_id=?",
         (run_id, product_id)).fetchone()
     if run is None or item is None:
         return
+    identity = (run_id, product_id, idx)
+    post = connection.execute(
+        "SELECT image_keys, regen_plan FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+        identity).fetchone()
+    plan = json.loads(post["regen_plan"] or "{}")
+    slots = plan["slots"] if plan else list(range(4))
+    keys = json.loads(post["image_keys"]) if plan else [""] * 4
     scenes = json.loads(item["scenes"] or "[]")
     scene = scenes[idx - 1] if len(scenes) >= idx else (scenes[-1] if scenes else {})
     prompt = str((scene or {}).get("en") or (scene or {}).get("zh") or "").strip()
@@ -825,13 +859,17 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
         project = jimeng_image.project_id()
         resource = jimeng_image.upload_reference(input_source, project=project,
                                                  name=f"{product_id}-{idx}")
-        result = jimeng_image.generate(full_prompt, resource, count=4,
+        result = jimeng_image.generate(full_prompt, resource, count=len(slots),
                                        title=f"{product_id} p{idx}", project=project,
                                        model=gen["model"], ratio=gen["ratio"],
                                        resolution=gen["resolution"])
+        resources = result["resource_ids"]
+        if len(resources) != len(slots):
+            raise RuntimeError(f"即梦产出 {len(resources)} 张（需要 {len(slots)} 张），未替换原图")
         saved = []
-        for index, rid in enumerate(result["resource_ids"], 1):
-            destination = folder / f"{product_id}-p{idx}-{index}.jpg"
+        revision = f"-r{plan['id']}" if plan else ""
+        for slot, rid in zip(slots, resources):
+            destination = folder / f"{product_id}-p{idx}{revision}-{slot + 1}.jpg"
             # 上一轮失败留下的同名文件会让 CLI 报
             # 「The request conflicts with the current state. The download destination already exists」
             if destination.exists():
@@ -845,21 +883,21 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
             saved.append(one)
         return saved
 
-    saved_list = _jimeng_call(_series)
-    keys = []
-    for saved in saved_list:
+    # 补图过程中下载失败不能再次提交计费请求。
+    saved_list = _jimeng_call(_series, attempts=1) if plan else _jimeng_call(_series)
+    for slot, saved in zip(slots, saved_list):
         relative = saved["path"].relative_to(jimeng_image.ROOT).as_posix()
-        keys.append(f"local:{relative}")
-    keys = keys[:4]
-    if len(keys) != 4:
-        raise RuntimeError(f"即梦只产出 {len(keys)} 张（需要 4 张）")
+        keys[slot] = f"local:{relative}"
     # 先把「已生成」落到盘上的 sidecar：写库失败（database is locked 等）也能认回来，
     # 不用再花一次即梦积分
     sidecar = folder / f"{product_id}-p{idx}.json"
     try:
-        sidecar.write_text(json.dumps(
-            {"run_id": run_id, "product_id": product_id, "idx": idx, "image_keys": keys},
+        temp = sidecar.with_suffix(".tmp")
+        temp.write_text(json.dumps(
+            {"run_id": run_id, "product_id": product_id, "idx": idx, "image_keys": keys,
+             "regen_plan": plan},
             ensure_ascii=False), encoding="utf-8")
+        temp.replace(sidecar)
     except OSError:
         pass
 
@@ -889,6 +927,10 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
         archive_info = {"ok": False, "error": str(error)[:200]}
 
     def _mark_generated():
+        if plan:
+            _finish_replacement(connection, identity, plan, keys, str(archive_info.get("dir") or ""))
+            connection.commit()
+            return
         connection.execute(
             "UPDATE buyershow_posts SET status='generated', image_keys=?, error='', points=0,"
             " charged=0, updated_at=?, archive_dir=? WHERE run_id=? AND product_id=? AND idx=?",
@@ -926,9 +968,15 @@ def recover_jimeng(connection, run_id=None):
             if not product_id or idx < 1 or len(keys) != 4:
                 continue
             row = connection.execute(
-                "SELECT status FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+                "SELECT status, regen_plan FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
                 (rid, product_id, idx)).fetchone()
             if row is None or row["status"] == "generated":
+                continue
+            if row["regen_plan"]:
+                # 上次生成留下的四张图和记录不代表本轮补图已经完成。
+                if _finish_replacement(connection, (rid, product_id, idx), data.get("regen_plan"), keys):
+                    adopted.append({"run_id": rid, "product_id": product_id, "idx": idx,
+                                    "from": row["status"]})
                 continue
             connection.execute(
                 "UPDATE buyershow_posts SET status='generated', image_keys=?, error='', points=0,"
@@ -939,7 +987,7 @@ def recover_jimeng(connection, run_id=None):
         # 兜底②：没有 sidecar（老批次/写库失败还没落 sidecar）就看盘上 4 张图在不在
         for post in connection.execute(
                 "SELECT product_id, idx, status FROM buyershow_posts"
-                " WHERE run_id=? AND status<>'generated'", (rid,)):
+                " WHERE run_id=? AND status<>'generated' AND regen_plan=''", (rid,)):
             product_id, idx = str(post["product_id"]), int(post["idx"])
             files = sorted(folder.glob(f"{product_id}-p{idx}-*"))
             if len(files) != 4:
@@ -1184,30 +1232,63 @@ def _has_pending_collect(connection, run_id):
         " AND status IN ('queued','claimed') AND created_at>=? LIMIT 1", (since,)).fetchone() is not None
 
 
-def regenerate_post(connection, run_id, product_id, idx):
-    """把一篇「已出图」的篇打回 new 重出（用于成品带了促销贴图/明显跑偏的情况）。
-
-    重新出图会重新花积分；`charged` 归零是为了让下一次回执按真实报价记账，
-    不然这一篇会同时记两次钱。封面 key 也清掉，避免前端还显示旧图。
-    """
+def regenerate_post(connection, run_id, product_id, idx, replace_indices=None, revision=None):
+    """在原篇排队。图位从 0 开始，旧页面未传图位时优先补已标记的即梦图。"""
     ensure_tables(connection)
+    identity = (run_id, str(product_id), int(idx))
     row = connection.execute(
-        "SELECT status FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
-        (run_id, str(product_id), int(idx))).fetchone()
+        "SELECT p.*, r.provider FROM buyershow_posts p JOIN buyershow_runs r USING(run_id)"
+        " WHERE p.run_id=? AND p.product_id=? AND p.idx=?", identity).fetchone()
     if row is None:
         raise ValueError("这篇不存在")
-    if str(row["status"]) in ("submitted", "generating"):
-        raise ValueError("这篇正在生成中，等它出完再重出")
-    connection.execute(
-        "UPDATE buyershow_posts SET status='new', error='', next_at=NULL, image_keys='[]',"
-        " points=0, charged=0, soutui_detail='', updated_at=? WHERE run_id=? AND product_id=? AND idx=?",
-        (_now(), run_id, str(product_id), int(idx)))
+    if row["status"] != "generated" or (revision is not None and revision != row["image_revision"]):
+        raise ValueError("出图状态已变化，请刷新后再操作")
+    if row["publish"] in ("uploading", "guanghe_publishing") or connection.execute(
+            "SELECT 1 FROM rpa_queue WHERE status IN ('queued','claimed') AND action IN ('soutui_image','content_publish')"
+            " AND json_extract(payload,'$.buyershow.run_id')=?"
+            " AND json_extract(payload,'$.buyershow.product_id')=?"
+            " AND json_extract(payload,'$.buyershow.idx')=? LIMIT 1", identity).fetchone():
+        raise ValueError("这篇正在上传或发布，请等执行结束再重出")
+    slots = replace_indices
+    if slots is None:
+        flags = {}
+        if row["provider"] == "jimeng" and row["soutui_status"] in ("failed", "selfcheck", "slot_full"):
+            flags = json.loads(row["soutui_detail"] or "{}").get("images") or {}
+        slots = [i for i in range(4) if re.search(r"劣质\s*AI", flags.get(str(i + 1), ""), re.I)]
+        slots = slots or list(range(4))
+    if (not isinstance(slots, list) or not slots
+            or any(type(i) is not int or not 0 <= i < 4 for i in slots)
+            or len(set(slots)) != len(slots)):
+        raise ValueError("请选择有效的重出图位（第 1 至 4 张，不能重复）")
+    slots = sorted(slots)
+    if row["provider"] == "jimeng":
+        keys = json.loads(row["image_keys"] or "[]")
+        if len(keys) != 4:
+            raise ValueError("原篇图片数量异常，请刷新后核对")
+        for i, key in enumerate(keys):
+            if i not in slots and (not key.startswith("local:") or not (jimeng_image.ROOT / key[6:]).is_file()):
+                raise ValueError(f"第 {i + 1} 张原图缺失，请取消勾选后一并补图")
+        plan = json.dumps({"id": uuid4().hex[:12], "slots": slots})
+    else:
+        if len(slots) != 4:
+            raise ValueError("该批次为平台四图通道，不支持按张补图")
+        plan = ""
+    changed = connection.execute(
+        "UPDATE buyershow_posts SET status='new', error='', next_at=NULL, regen_plan=?,"
+        " image_keys=CASE WHEN ?='' THEN '[]' ELSE image_keys END,"
+        " soutui_detail=CASE WHEN ?='' THEN '' ELSE soutui_detail END,"
+        " points=0, charged=0, updated_at=? WHERE run_id=? AND product_id=? AND idx=?"
+        " AND status='generated' AND image_revision=?",
+        (plan, plan, plan, _now(), *identity, row["image_revision"]))
+    if not changed.rowcount:
+        raise ValueError("这篇已更新或已在排队，请刷新后再操作")
     connection.execute("UPDATE buyershow_runs SET status='running', updated_at=? WHERE run_id=?",
                        (_now(), run_id))
     _retry_locked(lambda: db.log(
         connection, "", "local", "买家秀 · 重出单篇", f"第{int(idx)}篇 {product_id}",
-        detail=f"{run_id}：用干净主图重新出图（会重新花积分）"))
-    return {"run_id": run_id, "product_id": str(product_id), "idx": int(idx)}
+        detail=f"{run_id}：只重出第 {', '.join(str(i+1) for i in slots)} 张"))
+    return {"run_id": run_id, "product_id": str(product_id), "idx": int(idx),
+            "replace_indices": slots, "count": len(slots)}
 
 
 def reset_orphan_jimeng(connection):
@@ -1454,6 +1535,7 @@ def run_state(connection, run_id):
             except json.JSONDecodeError:
                 post[key] = []
         post["image_urls"] = [client.local_image_url(key) for key in (post["image_keys"] or [])]
+        post["replace_indices"] = json.loads(post.pop("regen_plan") or "{}").get("slots", [])
         try:
             post["soutui_detail"] = json.loads(post.get("soutui_detail") or "{}")
         except (TypeError, ValueError):
@@ -1647,6 +1729,8 @@ def review(connection, run_id, action, selected=None, picks=None):
     queued = []
     skipped = []
     for row in chosen:
+        if row["regen_plan"]:
+            raise ValueError(f"第 {row['idx']} 篇补图未完成，暂不能上传")
         # 幂等：正在传/已经传好（space_ready）/已发布的篇不再重复下单
         if str(row.get("publish") or "") in ("uploading", "uploaded", "space_ready", "published"):
             skipped.append({"product_id": row["product_id"], "idx": row["idx"],
@@ -1664,6 +1748,8 @@ def review(connection, run_id, action, selected=None, picks=None):
         # 关键词必须**带上商品**：同一批次里两个商品都有「第 1 篇」，
         # 只用 run 尾号 + 篇号会撞成同一个关键词，图片空间回查就分不清是谁的图
         keyword = f"种草{short}-{str(row['product_id'])[-4:]}p{row['idx']}"
+        if row.get("image_revision"):
+            keyword = f"种草{row['image_revision']}"
         urls = [_publish_url(origin, key) for key in images]
         names = [f"{keyword}-{index}.jpg" for index in range(1, len(images) + 1)]
         from . import engine as engine_module
@@ -1677,6 +1763,6 @@ def review(connection, run_id, action, selected=None, picks=None):
              rpa_id, _now(), run_id, row["product_id"], row["idx"]))
         queued.append({"product_id": row["product_id"], "idx": row["idx"],
                        "keyword": keyword, "rpa_id": rpa_id})
-    connection.execute("UPDATE buyershow_runs SET status='reviewed', updated_at=? WHERE run_id=?",
+    connection.execute("UPDATE buyershow_runs SET status='reviewed', updated_at=? WHERE run_id=? AND status<>'running'",
                        (_now(), run_id))
     return {"action": "publish", "queued": len(queued), "uploads": queued, "skipped": skipped}

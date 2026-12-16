@@ -489,6 +489,13 @@ details.steps li strong { color: var(--ink); }
 /* 批次表格里每篇的 4 张缩略图并排 */
 .bs-thumbs { display: flex; gap: 4px; margin-top: 6px; }
 .bs-thumbs a { display: block; line-height: 0; }
+.bs-thumb { position: relative; }
+.bs-thumb label { position: absolute; top: 1px; left: 1px; display: grid; padding: 2px;
+  background: white; border-radius: 4px; cursor: pointer; }
+.bs-thumb input { margin: 0; width: 13px; height: 13px; cursor: pointer; accent-color: #4f46e5; }
+.bs-thumb:has(input:not(:checked)) img { opacity: .62; }
+.bs-thumb:has(input:not(:checked)) .bs-flagged img { opacity: .88; }
+[data-bs-count] { white-space: nowrap; }
 .bs-thumbs img { width: 44px; height: 58px; object-fit: cover; border-radius: 6px;
   border: 1px solid var(--line, #e5e7eb); cursor: zoom-in; transition: transform .12s ease; }
 .bs-thumbs img:hover { transform: translateY(-1px) scale(1.04); }

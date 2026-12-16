@@ -7,13 +7,6 @@ import {
 
 const view = { busy: false, runId: "", images: {}, titles: {}, picks: {} };
 
-// 图墙勾中的下标（key = "商品ID:篇号"）；没记录时代表「整套 4 张」
-const pickedIndexes = (key) => {
-  const value = view.picks[key];
-  return Array.isArray(value) ? [...value].sort((left, right) => left - right) : [];
-};
-
-/** 读某篇图墙里勾了哪些图：全选/没勾都返回 null（null = 交给后端按整套发）。 */
 /** 表格缩略图走 &thumb=1（40 多行 × 4 张，原图太大）。 */
 const thumbSrc = (url) => {
   const text = String(url || "");
@@ -153,7 +146,7 @@ export async function render(root, ctx) {
     ${view.runId ? detailCard(detail) : runsCard(runs)}
   `;
 
-  bind(root, ctx, { provider, unitPoints, balance });
+  bind(root, ctx, { provider, unitPoints, balance, detail });
 }
 
 function runsCard(runs) {
@@ -190,17 +183,41 @@ function soutuiIssue(post) {
   return post.soutui_detail || {};
 }
 
+// 勾选代表保留。只默认排除已匹配到原图的劣质 AI 角标，同商品的不同批次独立。
+function imageSelection(post) {
+  const key = `${post.product_id}:${post.idx}`;
+  const version = JSON.stringify([post.run_id, post.image_revision, post.soutui_at, post.image_keys,
+    post.soutui_status, soutuiIssue(post).images]);
+  const cached = view.picks[key];
+  if (cached?.version === version) return cached;
+  const flags = soutuiIssue(post).images || {};
+  const keep = (post.image_urls || []).map((_, i) => i)
+    .filter(i => !/劣质\s*AI/i.test(flags[i + 1] || ""));
+  return { version, keep };
+}
+
+function regenLabel(remaining, total) {
+  return remaining > 0 && remaining < total ? `补图 ${total - remaining} 张` : "重出整篇";
+}
+
 function postThumbs(post) {
   const urls = post.image_urls || [];
   if (!urls.length) return "";
   const images = soutuiIssue(post).images || {};
+  const { keep } = imageSelection(post);
+  const key = `${post.product_id}:${post.idx}`;
   return `<div class="bs-thumbs">${urls.map((url, i) => {
     const reason = images[i + 1];
     const label = `第${post.idx}篇第${i + 1}张` + (reason ? ` · 搜推提示：${reason}` : "");
-    return `<a href="${esc(url)}" target="_blank" rel="noopener" title="${esc(label)}"
+    return `<div class="bs-thumb"><a href="${esc(url)}" target="_blank" rel="noopener" title="${esc(label)}"
       class="${reason ? "bs-flagged" : ""}">
       <img src="${esc(thumbSrc(url))}" alt="${esc(label)}" loading="lazy" />
-      ${reason ? `<span>第${i + 1}张</span>` : ""}</a>`;
+      ${reason ? `<span>第${i + 1}张</span>` : ""}</a>
+      <label title="勾选保留，取消勾选可补图">
+        <input type="checkbox" data-bs-thumb data-key="${esc(key)}" data-i="${i}"
+          aria-label="保留${esc(label)}" ${keep.includes(i) ? "checked" : ""}
+          ${post.status === "generated" ? "" : "disabled"} />
+      </label></div>`;
   }).join("")}</div>`;
 }
 
@@ -247,7 +264,8 @@ function detailCard(detail) {
     <div class="card">
       <div class="card-head">
         <div><h3>批次 ${esc(String(run.run_id || "").slice(0, 22))}</h3>
-          <p>${esc(summary.line || "")}</p></div>
+          <p>${esc(summary.line || "")}</p>
+          <p>勾选保留，搜推标出的劣质 AI 图默认不选。${run.provider === "jimeng" ? "补图只替换未勾选的图片。" : "平台通道仅支持整篇重出。"}</p></div>
         <div class="toolbar">
           ${spaceReady.length ? `<a class="btn btn-sm" target="_blank" rel="noopener"
             href="https://qn.taobao.com/home.htm/material-center/mine-material/sucai-tu">打开图片空间</a>` : ""}
@@ -269,7 +287,7 @@ function detailCard(detail) {
           <button class="btn btn-primary btn-sm" data-act="bs-batch-soutui">批量搜推发布<span
             id="bs-pick-count3"></span></button>
           ${reviewable.length ? `<button class="btn btn-sm" data-act="bs-publish"
-            data-id="${esc(run.run_id)}">把 ${fmt.n(reviewable.length)} 篇传到图片空间</button>` : ""}
+            data-id="${esc(run.run_id)}">整套上传图片空间</button>` : ""}
           ${reviewable.length ? `<button class="btn btn-sm" data-act="bs-discard"
             data-id="${esc(run.run_id)}">这批不发</button>` : ""}
           ${failedCount ? `<button class="btn btn-sm" data-act="bs-retry"
@@ -304,10 +322,11 @@ function detailCard(detail) {
             <span class="mono">${esc(row.product_id)}</span></label>`,
         },
         { label: "出图", render: (row) => `<div>${POST_LABEL[row.status] || row.status}
+          ${row.replace_indices?.length ? `<div class="hint">重出第 ${row.replace_indices.map(i => i + 1).join("、")} 张</div>` : ""}
           ${POST_HINT[row.status] ? `<div class="hint">${esc(POST_HINT[row.status])}</div>` : ""}
           ${row.error ? `<div class="hint" style="color:#dc2626">${esc(String(row.error).slice(0, 60))}</div>` : ""}
           </div>${postThumbs(row)}` },
-        { label: "张数", render: (row) => `${fmt.n((row.image_keys || []).length)} 张` },
+        { label: "张数", render: (row) => `<span data-bs-count="${esc(row.product_id)}:${row.idx}"></span>` },
         { label: "标题", render: (row) => `<span class="dim">${esc(String(row.title || "—").slice(0, 24))}</span>` },
         { label: "发布", render: (row) => `${PUBLISH_LABEL[row.publish] || esc(row.publish)}
           ${row.soutui_status ? `<div class="hint">搜推
@@ -355,7 +374,9 @@ function detailCard(detail) {
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">生视频</button>
             <button class="btn btn-sm" data-act="bs-regen" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
-              title="成品带促销贴图/明显跑偏时用：会用最干净的主图重新出这一篇（重新花积分）">重出</button>
+              data-revision="${esc(row.image_revision || "")}" data-provider="${esc(run.provider)}"
+              title="生成会消耗积分，确认前可核对图号">${run.provider === "jimeng"
+                ? regenLabel(imageSelection(row).keep.length, (row.image_urls || []).length) : "重出整篇"}</button>
             <button class="btn btn-sm" data-act="bs-guanghe" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
               data-dry="1">光合自检</button>
@@ -378,22 +399,21 @@ function detailCard(detail) {
     <div class="card">
       <div class="card-head">
         <div><h3>出图结果</h3>
-          <p>勾选要发到光合的图（默认全选）；点图看大图。不勾 = 整套都发</p></div>
+          <p>与上方出图列同步，只有勾选的图片参与发布。点图看大图。</p></div>
         <span class="chip plain">${fmt.n(posts.reduce((sum, row) => sum + (row.image_keys || []).length, 0))} 张</span>
       </div>
       <div class="card-body">
         <div class="bs-wall">
           ${posts.flatMap((post) => {
             const key = `${post.product_id}:${post.idx}`;
-            const picked = view.picks[key];
-            const chosen = Array.isArray(picked) ? picked : null;
+            const { keep } = imageSelection(post);
             const images = soutuiIssue(post).images || {};
             return (post.image_urls || []).map((url, index) => `
             <figure class="bs-item">
               <label class="bs-pick" title="勾选这张一起发布">
                 <input type="checkbox" data-bs-img="1" data-key="${esc(key)}"
                   data-i="${fmt.n(index)}"
-                  ${chosen ? (chosen.includes(index) ? "checked" : "") : "checked"} />
+                  ${keep.includes(index) ? "checked" : ""} ${post.status === "generated" ? "" : "disabled"} />
               </label>
               <img src="${esc(url)}" alt="第${fmt.n(post.idx)}篇-${fmt.n(index + 1)}" loading="lazy" />
               <figcaption>第 ${fmt.n(post.idx)} 篇 · ${fmt.n(index + 1)}/${fmt.n((post.image_urls || []).length)}
@@ -509,13 +529,14 @@ function bind(root, ctx, info = {}) {
         const detail = await ws.buyershowState(data.id);
         const selected = (detail.posts || [])
           .filter((post) => post.status === "generated" && post.publish === "pending")
+          .filter((post) => imageSelection(post).keep.length === 4)
           .map((post) => `${post.product_id}:${post.idx}`);
         if (!selected.length) {
-          toast("这批没有「已出图且未发布」的篇可提交", "err");
+          toast("图片空间仅上传整套 4 张，当前没有符合条件的篇", "err");
           return;
         }
         const ok = await confirmAction(
-          `把这 ${selected.length} 篇已出图的篇都提交发布？图片会先上传到图片空间，再进种草发布。`,
+          `上传勾满 4 张的 ${selected.length} 篇到图片空间？未勾满的篇会跳过。`,
           { okText: "提交发布" });
         if (!ok) return;
         view.busy = true;
@@ -652,9 +673,15 @@ function bind(root, ctx, info = {}) {
         if (skipSoutui) toast(`跳过 ${skipSoutui} 篇（已发过搜推）`, "ok");
         const plan = picked.map((item) => ({
           ...item, picks: picksForPost(root, item.product_id, item.idx),
-        }));
+        })).filter(item => !item.picks || item.picks.length >= 3);
+        const short = picked.length - plan.length;
+        if (!plan.length) {
+          toast("搜推至少需勾选 3 张，请先补图", "err");
+          return;
+        }
         const ok = await confirmAction(
           `批量真发布到「搜推素材 · 发图文」，共 ${plan.length} 篇`
+          + (short ? `，跳过不足 3 张的 ${short} 篇` : "")
           + `（走图片空间选图 + 关联商品，逐篇执行，约 2 分钟/篇）。`,
           { okText: "开始发布", danger: true });
         if (!ok) return;
@@ -709,8 +736,8 @@ function bind(root, ctx, info = {}) {
       if (action === "bs-soutui-image") {
         const dryRun = data.dry === "1";
         const picks = picksForPost(root, data.pid, Number(data.idx));
-        if (picks && picks.length === 0) {
-          toast("这张图墙里没勾任何图，至少勾一张再发", "err");
+        if (picks && picks.length < 3) {
+          toast("搜推至少需勾选 3 张，请先补图", "err");
           return;
         }
         const linkInput = root.querySelector("#bs-link-product");
@@ -782,15 +809,28 @@ function bind(root, ctx, info = {}) {
         return;
       }
       if (action === "bs-regen") {
+        const post = info.detail?.posts?.find(row =>
+          String(row.product_id) === data.pid && Number(row.idx) === Number(data.idx));
+        if (!Array.isArray(post?.replace_indices)) {
+          toast("中台尚未加载按张补图功能，请重启中台并刷新页面后再试", "err");
+          return;
+        }
+        const picks = picksForPost(root, data.pid, Number(data.idx));
+        const partial = data.provider === "jimeng" && picks?.length > 0;
+        const slots = [0, 1, 2, 3].filter(i => !partial || !picks.includes(i));
+        const positions = list => list.map(i => i + 1).join("、");
         const ok = await confirmAction(
-          `重出第 ${data.idx} 篇？会用商品素材里【最干净的那张主图】重新生成`
-          + "（自动跳过带促销贴图的图），会重新扣一次积分，旧图作废。",
-          { danger: true, okText: "重出这篇" });
+          `商品 ${data.pid} 第 ${data.idx} 篇，` + (partial
+            ? `保留第 ${positions(picks)} 张，只重出第 ${positions(slots)} 张。`
+            : "整篇 4 张全部重新生成。")
+          + "结果写回原篇，会消耗积分，是否继续？",
+          { danger: true, okText: partial ? `补图 ${slots.length} 张` : "重出 4 张" });
         if (!ok) return;
         view.busy = true;
         try {
           const result = await ws.buyershowRegenerate({
             run_id: data.id || view.runId, product_id: data.pid, idx: Number(data.idx),
+            replace_indices: slots, image_revision: data.revision,
           });
           toast(result.message || "已打回重出", "ok");
           await ctx.reload();
@@ -865,29 +905,7 @@ function bind(root, ctx, info = {}) {
   if (styleNode) {
     styleNode.addEventListener("change", () => saveGen({ style_extra: styleNode.value }, "风格补充词"));
   }
-  // 图墙勾选：记录到 view.picks（key = 商品ID:篇号），并在图注里显示「已选 N」
-  const syncImagePicks = () => {
-    const groups = {};
-    root.querySelectorAll("input[data-bs-img]").forEach((box) => {
-      const key = box.dataset.key || "";
-      groups[key] = groups[key] || [];
-      if (box.checked) groups[key].push(Number(box.dataset.i) || 0);
-    });
-    for (const [key, list] of Object.entries(groups)) {
-      const all = root.querySelectorAll(`input[data-bs-img][data-key="${key}"]`).length;
-      view.picks[key] = list;
-      const label = root.querySelector(`[data-bs-count="${key}"]`);
-      if (label) {
-        label.textContent = !list.length
-          ? "未勾选（不发）"
-          : (list.length === all ? `已选 ${list.length}/${all}（整套）` : `已选 ${list.length}/${all}`);
-      }
-    }
-  };
-  root.querySelectorAll("input[data-bs-img]").forEach((box) => {
-    box.addEventListener("change", syncImagePicks);
-  });
-  syncImagePicks();
+  bindImagePicks(root, info.detail);
   // 勾选联动：全选 / 计数（批量光合发布用）
   const pickBoxes = () => [...root.querySelectorAll("input[data-bs-pick]:not(:disabled)")];
   const syncPickCount = () => {
@@ -947,4 +965,34 @@ function bind(root, ctx, info = {}) {
   });
   void view.images;
   void view.titles;
+}
+
+function bindImagePicks(root, detail) {
+  const posts = new Map((detail?.posts || []).map(post => [`${post.product_id}:${post.idx}`, post]));
+  const update = (key, keep) => {
+    const post = posts.get(key);
+    const total = (post.image_urls || []).length;
+    root.querySelectorAll(`[data-bs-count="${key}"]`).forEach(label => {
+      label.textContent = `已选 ${keep.length}/${total}`;
+    });
+    const button = root.querySelector(`[data-act="bs-regen"][data-pid="${post.product_id}"][data-idx="${post.idx}"]`);
+    if (button?.dataset.provider === "jimeng") button.textContent = regenLabel(keep.length, total);
+  };
+  for (const [key, post] of posts) update(key, imageSelection(post).keep);
+  root.querySelectorAll("input[data-bs-img], input[data-bs-thumb]").forEach(box => {
+    box.addEventListener("change", () => {
+      const { key, i } = box.dataset;
+      const post = posts.get(key);
+      const { version, keep } = imageSelection(post);
+      const chosen = new Set(keep);
+      if (box.checked) chosen.add(Number(i));
+      else chosen.delete(Number(i));
+      const list = [...chosen].sort((a, b) => a - b);
+      view.picks[key] = { version, keep: list };
+      root.querySelectorAll(`input[data-key="${key}"][data-i="${i}"]`).forEach(other => {
+        other.checked = box.checked;
+      });
+      update(key, list);
+    });
+  });
 }

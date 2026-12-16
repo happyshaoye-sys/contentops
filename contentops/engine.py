@@ -1046,8 +1046,10 @@ def enqueue_buyershow_space_upload(connection, shop_id, keyword, urls, names):
     return rpa_id
 
 
-def soutui_upload_keyword(run_id, product_id, idx):
+def soutui_upload_keyword(run_id, product_id, idx, revision=""):
     """本地上传用的唯一文件名前缀（图片空间按文件名搜图时，靠它把刚传的几张认回来）。"""
+    if revision:
+        return f"搜推{revision}"
     tail = re.sub(r"[^0-9a-zA-Z]", "", str(run_id or "").split("-")[-1])[:6] or "run"
     pid = re.sub(r"[^0-9]", "", str(product_id or ""))[-4:] or "0000"
     return f"搜推{tail}{pid}p{int(idx)}"
@@ -1117,22 +1119,24 @@ def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True,
         (run_id, str(product_id), int(idx))).fetchone()
     if post is None:
         return None, "没有这一篇"
+    if post["regen_plan"]:
+        return None, "这篇正在补图或补图未完成，请先完成补图"
     try:
         image_keys = json.loads(post["image_keys"] or "[]")
         topics = json.loads(post["topics"] or "[]")
     except (TypeError, ValueError):
         return None, "图片或话题不是合法 JSON"
     root = Path(db.DATA).resolve().parent
-    all_paths = []
-    for key in image_keys:
+    all_paths = {}
+    for index, key in enumerate(image_keys):
         text = str(key or "")
         if text.startswith("local:"):
             target = (root / text.split(":", 1)[1]).resolve()
             if target.is_file():
-                all_paths.append(str(target))
+                all_paths[index] = str(target)
     if not all_paths:
         return None, "本地一张图都没有，先确认出图是否落盘"
-    chosen = list(range(len(all_paths)))
+    chosen = list(all_paths)
     if picks is not None:
         wanted = []
         for value in picks if isinstance(picks, (list, tuple, set)) else [picks]:
@@ -1140,7 +1144,7 @@ def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True,
                 number = int(value)
             except (TypeError, ValueError):
                 continue
-            if 0 <= number < len(all_paths) and number not in wanted:
+            if number in all_paths and number not in wanted:
                 wanted.append(number)
         if not wanted:
             return None, "勾选的图片下标都无效"
@@ -1149,8 +1153,12 @@ def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True,
     # 上传文件名带唯一关键词：光合发布时也会把图传进「图片空间」（同一个 sucai-selector-ng 素材库），
     # 名字里没有关键词的话，搜推那一步就认不出这些图，只好再传一遍（2026-12-03 就是这么重复传的）。
     # 现在光合这边就用同一套关键词命名并写回 space_keyword，搜推可以直接按名字搜回来、零上传。
-    kanban_keyword = (str(post["space_keyword"] or "").strip()
-                      or soutui_upload_keyword(run_id, product_id, idx))
+    full_set = chosen == list(range(len(image_keys)))
+    kanban_keyword = soutui_upload_keyword(run_id, product_id, idx, post["image_revision"])
+    if full_set:
+        kanban_keyword = str(post["space_keyword"] or "").strip() or kanban_keyword
+    else:
+        kanban_keyword += "s" + "".join(str(index + 1) for index in chosen)
     # 上传前压图：原图 4×5MB 传 20~40 秒，压完 300~500KB/张、3~5 秒
     compress_note = "未压缩"
     if str(db.get_setting(connection, "buyershow_compress", "1") or "1").strip() not in ("0", "false", "off"):
@@ -1160,7 +1168,7 @@ def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True,
             image_paths, f"{run_id}-{product_id}-p{idx}",
             max_side=max(720, min(4096, max_side)), quality=max(60, min(95, quality)),
             name_prefix=kanban_keyword)
-    if not str(post["space_keyword"] or "").strip():
+    if full_set and not str(post["space_keyword"] or "").strip():
         connection.execute(
             "UPDATE buyershow_posts SET space_keyword=?, updated_at=?"
             " WHERE run_id=? AND product_id=? AND idx=?",
@@ -1432,6 +1440,8 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
         (run_id, str(product_id), int(idx))).fetchone()
     if post is None:
         return None, "没有这一篇"
+    if post["regen_plan"]:
+        return None, "这篇正在补图或补图未完成，请先完成补图"
     try:
         image_keys = json.loads(post["image_keys"] or "[]")
     except (TypeError, ValueError):
@@ -1461,14 +1471,17 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
             return None, "勾选的图片下标都无效"
         chosen = sorted(wanted)
     image_paths = [all_paths[index] for index in chosen]
+    if not dry_run and len(image_paths) < 3:
+        return None, "搜推发布至少需要 3 张图，请先补图或调整勾选"
     space_keyword = str(post["space_keyword"] or "").strip()
     # 图片空间里没有这批图（没走过光合上传）→ 只能本地上传；
     # 本地文件名带唯一前缀，传完在弹层里按文件名搜回来，勾选不会勾到别人的图
-    local_keyword = "" if space_keyword else soutui_upload_keyword(run_id, product_id, idx)
+    keyword = soutui_upload_keyword(run_id, product_id, idx, post["image_revision"])
+    local_keyword = "" if space_keyword else keyword
     # 子集压缩后会从 1 重新编号，不能按整套的关键词复用图片空间中的旧文件。
     if chosen != list(range(len(image_keys))):
         space_keyword = ""
-        local_keyword = soutui_upload_keyword(run_id, product_id, idx) + "s" + "".join(
+        local_keyword = keyword + "s" + "".join(
             str(index + 1) for index in chosen)
     compress_note = "未压缩"
     if str(db.get_setting(connection, "buyershow_compress", "1") or "1").strip() not in ("0", "false", "off"):
