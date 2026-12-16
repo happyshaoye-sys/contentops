@@ -486,9 +486,34 @@ details.steps li strong { color: var(--ink); }
   box-shadow: 0 1px 3px rgba(0, 0, 0, .18); cursor: pointer; }
 .bs-item .bs-pick input { width: 15px; height: 15px; margin: 0; cursor: pointer; }
 
+/* 审片灯箱：点小图在本页放大，← → 切图，Esc 关闭 */
+.bs-lightbox { position: fixed; inset: 0; z-index: 9999; display: none;
+  align-items: center; justify-content: center; padding: 24px;
+  background: rgba(15, 23, 42, .88); }
+.bs-lightbox.open { display: flex; }
+.bs-lightbox img { max-width: min(92vw, 1200px); max-height: 86vh; object-fit: contain;
+  border-radius: 8px; background: #0f172a; box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }
+.bs-lightbox .bs-lb-caption { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
+  max-width: 90vw; padding: 6px 12px; border-radius: 999px; font-size: 13px;
+  color: #e5e7eb; background: rgba(15, 23, 42, .72); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.bs-lightbox .bs-lb-close,
+.bs-lightbox .bs-lb-prev,
+.bs-lightbox .bs-lb-next { position: absolute; display: flex; align-items: center; justify-content: center;
+  width: 44px; height: 44px; border: 0; border-radius: 50%; cursor: pointer;
+  font-size: 26px; line-height: 1; color: #0f172a; background: rgba(255, 255, 255, .9);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .3); }
+.bs-lightbox .bs-lb-close:hover,
+.bs-lightbox .bs-lb-prev:hover,
+.bs-lightbox .bs-lb-next:hover { background: #fff; }
+.bs-lightbox .bs-lb-close { top: 18px; right: 20px; }
+.bs-lightbox .bs-lb-prev { left: 18px; top: 50%; transform: translateY(-50%); }
+.bs-lightbox .bs-lb-next { right: 18px; top: 50%; transform: translateY(-50%); }
+
 /* 批次表格里每篇的 4 张缩略图并排 */
 .bs-thumbs { display: flex; gap: 4px; margin-top: 6px; }
-.bs-thumbs a { display: block; line-height: 0; }
+.bs-thumbs [data-bs-preview] { display: block; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; line-height: 0; cursor: zoom-in; }
 .bs-thumb { position: relative; }
 .bs-thumb label { position: absolute; top: 1px; left: 1px; display: grid; padding: 2px;
   background: white; border-radius: 4px; cursor: pointer; }

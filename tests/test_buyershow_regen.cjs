@@ -25,6 +25,12 @@ async function main() {
     soutui_status: "failed", soutui_detail: { images: { 2: "疑似劣质 AI", 3: "疑似劣质AI" } } };
   const detail = { run, posts: [post], summary: {} };
   const html = detailCard(detail);
+  const original = "/api/buyershow/image?key=local%3A1.jpg";
+  const preview = detailCard({ run, posts: [{ ...post, image_urls: [original] }] });
+  assert.ok(preview.includes(`data-bs-preview="${original}"`));
+  assert.ok(preview.includes(`src="${original}&amp;thumb=1"`));
+  assert.ok(!preview.includes(`href="${original}"`));
+  assert.deepEqual([...html.matchAll(/data-bs-preview="([^"]+)"/g)].map(m => m[1]), post.image_urls);
   const boxes = [...html.matchAll(/<input [^>]*data-bs-(thumb|img)\b[^>]*>/g)].map(([tag, type]) => ({
     type, checked: /\bchecked\b/.test(tag), dataset: { key: "101:1", i: tag.match(/data-i="(\d)"/)[1] },
     addEventListener(name, handler) { this[name] = handler; },

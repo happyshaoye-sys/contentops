@@ -209,10 +209,11 @@ function postThumbs(post) {
   return `<div class="bs-thumbs">${urls.map((url, i) => {
     const reason = images[i + 1];
     const label = `第${post.idx}篇第${i + 1}张` + (reason ? ` · 搜推提示：${reason}` : "");
-    return `<div class="bs-thumb"><a href="${esc(url)}" target="_blank" rel="noopener" title="${esc(label)}"
+    return `<div class="bs-thumb"><button type="button" data-bs-preview="${esc(url)}"
+      title="商品 ${esc(post.product_id)} · ${esc(label)}" aria-label="放大${esc(label)}"
       class="${reason ? "bs-flagged" : ""}">
       <img src="${esc(thumbSrc(url))}" alt="${esc(label)}" loading="lazy" />
-      ${reason ? `<span>第${i + 1}张</span>` : ""}</a>
+      ${reason ? `<span>第${i + 1}张</span>` : ""}</button>
       <label title="勾选保留，取消勾选可补图">
         <input type="checkbox" data-bs-thumb data-key="${esc(key)}" data-i="${i}"
           aria-label="保留${esc(label)}" ${keep.includes(i) ? "checked" : ""}
@@ -399,7 +400,7 @@ function detailCard(detail) {
     <div class="card">
       <div class="card-head">
         <div><h3>出图结果</h3>
-          <p>与上方出图列同步，只有勾选的图片参与发布。点图看大图。</p></div>
+          <p>与上方出图列同步，只有勾选的图片参与发布。点图放大，← → 切换，Esc 关闭。</p></div>
         <span class="chip plain">${fmt.n(posts.reduce((sum, row) => sum + (row.image_keys || []).length, 0))} 张</span>
       </div>
       <div class="card-body">
@@ -959,9 +960,14 @@ function bind(root, ctx, info = {}) {
     });
   }
   syncPickCount();
-  // 图墙：点开看大图
-  root.querySelectorAll(".bs-item img").forEach((node) => {
-    node.addEventListener("click", () => window.open(node.src, "_blank", "noopener"));
+  // 表格按筛选后的可见顺序浏览，图墙仍浏览整批。两处都展示原图。
+  bindGallery(root.querySelectorAll("[data-bs-preview]"), node => ({
+    src: node.dataset.bsPreview, alt: node.title,
+  }));
+  bindGallery(root.querySelectorAll(".bs-item img"), node => {
+    const caption = node.closest("figure")?.querySelector("figcaption");
+    const text = (caption?.innerText || node.alt || "").replace(/\s+/g, " ").trim();
+    return {src: node.src, alt: text};
   });
   void view.images;
   void view.titles;
@@ -995,4 +1001,89 @@ function bindImagePicks(root, detail) {
       update(key, list);
     });
   });
+}
+
+/* ---------------------------------------------------------------- 审片灯箱
+ * 批次表格和出图结果共用本页预览，方向键左右切换、Esc 关闭。
+ * 只建一个 DOM 节点反复复用（批次刷新后重新绑定时也不会堆积）。
+ */
+let lightboxNode = null;
+let lightboxItems = [];
+let lightboxAt = 0;
+let lightboxKeyHandler = null;
+
+function bindGallery(nodes, getItem) {
+  const items = Array.from(nodes, getItem);
+  nodes.forEach((node, index) => {
+    node.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openLightbox(items, index);
+    });
+  });
+}
+
+function ensureLightbox() {
+  if (lightboxNode && document.body.contains(lightboxNode)) return lightboxNode;
+  const box = document.createElement("div");
+  box.className = "bs-lightbox";
+  box.innerHTML = `
+    <button class="bs-lb-close" type="button" aria-label="关闭">×</button>
+    <button class="bs-lb-prev" type="button" aria-label="上一张">‹</button>
+    <img alt="" />
+    <button class="bs-lb-next" type="button" aria-label="下一张">›</button>
+    <div class="bs-lb-caption"></div>`;
+  // 点背景空白处关闭；点图片本身不关（方便细看）
+  box.addEventListener("click", (event) => {
+    if (event.target === box) closeLightbox();
+  });
+  box.querySelector(".bs-lb-close").addEventListener("click", closeLightbox);
+  box.querySelector(".bs-lb-prev").addEventListener("click", () => stepLightbox(-1));
+  box.querySelector(".bs-lb-next").addEventListener("click", () => stepLightbox(1));
+  document.body.appendChild(box);
+  lightboxNode = box;
+  return box;
+}
+
+function paintLightbox() {
+  if (!lightboxNode) return;
+  const item = lightboxItems[lightboxAt];
+  if (!item) return;
+  const img = lightboxNode.querySelector("img");
+  img.src = item.src;
+  img.alt = item.alt || "";
+  lightboxNode.querySelector(".bs-lb-caption").textContent =
+    `${item.alt || ""}　${lightboxAt + 1} / ${lightboxItems.length}　（← → 切换，Esc 关闭）`;
+}
+
+function stepLightbox(delta) {
+  if (!lightboxItems.length) return;
+  lightboxAt = (lightboxAt + delta + lightboxItems.length) % lightboxItems.length;
+  paintLightbox();
+}
+
+function closeLightbox() {
+  if (lightboxNode) lightboxNode.classList.remove("open");
+  if (lightboxKeyHandler) {
+    document.removeEventListener("keydown", lightboxKeyHandler, true);
+    lightboxKeyHandler = null;
+  }
+}
+
+function openLightbox(items, startAt) {
+  if (!items || !items.length) return;
+  ensureLightbox();
+  lightboxItems = items;
+  lightboxAt = Math.max(0, Math.min(Number(startAt) || 0, items.length - 1));
+  paintLightbox();
+  lightboxNode.classList.add("open");
+  if (!lightboxKeyHandler) {
+    // 捕获阶段拦截，避免被页面其他快捷键先吃掉
+    lightboxKeyHandler = (event) => {
+      if (event.key === "Escape") { event.preventDefault(); closeLightbox(); return; }
+      if (event.key === "ArrowLeft") { event.preventDefault(); stepLightbox(-1); return; }
+      if (event.key === "ArrowRight") { event.preventDefault(); stepLightbox(1); }
+    };
+    document.addEventListener("keydown", lightboxKeyHandler, true);
+  }
 }
