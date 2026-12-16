@@ -21,6 +21,7 @@ import urllib.request
 
 DEFAULT_ORIGIN = "https://app.petermiao1996.top"
 TIMEOUT = 60
+COPY_TIMEOUT = 15
 
 
 class PlatformError(RuntimeError):
@@ -179,11 +180,15 @@ def task(origin, token, task_id):
     }
 
 
-def copy(origin, token, input_oss_key):
+def copy(origin, token, input_oss_key, *, timeout=COPY_TIMEOUT):
     """按主图取文案候选 → [{title, body, topics}]。"""
     data = _request(origin, token, "/api/search-material/copy", method="POST",
-                    body={"image_oss_key": input_oss_key})
+                    body={"image_oss_key": input_oss_key}, timeout=timeout)
+    if not isinstance(data, dict):
+        return []
     variants = data.get("variants") or []
+    if not isinstance(variants, list):
+        return []
     out = []
     for item in variants:
         if not isinstance(item, dict):

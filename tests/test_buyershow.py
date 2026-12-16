@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import patch
 
@@ -57,7 +58,7 @@ class FakeClient:
                 "product": {"features": "denim", "wearer": "women", "is_intimate": False},
                 "unit_points": 4}
 
-    def copy(self, origin, token, key):
+    def copy(self, origin, token, key, *, timeout=60):
         self.calls.append(("copy",))
         return [{"title": f"标题{i}", "body": f"正文{i}", "topics": ["#标签"]}
                 for i in range(1, self.copy_count + 1)]
@@ -80,6 +81,7 @@ class FakeClient:
 class BaseCase(unittest.TestCase):
     def setUp(self):
         self.connection = make_connection()
+        buyershow.db.set_setting(self.connection, "buyershow_copy_provider", "local")
         self.client = FakeClient()
         self.patches = [
             patch.object(buyershow, "_origin_token", return_value=("https://fake", "token")),
@@ -209,6 +211,57 @@ class TickTest(BaseCase):
         post = self.posts(run_id)[0]
         self.assertEqual(post["status"], "unconfirmed")
         self.assertIn("待确认", post["error"])
+
+
+class CopyRoutingTest(BaseCase):
+    def setUp(self):
+        super().setUp()
+        buyershow.db.set_setting(self.connection, "buyershow_copy_provider", "beicai")
+        wait = self.enterContext(patch.object(buyershow, "_COPY_JOBS", {}))
+        self.enterContext(patch.object(buyershow, "_COPY_EXPIRED", set()))
+        self.jobs = wait
+        self.submit = self.enterContext(patch.object(buyershow._COPY_POOL, "submit"))
+        self.clock = self.enterContext(patch.object(buyershow.time, "monotonic", return_value=10))
+
+    def test_delayed_copy_does_not_block_another_product_then_falls_back(self):
+        pending, ready = Future(), Future()
+        pending.set_running_or_notify_cancel()
+        ready.set_result([{"title": "素材大师标题", "body": "素材大师正文", "topics": []}])
+        self.submit.side_effect = [pending, ready]
+        run_id = self.start_run([
+            {"product_id": "100000000001", "image": "/tmp/a.jpg"},
+            {"product_id": "100000000002", "image": "/tmp/b.jpg"},
+        ], count=1)["run_id"]
+        buyershow.tick(self.connection)
+        rows = {row["product_id"]: row for row in self.posts(run_id)}
+        self.assertEqual(rows["100000000001"]["status"], "new")
+        self.assertEqual(rows["100000000002"]["status"], "submitted")
+        self.assertEqual(rows["100000000002"]["title"], "素材大师标题")
+        self.assertFalse(any(call[0] == "scene_plan" for call in self.client.calls))
+        self.assertEqual(self.submit.call_args_list[0].kwargs["timeout"], buyershow.client.COPY_TIMEOUT)
+
+        self.clock.return_value += buyershow.client.COPY_TIMEOUT + 1
+        buyershow.tick(self.connection)
+        rows = {row["product_id"]: row for row in self.posts(run_id)}
+        self.assertEqual(rows["100000000001"]["status"], "submitted")
+        self.assertTrue(rows["100000000001"]["title"])
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertFalse(self.jobs)
+
+    def test_duplicate_or_missing_upstream_variants_are_filled_by_local_copy(self):
+        ready = Future()
+        seed = {"title": "深棕短外套", "body": "毛绒领和深棕衣身。", "topics": []}
+        ready.set_result([seed, dict(seed, title="  深棕短外套！ "), dict(seed, title="另一个标题")])
+        self.submit.return_value = ready
+        run_id = self.start_run(count=4)["run_id"]
+        buyershow.tick(self.connection)
+        item = self.connection.execute("SELECT copies FROM buyershow_items WHERE run_id=?", (run_id,)).fetchone()
+        copies = json.loads(item["copies"])
+        self.assertEqual(len(copies), 4)
+        self.assertEqual(len({copy["title"] for copy in copies}), 4)
+        self.assertEqual(len({copy["body"] for copy in copies}), 4)
+        self.assertEqual(copies[0], seed)
+        self.submit.assert_called_once()
 
 
 class ReviewTest(BaseCase):

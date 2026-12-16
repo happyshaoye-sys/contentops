@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -41,6 +43,13 @@ UNUSABLE_REFERENCE_HINT = "已采集主图，但未找到能看清完整商品�
 MAX_COUNT = 20
 MAX_PRODUCTS = 200
 ASPECT = "3:4"
+LOGGER = logging.getLogger(__name__)
+COPY_WORKERS = 4
+COPY_TITLE_LIMIT = 20
+_COPY_POOL = ThreadPoolExecutor(max_workers=COPY_WORKERS, thread_name_prefix="buyershow-copy")
+# 仅编排线程读写这些表。文案线程只发 HTTP，不连接数据库。
+_COPY_JOBS = {}
+_COPY_EXPIRED = set()
 
 # 即梦可选的图像模型（`dreamina-canvas model ls --type image` 实测可用）
 JIMENG_MODELS = [
@@ -249,9 +258,14 @@ def provider_of(connection):
 
 
 def text_provider_of(connection):
-    """文本通道：beicai（素材大师 scene-plan/copy）| local（中台自建规划器+文案）。"""
-    value = str(db.get_setting(connection, "buyershow_text_provider", "beicai") or "beicai")
-    return "local" if value.strip().lower() == "local" else "beicai"
+    """保留原文本设置作为场景开关。"""
+    value = db.get_setting(connection, "buyershow_text_provider", "local")
+    return "beicai" if str(value).strip().lower() == "beicai" else "local"
+
+
+def copy_provider_of(connection):
+    value = db.get_setting(connection, "buyershow_copy_provider", "beicai")
+    return "local" if str(value).strip().lower() == "local" else "beicai"
 
 
 def _product_title(product_id, shop_id=""):
@@ -503,23 +517,78 @@ def _plan_scenes(connection, origin, token, run, item_row):
     return plan
 
 
+def _discard_copy_job(key):
+    future, _deadline = _COPY_JOBS.pop(key)
+    if not future.cancel() and not future.done():
+        _COPY_EXPIRED.add(future)
+
+
+def _poll_copy_request(origin, token, run_id, product_id, input_key):
+    key = (run_id, product_id, input_key)
+    now = time.monotonic()
+    if key not in _COPY_JOBS:
+        active = sum(not future.done() for future, _deadline in _COPY_JOBS.values())
+        if active + len(_COPY_EXPIRED) >= COPY_WORKERS:
+            # 仍有正常请求时等下一轮。若线程都被超时连接占住，直接走本地文案。
+            return [] if len(_COPY_EXPIRED) >= COPY_WORKERS else None
+        future = _COPY_POOL.submit(client.copy, origin, token, input_key, timeout=client.COPY_TIMEOUT)
+        _COPY_JOBS[key] = (future, now + client.COPY_TIMEOUT)
+
+    future, deadline = _COPY_JOBS[key]
+    if future.done():
+        del _COPY_JOBS[key]
+        try:
+            return future.result()
+        except Exception as error:
+            LOGGER.warning("素材大师文案调用失败，改用本地文案（%s）", type(error).__name__)
+            return []
+    if now < deadline:
+        return None
+    _discard_copy_job(key)
+    LOGGER.warning("素材大师文案超过 %s 秒，改用本地文案", client.COPY_TIMEOUT)
+    return []
+
+
 def _plan_copy(connection, origin, token, run, item_row):
-    if text_provider_of(connection) == "local":
-        # 中台自建文案：用标题画像 + 已规划的场景拼 3 条变体
-        from . import copy_writer
-        profile = _local_profile(item_row["product_id"], run.get("shop_id") or "")
+    """返回 None 表示仍在等待上游，请调度器继续推进其他商品。"""
+    from . import copy_writer
+
+    run_id, product_id = run["run_id"], item_row["product_id"]
+    count = int(run["count"] or 1)
+    upstream = []
+    if copy_provider_of(connection) == "beicai":
+        upstream = _poll_copy_request(origin, token, run_id, product_id, item_row["input_oss_key"])
+        if upstream is None:
+            return None
+
+    variants, titles, bodies = [], set(), set()
+
+    def add_unique(candidates):
+        for variant in candidates:
+            if len(variants) >= count:
+                break
+            title = variant["title"].strip()[:COPY_TITLE_LIMIT]
+            body = variant["body"].strip()[:1000]
+            title_key = re.sub(r"[\W_]+", "", title).casefold()
+            body_key = re.sub(r"[\W_]+", "", body).casefold()
+            if not title_key or not body_key or title_key in titles or body_key in bodies:
+                continue
+            variants.append(dict(variant, title=title, body=body))
+            titles.add(title_key)
+            bodies.add(body_key)
+
+    add_unique(upstream)
+    if len(variants) < count:
+        profile = _local_profile(product_id, run.get("shop_id") or "")
         try:
             scenes = json.loads(item_row["scenes"] or "[]")
         except (TypeError, ValueError):
             scenes = []
-        variants = copy_writer.write(profile, scenes, 3,
-                                     seed=f"{run['run_id']}|{item_row['product_id']}")
-    else:
-        variants = client.copy(origin, token, item_row["input_oss_key"])
-    if variants:
-        connection.execute(
-            "UPDATE buyershow_items SET copies=?, updated_at=? WHERE run_id=? AND product_id=?",
-            (json.dumps(variants, ensure_ascii=False), _now(), run["run_id"], item_row["product_id"]))
+        add_unique(copy_writer.write(profile, scenes, count * 2, seed=f"{run_id}|{product_id}"))
+
+    connection.execute(
+        "UPDATE buyershow_items SET copies=?, updated_at=? WHERE run_id=? AND product_id=?",
+        (json.dumps(variants, ensure_ascii=False), _now(), run_id, product_id))
     return variants
 
 
@@ -1347,6 +1416,11 @@ def tick(connection):
         pass
     runs = connection.execute(
         "SELECT * FROM buyershow_runs WHERE status='running' ORDER BY created_at LIMIT 4").fetchall()
+    run_ids = {row["run_id"] for row in runs}
+    for key in tuple(_COPY_JOBS):
+        if key[0] not in run_ids:
+            _discard_copy_job(key)
+    _COPY_EXPIRED.difference_update({future for future in _COPY_EXPIRED if future.done()})
     if not runs:
         return False
     origin, token = _origin_token(connection)
@@ -1421,11 +1495,15 @@ def tick(connection):
             if item is None or not item.get("input_oss_key"):
                 continue
             try:
-                # 场景/文案两通道都要（纯文本，走原后端）；生图再分流
+                # 先规划场景，再准备文案。待上游文案期间继续处理其他商品。
                 if not item.get("scenes"):
                     _plan_scenes(connection, origin, token, run, item)
+                    item = items[post["product_id"]] = dict(connection.execute(
+                        "SELECT * FROM buyershow_items WHERE run_id=? AND product_id=?",
+                        (run["run_id"], post["product_id"])).fetchone())
                 if not item.get("copies"):
-                    _plan_copy(connection, origin, token, run, item)
+                    if _plan_copy(connection, origin, token, run, item) is None:
+                        continue
                 item = items[post["product_id"]] = dict(connection.execute(
                     "SELECT * FROM buyershow_items WHERE run_id=? AND product_id=?",
                     (run["run_id"], post["product_id"])).fetchone())
