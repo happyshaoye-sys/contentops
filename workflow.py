@@ -52,6 +52,8 @@ BASIC_IMAGE_COUNT = 5
 TEMPLATE_MAIN_IMAGE_COUNT = 4
 TEMPLATE_VIDEO_SECONDS = 8
 BROWSER_IMAGE_COUNT = TEMPLATE_MAIN_IMAGE_COUNT + 2
+# 保留采集接口接收的全部主图，供生图中心选参考。
+REFERENCE_MAIN_KEEP = 10
 SKU_FALLBACK = "聚水潭 SKU 备用图"
 IMAGE_HOSTS = (
     "alicdn.com", "taobao.net", "taobaocdn.com", "tbcdn.cn", "tmall.com",
@@ -267,7 +269,7 @@ def browser_materials_path(product_id, shop_id="local"):
     return DATA / "browser-materials" / shop_id / product_id
 
 
-def load_browser_materials(product_id, shop_id="local"):
+def load_browser_materials(product_id, shop_id="local", *, all_main_images=False):
     directory = browser_materials_path(product_id, shop_id)
     manifest = directory / "manifest.json"
     if not manifest.is_file():
@@ -279,7 +281,12 @@ def load_browser_materials(product_id, shop_id="local"):
         if saved.get("product_id") != product_id or saved.get("shop_id") != shop_id:
             return {}
         result = {"title": saved.get("title", ""), "images": [], "detail_images": [], "browser_references": {}}
-        for asset in saved["assets"][:BROWSER_IMAGE_COUNT]:
+        assets = saved["assets"]
+        if all_main_images:
+            assets = [asset for asset in assets if asset["asset_type"] == "商品主图"][:REFERENCE_MAIN_KEEP]
+        else:
+            assets = assets[:BROWSER_IMAGE_COUNT]
+        for asset in assets:
             digest = asset["sha256"]
             if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
                 return {}
@@ -326,7 +333,8 @@ def save_browser_materials(payload):
             pass
     sources = []
     seen_urls = set()
-    for key, label, maximum in (("main_images", "商品主图", 10), ("detail_images", "商品详情图", 15)):
+    for key, label, maximum in (("main_images", "商品主图", REFERENCE_MAIN_KEEP),
+                                ("detail_images", "商品详情图", 15)):
         values = payload.get(key, [])
         if not isinstance(values, list) or len(values) > maximum:
             raise WorkflowError("抓图返回的图片数量或格式无效。")
@@ -346,19 +354,17 @@ def save_browser_materials(payload):
     seen = {record["excluded_digest"]} if "excluded_digest" in record else set()
     main_assets, detail_assets = [], []
     template = payload.get("generator") == "template"
-    main_limit = TEMPLATE_MAIN_IMAGE_COUNT if template else BASIC_IMAGE_COUNT
     excluded_photo = record.get("excluded_photo", "")
-    main, _ = collect_images(sources[0], main_limit, seen, excluded_photo, main_assets)
-    if template and len(main) < main_limit:
+    main, _ = collect_images(sources[0], REFERENCE_MAIN_KEEP, seen, excluded_photo, main_assets)
+    if template and len(main) < TEMPLATE_MAIN_IMAGE_COUNT:
         local, _ = collect_images(
             local_photos(material_directory(product_id, shop_id) / "主图", "商品主图"),
-            main_limit - len(main), seen.copy(), excluded_photo,
+            TEMPLATE_MAIN_IMAGE_COUNT - len(main), seen.copy(), excluded_photo,
         )
-        if len(main) + len(local) < main_limit:
+        if len(main) + len(local) < TEMPLATE_MAIN_IMAGE_COUNT:
             raise InsufficientMainImages(len(main) + len(local))
     detail, _ = collect_images(sources[1], max(2, BASIC_IMAGE_COUNT - len(main)), seen, excluded_photo, detail_assets)
-    keep_main = max(TEMPLATE_MAIN_IMAGE_COUNT, BASIC_IMAGE_COUNT - len(detail))
-    assets = main_assets[:keep_main] + detail_assets
+    assets = main_assets + detail_assets
     if not assets:
         raise WorkflowError("已识别图片地址，但原图下载失败或尺寸不足；任务尚未入队。")
     directory.mkdir(parents=True, exist_ok=True)
@@ -388,7 +394,7 @@ def save_browser_materials(payload):
         pending_path.replace(directory / "manifest.json")
     finally:
         pending_path.unlink(missing_ok=True)
-    return {"main_count": min(len(main), keep_main), "detail_count": len(detail)}
+    return {"main_count": len(main), "detail_count": len(detail)}
 
 
 def local_photos(directory, label):

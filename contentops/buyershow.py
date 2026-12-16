@@ -37,6 +37,7 @@ POLL_INTERVAL = 3              # 秒
 TASK_TIMEOUT_MIN = 20          # 单篇出图超时
 COLLECT_COOLDOWN_MIN = 15      # 同一商品 15 分钟内不重复派「采集商品素材」
 MISSING_IMAGE_HINT = "没有主图"
+UNUSABLE_REFERENCE_HINT = "已采集主图，但未找到能看清完整商品的参考图"
 MAX_COUNT = 20
 MAX_PRODUCTS = 200
 ASPECT = "3:4"
@@ -109,6 +110,7 @@ def ensure_tables(connection):
         );
         CREATE TABLE IF NOT EXISTS buyershow_items (
             run_id TEXT, product_id TEXT, input_oss_key TEXT,
+            image_provided INTEGER DEFAULT 0,
             scenes TEXT, product_meta TEXT, copies TEXT,
             error TEXT DEFAULT '', updated_at TEXT,
             PRIMARY KEY (run_id, product_id)
@@ -137,6 +139,9 @@ def ensure_tables(connection):
     run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_runs)")}
     if "provider" not in run_columns:
         connection.execute("ALTER TABLE buyershow_runs ADD COLUMN provider TEXT DEFAULT 'platform'")
+    item_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_items)")}
+    if "image_provided" not in item_columns:
+        connection.execute("ALTER TABLE buyershow_items ADD COLUMN image_provided INTEGER DEFAULT 0")
 
 
 def soutui_detail(status, payload, result):
@@ -194,20 +199,15 @@ def soutui_detail(status, payload, result):
     return json.dumps({"reason": reason[:300], "images": images}, ensure_ascii=False)
 
 
-def resolve_main_image(product_id, shop_id):
-    """没手工给主图时，从已采集的素材库里取一张**最干净的**（返回本地路径或原始 URL）。
-
-    淘宝主图第一张通常压着促销贴图（BASIC HOUSE 大字 / 超级立减 / 价格 179.9），
-    即梦是图生图，参考图上有什么它就会画回来——贴图会原样出现在生成结果里。
-    同一个商品一般采了 4–6 张主图，第 2 张往后多是干净棚拍图，
-    所以这里交给 `image_clean.pick_cleanest()` 按贴图特征挑，而不是死取第一张。
-    """
+def resolve_main_image(product_id, shop_id, *, reject_unusable=False, legacy=False):
+    """为生图选择已采集的参考主图。返回原图 URL 或本地路径。"""
     try:
         import workflow as flow  # 延迟导入，避免与 engine 循环依赖
     except Exception:  # noqa: BLE001
         return ""
+    options = {} if legacy else {"all_main_images": True}
     try:
-        materials = flow.load_browser_materials(str(product_id), str(shop_id)) or {}
+        materials = flow.load_browser_materials(str(product_id), str(shop_id), **options) or {}
     except Exception:  # noqa: BLE001
         return ""
     images = materials.get("images") or []
@@ -219,7 +219,7 @@ def resolve_main_image(product_id, shop_id):
             for folder in folders:
                 if not folder.is_dir() or folder.name == str(shop_id):
                     continue
-                candidate = flow.load_browser_materials(str(product_id), folder.name) or {}
+                candidate = flow.load_browser_materials(str(product_id), folder.name, **options) or {}
                 if candidate.get("images"):
                     materials = candidate
                     images = candidate["images"]
@@ -228,9 +228,16 @@ def resolve_main_image(product_id, shop_id):
             pass
     if not images:
         return ""
-    from . import image_clean
-
-    first = image_clean.pick_cleanest(images) or images[0]
+    if legacy:
+        from . import image_clean
+        first = image_clean.pick_cleanest(images) or images[0]
+    else:
+        from . import generation_reference
+        first = generation_reference.choose(images)
+        if first is None:
+            if reject_unusable:
+                raise client.PlatformError(UNUSABLE_REFERENCE_HINT, code="UNUSABLE_MAIN_IMAGE")
+            return ""
     references = materials.get("browser_references") or {}
     return str(references.get(str(first)) or first)
 
@@ -389,9 +396,9 @@ def create_run(connection, shop_id, product_inputs, count=4, style="product", pu
         row_error = ""
         key = ""
         used_image = image
-        if not used_image:
-            used_image = resolve_main_image(product_id, shop_id)
         try:
+            if not used_image:
+                used_image = resolve_main_image(product_id, shop_id, reject_unusable=True)
             if not used_image:
                 # 素材库里没这个商品 → 立刻派一次「采集商品素材」，篇先记失败但会被引擎自动重排
                 # （tick 里的 _recover_missing_images 负责闭环），不需要人工再点一次。
@@ -411,9 +418,9 @@ def create_run(connection, shop_id, product_inputs, count=4, style="product", pu
         uploaded.append({"product_id": product_id, "input_oss_key": key, "error": row_error,
                          "image": str(used_image)[:80]})
         connection.execute(
-            "INSERT INTO buyershow_items (run_id, product_id, input_oss_key, error, updated_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (run_id, product_id, key, row_error, now))
+            "INSERT INTO buyershow_items (run_id, product_id, input_oss_key, image_provided, error, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (run_id, product_id, key, bool(image), row_error, now))
         for idx in range(1, count + 1):
             req_id = f"{run_id}:{product_id}:p{idx}:a1"
             connection.execute(
@@ -700,8 +707,10 @@ def _submit_jimeng(connection, run, item_row, post):
     """即梦模式：标记 generating + 起线程（生成 40s 级别，不能卡住调度线程）。"""
     import threading
     run_id, product_id, idx = run["run_id"], item_row["product_id"], int(post["idx"])
-    # 即梦要「本地文件或公网 URL」：优先用素材库主图，退一步用后端图床直链
-    ref_source = resolve_main_image(product_id, str(run.get("shop_id") or ""))
+    # 用户指定的图片走上传后的直链，自动选图从同批已采集的素材选择。
+    ref_source = ""
+    if not item_row.get("image_provided"):
+        ref_source = resolve_main_image(product_id, str(run.get("shop_id") or ""), reject_unusable=True)
     if not ref_source:
         fallback_origin, _fallback_token = _origin_token(connection)
         ref_source = client.image_url(fallback_origin, item_row["input_oss_key"])
@@ -1204,7 +1213,17 @@ def _recover_missing_images(connection, run, items):
              and MISSING_IMAGE_HINT in str(item.get("error") or "")]
     if not stuck:
         return False
-    ready = [product_id for product_id in stuck if resolve_main_image(product_id, shop)]
+    ready, missing = [], []
+    for product_id in stuck:
+        try:
+            source = resolve_main_image(product_id, shop, reject_unusable=True)
+        except client.PlatformError as error:
+            for table in ("buyershow_items", "buyershow_posts"):
+                connection.execute(
+                    f"UPDATE {table} SET error=?, updated_at=? WHERE run_id=? AND product_id=?",
+                    (str(error), _now(), run_id, product_id))
+            continue
+        (ready if source else missing).append(product_id)
     if ready:
         try:
             result = retry_missing(connection, run_id, picks_products=ready)
@@ -1213,7 +1232,7 @@ def _recover_missing_images(connection, run, items):
         if result.get("retried"):
             return True
     # 剩下还没素材的：派采集（冷却期内不会重复派）
-    for product_id in stuck:
+    for product_id in missing:
         _enqueue_collect_once(connection, product_id, shop, run_id)
     return False
 
@@ -1598,11 +1617,11 @@ def retry_missing(connection, run_id, picks_products=None):
             continue
         key = str(item.get("input_oss_key") or "")
         if not key:
-            source = resolve_main_image(product_id, run.get("shop_id") or "")
-            if not source:
-                missing.append(product_id)
-                continue
             try:
+                source = resolve_main_image(product_id, run.get("shop_id") or "", reject_unusable=True)
+                if not source:
+                    missing.append(product_id)
+                    continue
                 key = client.upload_image(origin, token, source)
             except client.PlatformError as error:
                 failed.append({"product_id": product_id, "error": str(error)[:120]})
