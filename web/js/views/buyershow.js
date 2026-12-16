@@ -367,8 +367,10 @@ function detailCard(detail) {
         {
           label: "操作",
           render: (row) => (row.status === "generated" ? `<div class="toolbar">
-            <button class="btn btn-sm" data-act="bs-copy" data-id="${esc(row.run_id)}"
-              data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">复制文案</button>
+            <button class="btn btn-sm" data-act="bs-copy" data-channel="soutui" data-id="${esc(row.run_id)}"
+              data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">复制搜推</button>
+            <button class="btn btn-sm" data-act="bs-copy" data-channel="guanghe" data-id="${esc(row.run_id)}"
+              data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">复制光合</button>
             ${row.publish === "space_ready" ? `<a class="btn btn-sm" target="_blank" rel="noopener"
               href="https://qn.taobao.com/home.htm/material-center/mine-material/sucai-tu">图片空间</a>` : ""}
             <button class="btn btn-sm" data-act="bs-video" data-id="${esc(row.run_id)}"
@@ -769,11 +771,16 @@ function bind(root, ctx, info = {}) {
           toast("找不到这一篇", "err");
           return;
         }
-        const topics = (post.topics || []).join(" ");
-        const text = `${post.title || ""}\n${post.body || ""}\n${topics}`.trim();
+        const guanghe = data.channel === "guanghe";
+        const title = String(post.title || "").slice(0, guanghe ? 30 : 20);
+        const body = String(post.body || "");
+        const topics = guanghe ? (post.topics || [])
+          .map((topic) => String(topic).trim().replace(/^#+\s*/, ""))
+          .filter(Boolean).map((topic) => `#${topic}`).slice(0, 6).join(" ") : "";
+        const text = [title, body, topics].filter(Boolean).join("\n").trim();
         try {
           await navigator.clipboard.writeText(text);
-          toast("文案已复制（标题+正文+话题）", "ok");
+          toast(guanghe ? "已复制光合文案" : "已复制搜推文案", "ok");
         } catch {
           toast("剪贴板不可用，请手动从下方正文复制", "err");
         }
