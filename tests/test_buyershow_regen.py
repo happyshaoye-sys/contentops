@@ -105,6 +105,39 @@ class ReplacementTests(unittest.TestCase):
         self.assertEqual(self.generate.call_count, 1)
         self.archive.assert_not_called()
 
+    def test_ai_rejection_replans_scene_on_each_replacement(self):
+        self.queue([1, 2])
+        first = json.loads(self.c.execute("SELECT regen_plan FROM buyershow_posts").fetchone()[0])
+        buyershow.tick(self.c)
+        first_prompt = self.generate.call_args.args[0]
+        self.assertIn(first["scene"]["en"], first_prompt)
+        self.assertNotIn("test scene", first_prompt)
+
+        # 发布页只有劣质 AI 原因、没对上原图时，手动选择重出的图位也换场景。
+        self.c.execute("UPDATE buyershow_posts SET soutui_detail=?",
+                       (json.dumps({"reason": "发布页第 1 张疑似劣质 AI（未匹配原图）"}),))
+        self.queue([1, 2], first["id"])
+        second = json.loads(self.c.execute("SELECT regen_plan FROM buyershow_posts").fetchone()[0])
+        buyershow.tick(self.c)
+        second_prompt = self.generate.call_args.args[0]
+        self.assertNotEqual(first["scene"]["axes"]["location"], second["scene"]["axes"]["location"])
+        self.assertIn(second["scene"]["en"], second_prompt)
+        self.assertNotEqual(first_prompt, second_prompt)
+        self.assertEqual([call.args[1] for call in self.generate.call_args_list], ["main", "main"])
+        self.assertEqual([call.kwargs["count"] for call in self.generate.call_args_list], [2, 2])
+        self.assertEqual(self.post()["image_keys"][::3], self.keys[::3])
+        saved = self.c.execute("SELECT scenes FROM buyershow_items").fetchone()[0]
+        self.assertEqual(json.loads(saved), [{"en": "test scene"}])
+
+    def test_other_failure_keeps_original_prompt(self):
+        self.c.execute("UPDATE buyershow_posts SET soutui_detail=?",
+                       (json.dumps({"reason": "上传失败"}),))
+        self.queue([1, 2])
+        plan = json.loads(self.c.execute("SELECT regen_plan FROM buyershow_posts").fetchone()[0])
+        self.assertNotIn("scene", plan)
+        buyershow.tick(self.c)
+        self.assertIn("test scene", self.generate.call_args.args[0])
+
     def test_one_slot_recovery_and_new_revision(self):
         self.queue([1])
         self.generate.return_value = {"resource_ids": ["a"]}

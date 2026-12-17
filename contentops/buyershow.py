@@ -844,6 +844,30 @@ def _jimeng_call(action, attempts=3, base=6.0):
         raise last
 
 
+def _plan_replacement_scene(connection, run, identity, revision, previous_prompt):
+    """搜推判为劣质 AI 后，为补图另选一整套场景。"""
+    from . import scene_planner
+
+    run_id, product_id, idx = identity
+    item = connection.execute(
+        "SELECT scenes FROM buyershow_items WHERE run_id=? AND product_id=?",
+        (run_id, product_id)).fetchone()
+    scenes = json.loads(item["scenes"] or "[]") if item else []
+    history = [previous_prompt or ""]
+    for scene in scenes:
+        history.extend([scene.get("en") or "", scene.get("zh") or "",
+                        (scene.get("axes") or {}).get("location") or ""])
+    used = "\n".join(history).casefold()
+
+    profile = _local_profile(product_id, run["shop_id"])
+    season = scene_planner.season_of(profile.get("title") or "", when=run["run_created_at"])
+    seed = f"{run_id}|{product_id}|{idx}|{revision}"
+    axes = scene_planner.batch_axes(12, count=3, style=run["style"], season=season, seed=seed)
+    chosen = next((axis for axis in axes if axis["location_en"].casefold() not in used
+                   and axis["location_zh"] not in used), axes[0])
+    return scene_planner.plan(profile, 1, style=run["style"], seed=seed, axes=[chosen])["scenes"][0]
+
+
 def _finish_replacement(connection, identity, plan, keys, archive_dir=""):
     """整套准备好才切换。正常生成和重启恢复走同一条路径。"""
     row = connection.execute(
@@ -883,7 +907,7 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
     slots = plan["slots"] if plan else list(range(4))
     keys = json.loads(post["image_keys"]) if plan else [""] * 4
     scenes = json.loads(item["scenes"] or "[]")
-    scene = scenes[idx - 1] if len(scenes) >= idx else (scenes[-1] if scenes else {})
+    scene = plan.get("scene") or (scenes[min(idx, len(scenes)) - 1] if scenes else {})
     prompt = str((scene or {}).get("en") or (scene or {}).get("zh") or "").strip()
     if not prompt:
         raise RuntimeError("场景为空，无法出图")
@@ -1325,7 +1349,8 @@ def regenerate_post(connection, run_id, product_id, idx, replace_indices=None, r
     ensure_tables(connection)
     identity = (run_id, str(product_id), int(idx))
     row = connection.execute(
-        "SELECT p.*, r.provider FROM buyershow_posts p JOIN buyershow_runs r USING(run_id)"
+        "SELECT p.*, r.provider, r.style, r.shop_id, r.created_at AS run_created_at"
+        " FROM buyershow_posts p JOIN buyershow_runs r USING(run_id)"
         " WHERE p.run_id=? AND p.product_id=? AND p.idx=?", identity).fetchone()
     if row is None:
         raise ValueError("这篇不存在")
@@ -1337,13 +1362,12 @@ def regenerate_post(connection, run_id, product_id, idx, replace_indices=None, r
             " AND json_extract(payload,'$.buyershow.product_id')=?"
             " AND json_extract(payload,'$.buyershow.idx')=? LIMIT 1", identity).fetchone():
         raise ValueError("这篇正在上传或发布，请等执行结束再重出")
-    slots = replace_indices
-    if slots is None:
-        flags = {}
-        if row["provider"] == "jimeng" and row["soutui_status"] in ("failed", "selfcheck", "slot_full"):
-            flags = json.loads(row["soutui_detail"] or "{}").get("images") or {}
-        slots = [i for i in range(4) if re.search(r"劣质\s*AI", flags.get(str(i + 1), ""), re.I)]
-        slots = slots or list(range(4))
+    detail = {}
+    if row["provider"] == "jimeng" and row["soutui_status"] in ("failed", "selfcheck", "slot_full"):
+        detail = json.loads(row["soutui_detail"] or "{}")
+    flags = detail.get("images") or {}
+    rejected = [i for i in range(4) if re.search(r"劣质\s*AI", flags.get(str(i + 1), ""), re.I)]
+    slots = (rejected or list(range(4))) if replace_indices is None else replace_indices
     if (not isinstance(slots, list) or not slots
             or any(type(i) is not int or not 0 <= i < 4 for i in slots)
             or len(set(slots)) != len(slots)):
@@ -1356,7 +1380,12 @@ def regenerate_post(connection, run_id, product_id, idx, replace_indices=None, r
         for i, key in enumerate(keys):
             if i not in slots and (not key.startswith("local:") or not (jimeng_image.ROOT / key[6:]).is_file()):
                 raise ValueError(f"第 {i + 1} 张原图缺失，请取消勾选后一并补图")
-        plan = json.dumps({"id": uuid4().hex[:12], "slots": slots})
+        plan_id = uuid4().hex[:12]
+        replacement = {"id": plan_id, "slots": slots}
+        if rejected or re.search(r"劣质\s*AI", detail.get("reason") or "", re.I):
+            replacement["scene"] = _plan_replacement_scene(
+                connection, row, identity, plan_id, row["image_prompt"])
+        plan = json.dumps(replacement, ensure_ascii=False)
     else:
         if len(slots) != 4:
             raise ValueError("该批次为平台四图通道，不支持按张补图")
