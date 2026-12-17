@@ -138,6 +138,34 @@ class ReplacementTests(unittest.TestCase):
         buyershow.tick(self.c)
         self.assertIn("test scene", self.generate.call_args.args[0])
 
+    def test_retry_endpoint_keeps_saved_slots_and_scopes_to_one_post(self):
+        from flask import Flask
+        from contentops import api
+
+        plan = {"id": "legacy", "slots": [1, 2]}
+        self.c.execute("UPDATE buyershow_posts SET status='failed', regen_plan=?", (json.dumps(plan),))
+        self.c.execute("INSERT INTO buyershow_posts(run_id,product_id,idx,status) VALUES('bs','101',2,'failed')")
+        self.c.commit()
+        app = Flask(__name__)
+        app.register_blueprint(api.bp)
+        client = app.test_client()
+        body = {"run_id": "bs", "products": ["101"], "idx": 1}
+        with patch.object(engine, "wake"):
+            with patch.object(buyershow, "resolve_main_image", side_effect=buyershow.client.PlatformError(
+                    buyershow.UNUSABLE_REFERENCE_HINT, code="UNUSABLE_MAIN_IMAGE")):
+                result = client.post("/api/buyershow/retry", json=body).get_json()
+                self.assertEqual(result["retried_posts"], 0)
+                self.assertIn(buyershow.UNUSABLE_REFERENCE_HINT, result["failed"][0]["error"])
+            self.assertEqual(client.post("/api/buyershow/retry", json=body).get_json()["retried_posts"], 1)
+            self.assertEqual(client.post("/api/buyershow/retry", json=body).get_json()["retried_posts"], 0)
+        first, other = self.c.execute("SELECT * FROM buyershow_posts ORDER BY idx").fetchall()
+        self.assertEqual(first["status"], "new")
+        self.assertEqual(other["status"], "failed")
+        new_plan = json.loads(first["regen_plan"])
+        self.assertEqual(new_plan["slots"], [1, 2])
+        self.assertTrue(new_plan["scene"]["en"])
+        self.assertEqual(json.loads(first["image_keys"]), self.keys)
+
     def test_one_slot_recovery_and_new_revision(self):
         self.queue([1])
         self.generate.return_value = {"resource_ids": ["a"]}

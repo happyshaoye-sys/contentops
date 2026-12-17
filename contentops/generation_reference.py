@@ -34,7 +34,7 @@ def _main_component(mask):
 
 
 @lru_cache(maxsize=1024)
-def _candidate(path, stamp):
+def _candidate(path, stamp, *, pale_background=False):
     try:
         with Image.open(path) as source:
             image = ImageOps.exif_transpose(source).convert("RGB")
@@ -49,10 +49,13 @@ def _candidate(path, stamp):
     rim = [image.getpixel((x * (width - 1) // 8, y)) for x in range(9)
            for y in (1, height // 12)]
     base = tuple(int(median(channel)) for channel in zip(*rim))
+    if pale_background and (min(base) < 210 or max(base) - min(base) > 18):
+        return None
     difference = ImageChops.difference(image, Image.new("RGB", image.size, base))
     channels = difference.split()
     distance = ImageChops.lighter(channels[0], ImageChops.lighter(channels[1], channels[2]))
-    foreground = distance.point(lambda value: 255 if value >= 24 else 0).filter(ImageFilter.MedianFilter(3))
+    threshold = 8 if pale_background else 24
+    foreground = distance.point(lambda value: 255 if value >= threshold else 0).filter(ImageFilter.MedianFilter(3))
     # 横跨底边的促销条可用来判断这张图有贴字。保留条上方的衣色，用作默认颜色线索。
     wide_rows = [y for y in range(height * 3 // 4, height)
                  if sum(foreground.crop((0, y, width, y + 1)).tobytes()) > 255 * width * .86]
@@ -76,6 +79,8 @@ def _candidate(path, stamp):
     head = [x for x, y in subject if top <= y < top + span_y * .13]
     model = bool(head) and max(head) - min(head) < span_x * .43
     model = model and span_y > height * .62 and span_y / span_x > 1.35
+    if pale_background and (banner or model):
+        return None
     # 肩袖、领口等近摄通常贴着画面边缘。排除这种裁切和狭长的品牌文字。
     if (span_x < width * .28 or span_y < height * .34 or left < 2 or right > width - 3
             or top < 2 or (not banner and not model and bottom > height - 3)):
@@ -97,16 +102,20 @@ def _candidate(path, stamp):
 
 def choose(paths):
     """以最靠前的完整商品图推断主推色，同色完整图内优先无遮挡横幅的款式图。"""
-    candidates = []
+    sources = []
     for path in paths:
         path = Path(path)
         try:
             stat = path.stat()
         except OSError:
             continue
-        candidate = _candidate(path, (stat.st_mtime_ns, stat.st_size))
-        if candidate:
-            candidates.append((path, candidate))
+        sources.append((path, (stat.st_mtime_ns, stat.st_size)))
+    candidates = [(path, candidate) for path, stamp in sources
+                  if (candidate := _candidate(path, stamp))]
+    if not candidates:
+        # 白衣和浅灰背景接近，只在常规选图无结果时复查无横幅的完整商品图。
+        candidates = [(path, candidate) for path, stamp in sources
+                      if (candidate := _candidate(path, stamp, pale_background=True))]
     if not candidates:
         return None
     anchor = candidates[0][1].color

@@ -92,6 +92,15 @@ class ReferenceSelectionTest(unittest.TestCase):
         _, urls = self.save_materials(ITEM, [closeup(), garment(model=True)])
         self.assertEqual(buyershow.resolve_main_image(ITEM, SHOP), urls[1])
 
+    def test_fallback_selects_complete_pale_garment_without_changing_normal_choice(self):
+        pale = garment((255, 255, 255), back=True)
+        cropped = pale.crop((100, 147, 335, 340))
+        blank = Image.new("RGB", (400, 500), (246, 246, 246))
+        _, urls = self.save_materials(ITEM, [blank, cropped, pale])
+        self.assertEqual(buyershow.resolve_main_image(ITEM, SHOP), urls[2])
+        _, urls = self.save_materials(BAD_ITEM, [pale, garment()])
+        self.assertEqual(buyershow.resolve_main_image(BAD_ITEM, SHOP), urls[1])
+
     def test_reject_unusable_reference_for_only_one_item(self):
         self.save_materials(BAD_ITEM, [closeup()])
         _, urls = self.save_materials(ITEM, [garment()])

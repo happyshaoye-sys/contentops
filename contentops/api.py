@@ -1242,7 +1242,7 @@ def buyershow_todo():
 def buyershow_retry():
     """把「没有主图」拦下来的篇救回来。
 
-    body: {run_id, products?: [商品ID...], collect?: true}
+    body: {run_id, products?: [商品ID...], idx?: 篇序号, collect?: true}
     collect=true 会先按商品派「采集商品素材」任务（扩展开商品页采主图），采完再点一次本接口即可。
     """
     payload = json_payload()
@@ -1252,6 +1252,9 @@ def buyershow_retry():
     products = payload.get("products")
     if products is not None and not isinstance(products, (list, tuple)):
         return jsonify(error="products 必须是商品ID数组。"), 400
+    idx = payload.get("idx")
+    if idx is not None and (type(idx) is not int or idx < 1 or not products or len(products) != 1):
+        return jsonify(error="重排单篇需要一个商品 ID 和有效的篇序号。"), 400
     queued = []
     skipped_collect = []
     with db.connect() as connection:
@@ -1294,7 +1297,7 @@ def buyershow_retry():
                 else:
                     queued.append({"product_id": product_id, "error": error})
         try:
-            result = buyershow.retry_missing(connection, run_id, picks_products=products)
+            result = buyershow.retry_missing(connection, run_id, picks_products=products, idx=idx)
         except ValueError as error:
             return jsonify(error=str(error)), 400
     engine.wake()

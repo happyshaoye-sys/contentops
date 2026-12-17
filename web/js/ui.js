@@ -172,8 +172,12 @@ export const drawer = {
   get body() { return document.getElementById("drawer-body"); },
 };
 
+let onModalDismiss;
+
 export const modal = {
-  open({ title, body, footer = "", wide = false }) {
+  open({ title, body, footer = "", wide = false, onDismiss }) {
+    onModalDismiss?.();
+    onModalDismiss = onDismiss;
     const root = document.getElementById("modal");
     document.getElementById("modal-title").textContent = title;
     document.getElementById("modal-body").innerHTML = body;
@@ -185,6 +189,9 @@ export const modal = {
   },
   close() {
     document.getElementById("modal").hidden = true;
+    const dismiss = onModalDismiss;
+    onModalDismiss = undefined;
+    dismiss?.();
   },
   get body() { return document.getElementById("modal-body"); },
   get foot() { return document.getElementById("modal-foot"); },
@@ -194,14 +201,15 @@ export function confirmAction(message, { danger = false, okText = "确认", canc
   return new Promise((resolve) => {
     const body = modal.open({
       title: "请确认",
+      onDismiss: () => resolve(false),
       body: `<p>${esc(message)}</p>`,
       footer: `<button class="btn" data-answer="0">${esc(cancelText)}</button>
                <button class="btn ${danger ? "btn-danger" : "btn-primary"}" data-answer="1">${esc(okText)}</button>`,
     });
     body.closest(".modal").querySelectorAll("[data-answer]").forEach((button) => {
       button.addEventListener("click", () => {
-        modal.close();
         resolve(button.dataset.answer === "1");
+        modal.close();
       });
     });
   });

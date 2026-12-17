@@ -73,6 +73,34 @@ async function main() {
   assert.deepEqual(imageSelection(post).keep, [1, 3]);
   assert.deepEqual(imageSelection({ ...post, run_id: "other" }).keep, [0, 3]);
   assert.deepEqual(imageSelection({ ...post, image_revision: "next", soutui_detail: {} }).keep, [0, 1, 2, 3]);
+  const failed = { ...post, status: "failed", replace_indices: [1, 2] };
+  const failedDetail = { run, posts: [failed], summary: {} };
+  assert.match(detailCard(failedDetail), /重试补图 2 张/);
+  bind(root, { reload() {} }, { detail: failedDetail });
+  test.ws.buyershowRetry = body => {
+    request = body;
+    return { retried_posts: 0, failed: [{ product_id: "101", error: "没有完整参考图" }] };
+  };
+  await test.click("bs-retry", { id: "bs", pid: "101", idx: "1" });
+  assert.deepEqual(request, { run_id: "bs", products: ["101"], idx: 1, collect: true });
+  assert.match(test.message, /只重试第 2、3 张/);
+  assert.match(test.notices.pop(), /没有完整参考图/);
+  await test.click("bs-retry", { id: "bs" });
+  assert.deepEqual(request, { run_id: "bs", collect: true });
+
+  const { modal, confirmAction } = await import(ui);
+  const confirm = { dataset: { answer: "1" }, addEventListener(_, callback) { this.click = callback; } };
+  const modalRoot = { querySelector: () => ({ classList: { toggle() {} } }),
+    querySelectorAll: () => [confirm] };
+  const elements = { modal: modalRoot, "modal-title": {}, "modal-foot": {},
+    "modal-body": { closest: () => modalRoot } };
+  globalThis.document = { getElementById: id => elements[id] };
+  const cancelled = confirmAction("重排？");
+  modal.close();
+  assert.equal(await cancelled, false);
+  const accepted = confirmAction("重排？");
+  confirm.click();
+  assert.equal(await accepted, true);
   console.log("缩略图与图墙双向联动、按勾选发布和按图位补图通过");
 }
 

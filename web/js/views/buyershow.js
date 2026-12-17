@@ -392,7 +392,10 @@ function detailCard(detail) {
               data-dry="0">搜推发图文</button>
             <button class="btn btn-primary btn-sm" data-act="bs-mark" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">标记已发布</button>
-          </div>` : '<span class="dim">—</span>'),
+          </div>` : row.status === "failed" ? `<button class="btn btn-sm" data-act="bs-retry"
+            data-id="${esc(row.run_id)}" data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">${
+            row.replace_indices?.length ? `重试补图 ${row.replace_indices.length} 张` : "重排本篇"}</button>`
+            : '<span class="dim">—</span>'),
         },
       ], posts, { onEmpty: "这批还没有篇。" })}
     </div>
@@ -793,19 +796,33 @@ function bind(root, ctx, info = {}) {
         return;
       }
       if (action === "bs-retry") {
+        const idx = Number(data.idx);
+        const post = idx ? info.detail?.posts?.find(row =>
+          String(row.product_id) === data.pid && Number(row.idx) === idx) : null;
+        const slots = post?.replace_indices || [];
+        const scope = idx ? `商品 ${data.pid} 第 ${idx} 篇` : "这批失败的篇";
         const ok = await confirmAction(
-          "重排这批里失败的篇：会先给缺主图的商品采一次素材，能取到主图的篇重新排队生成（"
-          + "「即梦」通道会消耗即梦积分）。", { okText: "重排" });
+          `重排${scope}？` + (slots.length ? `只重试第 ${slots.map(i => i + 1).join("、")} 张。` : "")
+          + "缺主图时会尝试采集，出图会消耗对应通道的积分。", { okText: "重排" });
         if (!ok) return;
         view.busy = true;
-        const result = await ws.buyershowRetry({ run_id: data.id, collect: true });
-        view.busy = false;
+        toast("正在检查参考图并重排…");
+        const result = await ws.buyershowRetry({ run_id: data.id, collect: true,
+          ...(idx ? { products: [data.pid], idx } : {}) });
         const queued = (result.collect || []).filter((row) => row.rpa_id).length;
-        const skipped = (result.collect_skipped || []).length;
-        toast(`已重排 ${fmt.n((result.retried || []).length)} 个商品｜派采集 ${fmt.n(queued)} 个`
-          + `${skipped ? `｜跳过采集 ${fmt.n(skipped)} 个（已有素材/已在采集）` : ""}`
-          + `｜仍缺主图 ${fmt.n((result.missing || []).length)} 个`
-          + (queued ? "｜采集跑完会自动重排，不用再点" : ""), "ok");
+        const pending = (result.collect_skipped || []).filter(row => row.reason === "采集已排队").length;
+        const retried = result.retried_posts;
+        const messages = [];
+        if (retried) messages.push(`已重排 ${fmt.n(retried)} 篇`);
+        else if (result.retried?.length) messages.push(`已重排 ${fmt.n(result.retried.length)} 个商品`);
+        if (queued || pending) messages.push(`${fmt.n(queued + pending)} 个商品等待采集`);
+        else if (result.missing?.length) messages.push(`${fmt.n(result.missing.length)} 个商品缺少主图`);
+        const failures = [...(result.failed || []), ...(result.collect || []).filter(row => row.error)];
+        failures.slice(0, 2).forEach(row => messages.push(`${row.product_id}：${row.error}`));
+        if (failures.length > 2) messages.push(`另有 ${failures.length - 2} 个商品未能重排或采集`);
+        toast(messages.join("｜") || "没有可重排的失败篇，请核对当前状态",
+          failures.length || !retried ? "warn" : "ok");
+        view.busy = false;
         await ctx.reload();
         return;
       }

@@ -142,7 +142,7 @@ def ensure_tables(connection):
                  "guanghe_work_id", "guanghe_work_status", "guanghe_checked_at",
                  "soutui_status", "soutui_at", "soutui_detail", "regen_plan", "image_revision",
                  # 原样存下发出去的出图提示词：以后核对"这张图是哪句 prompt 出的"不用再猜代码
-                 "image_prompt"):
+                 "image_prompt", "auto_fix"):
         if name not in columns:
             connection.execute(f"ALTER TABLE buyershow_posts ADD COLUMN {name} TEXT DEFAULT ''")
     run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_runs)")}
@@ -1695,7 +1695,15 @@ def run_state(connection, run_id):
     }
 
 
-def retry_missing(connection, run_id, picks_products=None):
+def _auto_state(row) -> dict:
+    try:
+        value = json.loads((dict(row).get("auto_fix") or "") or "{}")
+    except (TypeError, ValueError):
+        value = {}
+    return value if isinstance(value, dict) else {}
+
+
+def retry_missing(connection, run_id, picks_products=None, *, idx=None):
     """把「没有主图」拦下来的篇救回来：重新取主图 → 传 OSS → 篇回到 new，pipeline 会重新排。
 
     先跑一次采集（`engine.enqueue_collect_materials`）再调它，就形成「采集 → 重试」的闭环。
@@ -1712,34 +1720,57 @@ def retry_missing(connection, run_id, picks_products=None):
     items = [dict(row) for row in connection.execute(
         "SELECT * FROM buyershow_items WHERE run_id=?", (run_id,))]
     retried, missing, failed = [], [], []
+    retried_posts = 0
     for item in items:
         product_id = str(item["product_id"])
         if wanted and product_id not in wanted:
             continue
         # 只处理「还有失败篇」的商品；同一商品已经生好的篇不动
         broken = connection.execute(
-            "SELECT COUNT(*) AS n FROM buyershow_posts WHERE run_id=? AND product_id=?"
-            " AND status='failed'", (run_id, product_id)).fetchone()["n"]
+            "SELECT * FROM buyershow_posts WHERE run_id=? AND product_id=?"
+            " AND status='failed' AND (? IS NULL OR idx=?)", (run_id, product_id, idx, idx)).fetchall()
         if not broken:
             continue
         key = str(item.get("input_oss_key") or "")
-        if not key:
-            try:
+        try:
+            # 即梦提交时会重新挑参考图。已有的 OSS key 不能说明这次预检会通过。
+            if not key or (run["provider"] == "jimeng" and not item.get("image_provided")):
                 source = resolve_main_image(product_id, run.get("shop_id") or "", reject_unusable=True)
-                if not source:
+                if not key and not source:
                     missing.append(product_id)
                     continue
+            if not key:
                 key = client.upload_image(origin, token, source)
-            except client.PlatformError as error:
-                failed.append({"product_id": product_id, "error": str(error)[:120]})
-                continue
-            connection.execute(
-                "UPDATE buyershow_items SET input_oss_key=?, error='', updated_at=?"
-                " WHERE run_id=? AND product_id=?", (key, _now(), run_id, product_id))
-        connection.execute(
-            "UPDATE buyershow_posts SET status='new', error='', next_at=NULL, updated_at=?"
-            " WHERE run_id=? AND product_id=? AND status='failed'", (_now(), run_id, product_id))
-        retried.append(product_id)
+                connection.execute(
+                    "UPDATE buyershow_items SET input_oss_key=?, error='', updated_at=?"
+                    " WHERE run_id=? AND product_id=?", (key, _now(), run_id, product_id))
+        except client.PlatformError as error:
+            failed.append({"product_id": product_id, "error": str(error)[:120]})
+            continue
+        count = 0
+        for post in broken:
+            identity = (run_id, product_id, post["idx"])
+            plan = post["regen_plan"]
+            if plan:
+                replacement = json.loads(plan)
+                detail = json.loads(post["soutui_detail"] or "{}")
+                reasons = [detail.get("reason") or "", *(detail.get("images") or {}).values()]
+                if not replacement.get("scene") and any(re.search(r"劣质\s*AI", reason, re.I) for reason in reasons):
+                    replacement["scene"] = _plan_replacement_scene(
+                        connection, dict(run, run_created_at=run["created_at"]), identity,
+                        replacement["id"], post["image_prompt"])
+                    plan = json.dumps(replacement, ensure_ascii=False)
+            auto = _auto_state(post)
+            if auto.get("state") == "manual":
+                auto.pop("state")
+                auto.pop("note", None)
+            count += connection.execute(
+                "UPDATE buyershow_posts SET status='new', error='', next_at=NULL, updated_at=?,"
+                " regen_plan=?, auto_fix=? WHERE run_id=? AND product_id=? AND idx=? AND status='failed'",
+                (_now(), plan, json.dumps(auto, ensure_ascii=False) if auto else "", *identity)).rowcount
+        if count:
+            retried.append(product_id)
+            retried_posts += count
     if retried:
         connection.execute("UPDATE buyershow_runs SET status='running', updated_at=? WHERE run_id=?",
                            (_now(), run_id))
@@ -1747,7 +1778,7 @@ def retry_missing(connection, run_id, picks_products=None):
         connection, run.get("shop_id") or "", "rpa", "买家秀 · 重试缺图篇",
         "已重排" if retried else "没有可重排的篇",
         detail=f"恢复 {len(retried)} 个商品｜仍缺主图 {len(missing)} 个｜失败 {len(failed)} 个"))
-    return {"retried": retried, "missing": missing, "failed": failed}
+    return {"retried": retried, "retried_posts": retried_posts, "missing": missing, "failed": failed}
 
 
 def resume_run(connection, run_id):
