@@ -180,7 +180,8 @@ def archive_run(connection, run_id: str) -> dict:
     """把某一批已出图的篇全部归档一次（补归档用），并把路径写回 buyershow_posts.archive_dir。"""
     rows = connection.execute(
         "SELECT p.product_id, p.idx, p.image_keys, r.shop_id FROM buyershow_posts p"
-        " JOIN buyershow_runs r ON r.run_id=p.run_id WHERE p.run_id=? AND p.status='generated'",
+        " JOIN buyershow_runs r ON r.run_id=p.run_id WHERE p.run_id=? AND p.status='generated'"
+        " AND COALESCE(p.publish,'')<>'soutui_only'",
         (run_id,)).fetchall()
     root = Path(db.DATA).resolve().parent
     columns = {row[1] for row in connection.execute("PRAGMA table_info(buyershow_posts)")}

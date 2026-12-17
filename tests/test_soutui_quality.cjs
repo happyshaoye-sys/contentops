@@ -7,10 +7,12 @@ const test = require("node:test");
 const source = fs.readFileSync(path.join(__dirname, "../product-page-extension/background.js"), "utf8");
 const probe = source.slice(source.indexOf("function readSoutuiQuality("),
   source.indexOf("async function scanQualityBadges("));
+const exactPicker = source.slice(source.indexOf("function exactSoutuiCards("),
+  source.indexOf("async function runSoutuiVideo("));
 const label = "疑似劣质 AI";
 const prefix = "搜推abcdp1";
 
-function scan({ ordered = true, toast = false, count = 4 } = {}) {
+function scan({ ordered = true, toast = false, count = 4, order = [4, 2, 1, 3] } = {}) {
   const nodes = [];
   function add(innerText, left, top, width, height, props = {}) {
     nodes.push({ innerText, children: [], childNodes: [], backgroundImage: "none",
@@ -22,7 +24,7 @@ function scan({ ordered = true, toast = false, count = 4 } = {}) {
   add("添加图片 *", 440, 350, 85, 22);
   add("添加标题", 440, 690, 85, 22);
   const picker = [];
-  for (const [i, n] of [4, 2, 1, 3].entries()) {
+  for (const [i, n] of order.entries()) {
     const left = 440 + 200 * i;
     const src = "//img.test/photo" + n + ".jpg";
     picker.push({ src: src + "_100x100.jpg", name: prefix + "-" + n + ".jpg" });
@@ -55,12 +57,36 @@ test("只出现整篇提示时不推测具体图号", () => {
   assert.ok(quality.textHits.includes("疑似劣质AI"));
 });
 
+test("合并篇从倒序结果里按文件编号找足图片，排除其他图和带混淆文件名的图", () => {
+  const cards = [
+    {src: "foreign", name: "other-" + prefix + "-5.jpg"},
+    {src: "six", name: prefix + "-6.jpg"},
+    {src: "one", name: prefix + "-1.jpg"},
+    {src: "duplicate", name: prefix + "-1.jpg"},
+    {src: "two", name: "图片名称：" + prefix + "-2.png"},
+    {src: "invalid-ext", name: prefix + "-3.jpg.mp4"},
+    {src: "wrong-round", name: prefix + "s23-3.jpg"},
+    {src: "out-of-range", name: prefix + "-7.jpg"},
+  ];
+  const hits = vm.runInNewContext(exactPicker + "\nexactSoutuiCards(cards, prefix, 6)", {cards, prefix});
+  assert.deepEqual([...hits.keys()], [6, 1, 2]);
+  assert.deepEqual([...hits.values()].map(row => row.src), ["six", "one", "two"]);
+});
+
+test("合并篇超过四张时仍按上传编号回传质量角标", () => {
+  const quality = scan({count: 6, order: [6, 4, 2, 5, 3, 1]});
+  assert.equal(quality.total, 6);
+  assert.equal(quality.indexBasis, "upload");
+  assert.deepEqual(quality.flagged.map(f => f.index), [6, 2, 5, 3, 1]);
+});
+
 async function runBeforeLink(readings, overrides = {}) {
   const events = [];
   const receipts = [];
   const clean = { total: 4, flagged: [], textHits: [] };
   const context = {
     form: "image", uploaded: true, confirm: true, captureApi: false, forceConfirm: false,
+    requireExactImages: false, need: 6,
     skipLink: false, productId: "101", title: "标题", caption: "描述",
     tabId: 1, drawerFrameId: 2, config: {}, item: { rpa_id: "job" }, steps: [], calls: [], frameList: [],
     inspectQuality: () => { events.push("检查图片"); return readings.shift() || clean; },
@@ -72,11 +98,23 @@ async function runBeforeLink(readings, overrides = {}) {
   };
   const helpers = source.slice(source.indexOf("function hasQualityProblem("),
     source.indexOf("async function runSoutuiVideo("));
-  const beforeLink = source.slice(source.indexOf("    const stopOnImageQuality ="),
+  const beforeLink = source.slice(source.indexOf("    if (requireExactImages && !uploaded)"),
     source.indexOf("    // ④ 关联商品（必填"));
   await vm.runInNewContext(helpers + "\n(async () => {" + beforeLink + "\nenterLink(); })()", context);
   return { events, receipts };
 }
+
+test("合并篇有图片未核对成功时在填写文案前停止", async () => {
+  const events = [];
+  for (const confirm of [false, true]) {
+    await assert.rejects(runBeforeLink([], {
+      requireExactImages: true, uploaded: false, confirm,
+      fillField: () => events.push("填文案"),
+      enterLink: () => events.push("关联商品"),
+    }), /未能核对齐 6 张/);
+  }
+  assert.deepEqual(events, []);
+});
 
 test("图片角标延迟出现时也在填写文案和关联商品前停止并回传原图位", async () => {
   const quality = scan();

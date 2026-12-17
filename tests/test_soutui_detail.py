@@ -68,6 +68,7 @@ class SoutuiDetailTests(unittest.TestCase):
         self.assertFalse(self.send(dry=True)["soutui_detail"])
 
     def test_unmapped_and_regeneration(self):
+        db.set_setting(self.c, "soutui_auto_fix", "off")
         for quality in (self.quality(1, basis=None), self.quality(3, total=5),
                         {"textHits": ["请删除或修改疑似劣质AI图片后再提交"]}):
             detail = self.send(quality)["soutui_detail"]

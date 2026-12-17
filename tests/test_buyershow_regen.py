@@ -62,6 +62,87 @@ class ReplacementTests(unittest.TestCase):
     def queue(self, slots=None, revision=""):
         return buyershow.regenerate_post(self.c, "bs", "101", 1, slots, revision)
 
+    def add_merge_source(self, idx, product_id="101"):
+        folder = jimeng_image.make_run_dir("bs")
+        keys = []
+        for number in range(1, 5):
+            image = folder / f"{product_id}-p{idx}-{number}.jpg"
+            image.write_bytes(bytes([idx, number]))
+            keys.append("local:" + image.relative_to(self.root).as_posix())
+        self.c.execute(
+            "INSERT INTO buyershow_posts(run_id,product_id,idx,status,title,body,topics,image_keys)"
+            " VALUES('bs',?,?,'generated','其他文案','其他正文','[]',?)",
+            (product_id, idx, json.dumps(keys)))
+        return keys
+
+    def test_merge_creates_independent_draft_and_keeps_exact_upload_mapping(self):
+        second = self.add_merge_source(2)
+        sources = [{"idx": 2, "picks": [4, 3, 2, 1], "image_revision": ""},
+                   {"idx": 1, "picks": [4, 1], "image_revision": ""}]
+        before = buyershow.run_state(self.c, "bs")["posts"]
+        created = buyershow.merge_soutui_images(self.c, "bs", "101", sources)
+        self.assertEqual(created, {"idx": 3, "count": 6})
+        self.assertEqual(created, buyershow.merge_soutui_images(self.c, "bs", "101", sources))
+        run = buyershow.run_state(self.c, "bs")
+        self.assertEqual(run["posts"][:2], before)
+        draft = run["posts"][2]
+        self.assertEqual((run["summary"]["generated"], run["summary"]["merged"]), (2, 1))
+        self.assertEqual((draft["title"], draft["body"], draft["topics"]), ("原题", "正文", []))
+        self.assertEqual(draft["image_keys"], [self.keys[0], self.keys[3], *second])
+        self.assertEqual(draft["soutui_sources"][1], {"idx": 1, "image_number": 4})
+        for kwargs in ({"picks": [0, 1]}, {"picks": [0, 1, 8]}, {"link_product_id": "202"}):
+            self.assertIsNone(engine.enqueue_soutui_image(self.c, "bs", "101", 3, True, **kwargs)[0])
+        self.assertIsNone(engine.enqueue_buyershow_guanghe(self.c, "bs", "101", 3)[0])
+        with self.assertRaisesRegex(ValueError, "合并篇"):
+            buyershow.regenerate_post(self.c, "bs", "101", 3)
+
+        queue_id, error = engine.enqueue_soutui_image(self.c, "bs", "101", 3, False, picks=[5, 0, 2, 4])
+        self.assertIsNone(error)
+        self.assertIsNone(engine.enqueue_soutui_image(self.c, "bs", "101", 3, True)[0])
+        self.assertEqual(buyershow.run_state(self.c, "bs")["posts"][2]["soutui_status"], "queued")
+        self.assertIsNone(engine.claim_rpa(self.c, shop_id="shop", lane="image"))
+        item = engine.claim_rpa(self.c, shop_id="shop", lane="image", exact_images=True)
+        self.assertEqual(item["rpa_id"], queue_id)
+        payload = item["payload"]
+        self.assertEqual(payload["image_numbers"], [1, 3, 5, 6])
+        for pos, (path, data) in enumerate(zip(payload["image_paths"], [b"\x01", b"\x02\x01",
+                                                                        b"\x02\x03", b"\x02\x04"]), 1):
+            self.assertEqual(Path(path).name, f"{payload['local_keyword']}-{pos}.jpg")
+            self.assertEqual(Path(path).read_bytes(), data)
+        row = dict(self.c.execute("SELECT * FROM rpa_queue WHERE rpa_id=?", (queue_id,)).fetchone())
+        engine.finish_soutui_video(self.c, row, {"state": "failed", "facts": {"quality": {
+            "indexBasis": "upload", "total": 4, "flagged": [{"index": 2, "text": "疑似劣质 AI"}],
+        }}})
+        self.assertIsNone(engine.enqueue_soutui_image(self.c, "bs", "101", 3, True)[0])
+        check_id, error = engine.enqueue_soutui_image(self.c, "bs", "101", 3, True, picks=[0, 4, 5])
+        self.assertIsNone(error)
+        check = dict(self.c.execute("SELECT * FROM rpa_queue WHERE rpa_id=?", (check_id,)).fetchone())
+        engine.finish_soutui_video(self.c, check, {"state": "ok"})
+        after = buyershow.run_state(self.c, "bs")["posts"]
+        self.assertEqual(after[:2], before)
+        self.assertEqual(after[2]["soutui_detail"]["images"], {"3": "疑似劣质 AI"})
+        self.assertEqual(after[2]["auto_fix"], {})
+
+    def test_merge_rejects_flagged_stale_cross_product_and_too_many_images(self):
+        self.add_merge_source(2)
+        self.add_merge_source(3)
+        self.add_merge_source(4, "202")
+        first = {"idx": 1, "picks": [1, 4], "image_revision": ""}
+        second = {"idx": 2, "picks": [1], "image_revision": ""}
+        invalid = [
+            ([dict(first, picks=[1, 2]), second], "疑似劣质"),
+            ([dict(first, image_revision="stale"), second], "状态已变化"),
+            ([first, dict(second, idx=4)], "不属于此商品"),
+            ([dict(first, picks=[1]), second], "3–9"),
+            ([first, dict(second, picks=[1, 2, 3, 4]),
+              dict(second, idx=3, picks=[1, 2, 3, 4])], "3–9"),
+        ]
+        self.c.commit()
+        for sources, error in invalid:
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error), db.connect() as connection:
+                buyershow.merge_soutui_images(connection, "bs", "101", sources)
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM buyershow_posts WHERE publish='soutui_only'").fetchone()[0], 0)
+
     def test_replace_only_two_and_republish(self):
         self.assertEqual(self.queue([2, 1])["count"], 2)
         self.assertEqual(buyershow.recover_jimeng(self.c, "bs"), [])

@@ -632,7 +632,8 @@ def rpa_info():
     }
 
 
-def claim_rpa(connection, client="extension", shop_id=None, lane=None, exclude_products=()):
+def claim_rpa(connection, client="extension", shop_id=None, lane=None, exclude_products=(),
+              exact_images=False):
     rpa_heartbeat(client)
     # 被中断的任务不要马上重新派：执行端可能还卡在里面，重复派只会反复卡死。
     stale = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat(timespec="seconds")
@@ -664,12 +665,13 @@ def claim_rpa(connection, client="extension", shop_id=None, lane=None, exclude_p
         excl_sql = (" AND COALESCE(json_extract(payload, '$.product_id'), '') NOT IN ("
                     + ",".join("?" * len(products)) + ")")
         excl_args = products
+    capability_sql = "" if exact_images else " AND NOT COALESCE(json_extract(payload,'$.require_exact_images'),0)"
     row = connection.execute(
         # 任务的默认店铺是 local（中台没指定店铺时），任何执行端都能领，否则这些任务会一直排队
         "SELECT * FROM rpa_queue WHERE (status='queued' OR (status='waiting_review'"
         " AND action='attach_basic_video' AND json_extract(payload, '$.next_review_at')<=?))"
         " AND (? IS NULL OR shop_id=? OR shop_id=? OR shop_id='')"
-        + lane_sql + excl_sql +
+        + lane_sql + excl_sql + capability_sql +
         " ORDER BY created_at LIMIT 1",
         (stamp, shop_id, shop_id, const.DEFAULT_SHOP, *lane_args, *excl_args)).fetchone()
     if row is None:
@@ -1314,6 +1316,8 @@ def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True,
         (run_id, str(product_id), int(idx))).fetchone()
     if post is None:
         return None, "没有这一篇"
+    if post["publish"] == "soutui_only":
+        return None, "合并篇仅用于搜推图文"
     if not dry_run:
         blocked = _post_copy_block(connection, post, _run_shop(connection, run_id))
         if blocked:
@@ -1641,11 +1645,18 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
 
     dry_run=True 只填不发。picks 是图片下标（0 起），不给就整套 4 张。
     """
+    identity = (run_id, str(product_id), int(idx))
     post = connection.execute(
         "SELECT * FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
-        (run_id, str(product_id), int(idx))).fetchone()
+        identity).fetchone()
     if post is None:
         return None, "没有这一篇"
+    merged = post["publish"] == "soutui_only"
+    if merged:
+        if link_product_id and str(link_product_id) != identity[1]:
+            return None, "合并篇只能关联原商品"
+        if post["soutui_status"] == "published" or buyershow.soutui_image_pending(connection, identity):
+            return None, "合并篇已发布或已有搜推任务，请刷新查看"
     if not dry_run:
         blocked = _post_copy_block(connection, post, _run_shop(connection, run_id), include_topics=False)
         if blocked:
@@ -1668,7 +1679,17 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
     if not all_paths:
         return None, "本地一张图都没有，先确认出图是否落盘"
     chosen = list(all_paths)
-    if picks is not None:
+    if merged:
+        chosen = list(range(len(image_keys))) if picks is None else picks
+        if (not isinstance(chosen, (list, tuple)) or
+                not buyershow.SOUTUI_MIN_IMAGES <= len(chosen) <= buyershow.SOUTUI_MAX_IMAGES
+                or any(type(index) is not int or index not in all_paths for index in chosen)
+                or len(set(chosen)) != len(chosen)):
+            return None, "合并篇需要勾选 3–9 张有效的本地图片"
+        chosen = sorted(chosen)
+        if buyershow.soutui_ai_flags(post).intersection(index + 1 for index in chosen):
+            return None, "请取消勾选合并篇中被标为疑似劣质 AI 的图片"
+    elif picks is not None:
         wanted = []
         for value in picks if isinstance(picks, (list, tuple, set)) else [picks]:
             try:
@@ -1686,24 +1707,49 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
     space_keyword = str(post["space_keyword"] or "").strip()
     # 图片空间里没有这批图（没走过光合上传）→ 只能本地上传；
     # 本地文件名带唯一前缀，传完在弹层里按文件名搜回来，勾选不会勾到别人的图
-    keyword = soutui_upload_keyword(run_id, product_id, idx, post["image_revision"])
+    upload_nonce = uuid4().hex[:12] if merged else ""
+    keyword = (f"搜推{upload_nonce}" if merged
+               else soutui_upload_keyword(run_id, product_id, idx, post["image_revision"]))
+    if merged:
+        space_keyword = ""
     local_keyword = "" if space_keyword else keyword
     # 子集压缩后会从 1 重新编号，不能按整套的关键词复用图片空间中的旧文件。
-    if chosen != list(range(len(image_keys))):
+    if not merged and chosen != list(range(len(image_keys))):
         space_keyword = ""
         local_keyword = keyword + "s" + "".join(
             str(index + 1) for index in chosen)
     compress_note = "未压缩"
+    upload_tag = f"{run_id}-{product_id}-p{idx}"
+    if merged:
+        upload_tag = f"merge-{upload_nonce}"
     if compress_enabled(connection):
         max_side = int(db.get_setting(connection, "buyershow_compress_side", 1440) or 1440)
         quality = int(db.get_setting(connection, "buyershow_compress_quality", 88) or 88)
         image_paths, compress_note = compress_for_upload(
-            image_paths, f"{run_id}-{product_id}-p{idx}",
+            image_paths, upload_tag,
             max_side=max(720, min(4096, max_side)), quality=max(60, min(95, quality)),
             name_prefix=local_keyword)
-    elif local_keyword:
+    elif local_keyword and not merged:
         # 关掉压缩时也要带唯一文件名，否则图片空间里认不出这几张
         compress_note = "未压缩（文件名没改，本地上传后可能认不出勾选）"
+    if merged:
+        # 压缩关闭或回退原文件时，仍给选图器提供逐张可识别的文件名。
+        upload_dir = Path(db.DATA) / "tmp" / "buyershow-upload" / upload_tag
+        try:
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            named_paths = []
+            for position, path in enumerate(image_paths, 1):
+                source = Path(path)
+                suffix = source.suffix.lower()
+                if suffix not in (".jpg", ".jpeg", ".png", ".webp"):
+                    return None, f"合并篇第 {chosen[position - 1] + 1} 张图片格式不支持"
+                target = upload_dir / f"{local_keyword}-{position}{suffix}"
+                if source != target:
+                    shutil.copyfile(source, target)
+                named_paths.append(str(target))
+        except OSError:
+            return None, "合并篇的本地图片读取失败，请检查原图后重试"
+        image_paths = named_paths
     run = connection.execute("SELECT shop_id FROM buyershow_runs WHERE run_id=?",
                              (run_id,)).fetchone()
     shop_id = str(dict(run)["shop_id"]) if run is not None else ""
@@ -1725,6 +1771,18 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
                "url": "https://myseller.taobao.com/home.htm/material-center"
                       "/material-management?tab=recommend"}
     rpa_id = uuid4().hex
+    if merged:
+        if not connection.in_transaction:
+            connection.execute("BEGIN IMMEDIATE")
+        current = connection.execute(
+            "SELECT soutui_status, soutui_detail FROM buyershow_posts"
+            " WHERE run_id=? AND product_id=? AND idx=?", identity).fetchone()
+        if (current is None or current["soutui_status"] == "published"
+                or buyershow.soutui_image_pending(connection, identity)):
+            return None, "合并篇已发布或已有搜推任务，请刷新查看"
+        if buyershow.soutui_ai_flags(current).intersection(index + 1 for index in chosen):
+            return None, "合并篇的图片检测结果已变化，请刷新后重选"
+        payload["require_exact_images"] = True
     connection.execute(
         "INSERT INTO rpa_queue VALUES (?, '', ?, 'soutui_image', ?, 'queued', NULL, '',"
         " '{}', ?, ?)",
@@ -1861,6 +1919,22 @@ def finish_soutui_video(connection, row, result):
         else:
             status = "selfcheck"
         detail = buyershow.soutui_detail(status, payload, result or {})
+        if payload.get("require_exact_images") and status != "published":
+            previous = connection.execute(
+                "SELECT soutui_status, soutui_detail FROM buyershow_posts"
+                " WHERE run_id=? AND product_id=? AND idx=?",
+                (ref["run_id"], str(ref.get("product_id") or ""), int(ref.get("idx") or 0))).fetchone()
+            # 只自检已选图片时，不能把未送检图片之前的劣质标记清掉。
+            excluded = (buyershow.soutui_ai_flags(previous) - set(payload["image_numbers"])
+                        if previous else set())
+            if excluded:
+                parsed = json.loads(detail or "{}")
+                images = parsed.setdefault("images", {})
+                images.update({str(number): "疑似劣质 AI" for number in sorted(excluded)})
+                if not parsed.get("reason"):
+                    numbers = "、".join(str(number) for number in sorted(excluded))
+                    parsed["reason"] = f"第 {numbers} 张疑似劣质 AI"
+                detail = json.dumps(parsed, ensure_ascii=False)
         connection.execute(
             "UPDATE buyershow_posts SET soutui_status=?, soutui_at=?, updated_at=?, soutui_detail=?"
             " WHERE run_id=? AND product_id=? AND idx=?",

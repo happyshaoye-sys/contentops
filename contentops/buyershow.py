@@ -144,7 +144,7 @@ def ensure_tables(connection):
                  # 原样存下发出去的出图提示词：以后核对"这张图是哪句 prompt 出的"不用再猜代码
                  "image_prompt",
                  # 搜推自动处理（去掉劣质图重发 / 重出坏图后重发 / 失败重发）的进度，JSON
-                 "auto_fix"):
+                 "auto_fix", "soutui_sources"):
         if name not in columns:
             connection.execute(f"ALTER TABLE buyershow_posts ADD COLUMN {name} TEXT DEFAULT ''")
     run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_runs)")}
@@ -642,6 +642,8 @@ def make_video(connection, run_id, product_id, idx, picks=None, prompt="",
         (run_id, str(product_id), int(idx))).fetchone()
     if run is None or post is None:
         raise ValueError("批次或篇不存在")
+    if post["publish"] == "soutui_only":
+        raise ValueError("合并篇仅用于搜推图文")
     try:
         keys = json.loads(post["image_keys"] or "[]")
     except (TypeError, ValueError):
@@ -1508,6 +1510,8 @@ def regenerate_post(connection, run_id, product_id, idx, replace_indices=None, r
         " WHERE p.run_id=? AND p.product_id=? AND p.idx=?", identity).fetchone()
     if row is None:
         raise ValueError("这篇不存在")
+    if row["publish"] == "soutui_only":
+        raise ValueError("合并篇仅用于搜推，请在原篇补图")
     if row["status"] != "generated" or (revision is not None and revision != row["image_revision"]):
         raise ValueError("出图状态已变化，请刷新后再操作")
     if row["publish"] in ("uploading", "guanghe_publishing") or connection.execute(
@@ -1774,7 +1778,8 @@ def rewrite_copy(connection, run_id, product_id="", idx=None, only_issues=True):
     if run is None:
         raise ValueError("批次不存在")
     shop_id = str(dict(run).get("shop_id") or "")
-    sql = "SELECT * FROM buyershow_posts WHERE run_id=? AND status='generated'"
+    sql = ("SELECT * FROM buyershow_posts WHERE run_id=? AND status='generated'"
+           " AND COALESCE(publish,'')<>'soutui_only'")
     args = [run_id]
     if product_id:
         sql += " AND product_id=?"
@@ -1839,6 +1844,100 @@ def rewrite_copy(connection, run_id, product_id="", idx=None, only_issues=True):
 #     点过确认但没确认成功的不重发（可能已经发出去了，重发会重复），交给人工。
 #   · 坑位已满不重试。超过次数或定位不到是哪张图 → 停下，状态写「需人工」。
 SOUTUI_MIN_IMAGES = 3
+SOUTUI_MAX_IMAGES = 9
+
+
+def soutui_ai_flags(post):
+    if post["soutui_status"] not in ("failed", "selfcheck", "slot_full"):
+        return set()
+    detail = json.loads(post["soutui_detail"] or "{}")
+    return {int(number) for number, label in (detail.get("images") or {}).items()
+            if number.isdigit() and re.search(r"劣质\s*AI", str(label), re.I)}
+
+
+def soutui_image_pending(connection, identity):
+    return connection.execute(
+        "SELECT 1 FROM rpa_queue WHERE status IN ('queued','claimed') AND action='soutui_image'"
+        " AND json_extract(payload,'$.buyershow.run_id')=?"
+        " AND json_extract(payload,'$.buyershow.product_id')=?"
+        " AND json_extract(payload,'$.buyershow.idx')=? LIMIT 1", identity).fetchone()
+
+
+def merge_soutui_images(connection, run_id, product_id, sources):
+    """在同一商品的批次里另存搜推草稿，引用出图文件并记录原篇图位。"""
+    if not isinstance(sources, list) or not 2 <= len(sources) <= SOUTUI_MAX_IMAGES:
+        raise ValueError("请选择至少两篇同一商品的原篇")
+    selections = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            raise ValueError("原篇选图格式不正确")
+        idx, picks, revision = (source.get(key) for key in ("idx", "picks", "image_revision"))
+        if (type(idx) is not int or idx <= 0 or idx in selections or not isinstance(revision, str)
+                or not isinstance(picks, list) or not picks or len(picks) > SOUTUI_MAX_IMAGES
+                or any(type(pick) is not int or pick <= 0 for pick in picks)
+                or len(set(picks)) != len(picks)):
+            raise ValueError("原篇选图格式不正确，请刷新后重选")
+        selections[idx] = (sorted(picks), revision)
+    count = sum(len(picks) for picks, _ in selections.values())
+    if not SOUTUI_MIN_IMAGES <= count <= SOUTUI_MAX_IMAGES:
+        raise ValueError(f"合并篇需要 {SOUTUI_MIN_IMAGES}–{SOUTUI_MAX_IMAGES} 张图，当前选了 {count} 张")
+    ensure_tables(connection)
+    connection.execute("BEGIN IMMEDIATE")
+    if not connection.execute("SELECT 1 FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone():
+        raise ValueError("批次不存在")
+    root = Path(db.DATA).resolve().parent
+    image_keys, provenance = [], []
+    used_paths = set()
+    copy_source = None
+    for idx, (picks, revision) in sorted(selections.items()):
+        identity = (run_id, product_id, idx)
+        post = connection.execute(
+            "SELECT * FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+            identity).fetchone()
+        if post is None or post["publish"] == "soutui_only":
+            raise ValueError(f"第 {idx} 篇不属于此商品的原篇")
+        if (post["status"] != "generated" or post["regen_plan"]
+                or (post["image_revision"] or "") != revision):
+            raise ValueError(f"第 {idx} 篇出图状态已变化，请刷新后重选")
+        if post["soutui_status"] == "published" or soutui_image_pending(connection, identity):
+            raise ValueError(f"第 {idx} 篇已有搜推发布记录或任务，请选择其他原篇")
+        keys = json.loads(post["image_keys"] or "[]")
+        flagged = soutui_ai_flags(post)
+        for number in picks:
+            if number > len(keys):
+                raise ValueError(f"第 {idx} 篇第 {number} 张不存在，请刷新后重选")
+            if number in flagged:
+                raise ValueError(f"第 {idx} 篇第 {number} 张被标为疑似劣质 AI，请取消勾选")
+            key = str(keys[number - 1] or "")
+            path = (root / key[6:]).resolve()
+            if not key.startswith("local:") or not path.is_relative_to(root) or not path.is_file():
+                raise ValueError(f"第 {idx} 篇第 {number} 张没有本地原图")
+            if path in used_paths:
+                raise ValueError(f"第 {idx} 篇第 {number} 张与其他已选图片重复")
+            used_paths.add(path)
+            image_keys.append(key)
+            provenance.append({"idx": idx, "image_number": number})
+        if copy_source is None:
+            copy_source = post
+    keys_json = json.dumps(image_keys, ensure_ascii=False)
+    sources_json = json.dumps(provenance)
+    existing = connection.execute(
+        "SELECT idx FROM buyershow_posts WHERE run_id=? AND product_id=?"
+        " AND publish='soutui_only' AND image_keys=? AND soutui_sources=?",
+        (run_id, product_id, keys_json, sources_json)).fetchone()
+    if existing:
+        return {"idx": existing["idx"], "count": count}
+    idx = connection.execute(
+        "SELECT COALESCE(MAX(idx), 0) + 1 FROM buyershow_posts WHERE run_id=? AND product_id=?",
+        (run_id, product_id)).fetchone()[0]
+    stamp = _now()
+    connection.execute(
+        "INSERT INTO buyershow_posts (run_id, product_id, idx, status, image_keys, image_revision,"
+        " title, body, topics, publish, soutui_sources, created_at, updated_at)"
+        " VALUES (?, ?, ?, 'generated', ?, ?, ?, ?, '[]', 'soutui_only', ?, ?, ?)",
+        (run_id, product_id, idx, keys_json, uuid4().hex[:12], copy_source["title"],
+         copy_source["body"], sources_json, stamp, stamp))
+    return {"idx": idx, "count": count}
 AUTO_MAX_DROP = 2       # 去掉坏图重发：最多 2 次（去掉后剩下的图又被标，就转去重出）
 AUTO_MAX_REGEN = 1      # 重新生图：最多 1 轮
 AUTO_MAX_RETRY = 1      # 非图片原因失败的原样重发：最多 1 次
@@ -1893,7 +1992,7 @@ def soutui_auto_after(connection, payload, result, status):
     row = connection.execute(
         "SELECT p.*, r.provider FROM buyershow_posts p JOIN buyershow_runs r USING(run_id)"
         " WHERE p.run_id=? AND p.product_id=? AND p.idx=?", identity).fetchone()
-    if row is None:
+    if row is None or row["publish"] == "soutui_only":
         return ""
     state = _auto_state(row)
     if status == "published":
@@ -2033,7 +2132,7 @@ def find_posts(connection, kind="soutui_failed", query="", days=0, limit=300):
     from . import copy_guard
     ensure_tables(connection)
     kind = kind if kind in FIND_KINDS else "soutui_failed"
-    where, args = [], []
+    where, args = ["COALESCE(p.publish,'')<>'soutui_only'"], []
     query = str(query or "").strip()
     if query:
         where.append("(p.product_id LIKE ? OR p.run_id LIKE ?)")
@@ -2109,10 +2208,12 @@ def mark_published(connection, run_id, product_id, idx, note=""):
     """人审后手动发布完成：记回执，publish → published。"""
     ensure_tables(connection)
     row = connection.execute(
-        "SELECT status, space_keyword FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+        "SELECT status, space_keyword, publish FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
         (run_id, product_id, idx)).fetchone()
     if row is None:
         raise ValueError("这一篇不存在")
+    if row["publish"] == "soutui_only":
+        raise ValueError("合并篇的发布状态由搜推回写")
     if row["status"] != "generated":
         raise ValueError(f"这一篇还没出图（status={row['status']}）")
     connection.execute(
@@ -2121,7 +2222,7 @@ def mark_published(connection, run_id, product_id, idx, note=""):
         (str(note or "人工确认已发布")[:200], _now(), run_id, product_id, idx))
     left = connection.execute(
         "SELECT COUNT(*) AS n FROM buyershow_posts WHERE run_id=? AND publish NOT IN "
-        "('published','discarded')", (run_id,)).fetchone()["n"]
+        "('published','discarded','soutui_only')", (run_id,)).fetchone()["n"]
     if not left:
         connection.execute("UPDATE buyershow_runs SET status='published', updated_at=? WHERE run_id=?",
                            (_now(), run_id))
@@ -2153,7 +2254,7 @@ def run_state(connection, run_id):
             except json.JSONDecodeError:
                 item[key] = []
     for post in posts:
-        for key in ("image_keys", "topics", "pick"):
+        for key in ("image_keys", "topics", "pick", "soutui_sources"):
             try:
                 post[key] = json.loads(post.get(key) or "[]")
             except json.JSONDecodeError:
@@ -2165,6 +2266,9 @@ def run_state(connection, run_id):
         except (TypeError, ValueError):
             post["soutui_detail"] = {}
         post["auto_fix"] = _auto_state(post)
+        if post["publish"] == "soutui_only" and soutui_image_pending(
+                connection, (run_id, post["product_id"], post["idx"])):
+            post["soutui_status"] = "queued"
         # 面料检查（发布时也会拦）：列表上先标出来，运营可以一键按商品标题重写
         post["copy_issue"] = ""
         if post.get("status") == "generated" and (post.get("title") or post.get("body")):
@@ -2175,8 +2279,9 @@ def run_state(connection, run_id):
                     post.get("title") or "", post.get("body") or "", post.get("topics") or [])
             except Exception:  # noqa: BLE001 - 提示坏了不影响列表
                 post["copy_issue"] = ""
-    total = len(posts)
-    generated = sum(1 for post in posts if post["status"] == "generated")
+    merged = sum(1 for post in posts if post["publish"] == "soutui_only")
+    total = len(posts) - merged
+    generated = sum(1 for post in posts if post["status"] == "generated") - merged
     failed = sum(1 for post in posts if post["status"] in ("failed", "unconfirmed"))
     queued = sum(1 for post in posts if post["status"] == "new")
     running = sum(1 for post in posts if post["status"] in ("submitted", "generating"))
@@ -2190,6 +2295,7 @@ def run_state(connection, run_id):
         "posts": posts,
         "summary": {
             "total": total,
+            "merged": merged,
             "generated": generated,
             "failed": failed,
             "queued": queued,
@@ -2380,6 +2486,8 @@ def review(connection, run_id, action, selected=None, picks=None):
     rows = connection.execute(
         "SELECT * FROM buyershow_posts WHERE run_id=? ORDER BY product_id, idx", (run_id,)).fetchall()
     chosen = [dict(row) for row in rows if f"{row['product_id']}:{row['idx']}" in wanted]
+    if any(row["publish"] == "soutui_only" for row in chosen):
+        raise ValueError("合并篇请使用独立的搜推发布入口")
     if not chosen:
         raise ValueError("没有勾选任何一篇")
     origin, _token = _origin_token(connection)

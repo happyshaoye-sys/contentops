@@ -15,9 +15,9 @@ async function main() {
     const confirmAction = message => (test.message = message, true);
     const toast = msg => test.notices.push(msg);
     ${source.slice(source.indexOf("const view ="))}
-    export { detailCard, bind, imageSelection };
+    export { detailCard, bind, imageSelection, view };
   `;
-  const { test, detailCard, bind, imageSelection } = await import("data:text/javascript;base64,"
+  const { test, detailCard, bind, imageSelection, view } = await import("data:text/javascript;base64,"
     + Buffer.from(code).toString("base64"));
   const run = { run_id: "bs", provider: "jimeng" };
   const post = { run_id: "bs", product_id: "101", idx: 1, status: "generated", publish: "pending",
@@ -88,6 +88,57 @@ async function main() {
   await test.click("bs-retry", { id: "bs" });
   assert.deepEqual(request, { run_id: "bs", collect: true });
 
+  const flags = Object.fromEntries([1, 2, 3, 4].map(i => [i, "疑似劣质 AI"]));
+  const sourcePost = (idx, keep) => ({ ...post, product_id: "707", idx, image_revision: `rev-${idx}`,
+    soutui_detail: { images: Object.fromEntries(Object.entries(flags).filter(([i]) => !keep.includes(Number(i)))) } });
+  const first = sourcePost(5, [2]);
+  const second = sourcePost(8, [1, 4]);
+  const noPhotos = sourcePost(4, []);
+  const mergeDetail = { run, posts: [second, noPhotos, first], summary: {} };
+  const selected = mergeDetail.posts.map(row => ({ dataset: { pid: row.product_id, idx: String(row.idx) },
+    checked: true, addEventListener() {} }));
+  let reloaded = 0;
+  const mergeRoot = {
+    querySelector: selector => selector === "#bs-link-product" ? { value: "999" } : null,
+    querySelectorAll: selector => selector.startsWith("input[data-bs-pick]") ? selected.filter(box => box.checked) : [],
+  };
+  bind(mergeRoot, { reload() { reloaded += 1; } }, { detail: mergeDetail });
+  test.ws.buyershowSoutuiMerge = body => (request = body, { idx: 9, count: 3 });
+  selected[0].dataset.pid = "999";
+  request = undefined;
+  await test.click("bs-soutui-merge", {});
+  assert.equal(request, undefined);
+  assert.match(test.notices.pop(), /同一商品/);
+  selected[0].dataset.pid = "707";
+  view.picks["707:5"] = { ...imageSelection(first), keep: [0, 1] };
+  await test.click("bs-soutui-merge", {});
+  assert.equal(request, undefined);
+  assert.match(test.notices.pop(), /劣质 AI/);
+  delete view.picks["707:5"];
+  view.soutuiFilter = "failed";
+  await test.click("bs-soutui-merge", {});
+  assert.deepEqual(request, { run_id: "bs", product_id: "707", sources: [
+    { idx: 5, picks: [2], image_revision: "rev-5" },
+    { idx: 8, picks: [1, 4], image_revision: "rev-8" },
+  ] });
+  assert.match(test.message, /第 5 篇第 2 张.*第 8 篇第 1、4 张.*文案取第 5 篇/);
+  assert.equal(reloaded, 1);
+  assert.equal(view.soutuiFilter, "");
+
+  const combined = { ...first, idx: 9, publish: "soutui_only", soutui_status: "",
+    image_urls: ["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg"],
+    soutui_sources: [{ idx: 5, image_number: 2 }, { idx: 8, image_number: 1 }] };
+  const combinedDetail = { run, posts: [combined], summary: {} };
+  const combinedHtml = detailCard(combinedDetail);
+  assert.match(combinedHtml, /合并篇 9/);
+  assert.match(combinedHtml, /来源 第 5 篇第 2 张、第 8 篇第 1 张/);
+  assert.doesNotMatch(combinedHtml, /data-act="bs-(?:regen|guanghe|video|mark)"/);
+  bind(mergeRoot, { reload() {} }, { detail: combinedDetail });
+  await test.click("bs-soutui-image", { id: "bs", pid: "707", idx: "9", dry: "1" });
+  assert.match(test.message, /合并篇 9，5 张图/);
+  assert.deepEqual(request, { run_id: "bs", product_id: "707", idx: 9, dry_run: true,
+    link_product_id: "", picks: [0, 1, 2, 3, 4] });
+
   const { modal, confirmAction } = await import(ui);
   const confirm = { dataset: { answer: "1" }, addEventListener(_, callback) { this.click = callback; } };
   const modalRoot = { querySelector: () => ({ classList: { toggle() {} } }),
@@ -101,7 +152,7 @@ async function main() {
   const accepted = confirmAction("重排？");
   confirm.click();
   assert.equal(await accepted, true);
-  console.log("缩略图与图墙双向联动、按勾选发布和按图位补图通过");
+  console.log("缩略图与图墙双向联动、按勾选发布、按图位补图及跨篇合并通过");
 }
 
 main().catch(error => { console.error(error.message, error.stack?.slice(-450)); process.exitCode = 1; });

@@ -40,6 +40,7 @@ const PUBLISH_LABEL = {
   pending: "待提交", uploading: "上传图片空间", upload_failed: "上传失败",
   space_ready: "已在图片空间", uploaded: "已上传", published: "已发布",
   guanghe_selfcheck: "光合自检中", guanghe_publishing: "光合发布中",
+  soutui_only: "仅搜推",
 };
 
 const statusChip = (status) => chip(status === "done" ? "pass"
@@ -284,25 +285,48 @@ function runsCard(runs) {
 }
 
 function soutuiIssue(post) {
+  if (isSoutuiMerge(post) && post.soutui_status === "queued") return post.soutui_detail || {};
   if (!["failed", "selfcheck", "slot_full"].includes(post.soutui_status)) return {};
   return post.soutui_detail || {};
+}
+
+function isLowQualityAi(label) {
+  return /劣质\s*AI/i.test(label || "");
 }
 
 // 勾选代表保留。只默认排除已匹配到原图的劣质 AI 角标，同商品的不同批次独立。
 function imageSelection(post) {
   const key = `${post.product_id}:${post.idx}`;
-  const version = JSON.stringify([post.run_id, post.image_revision, post.soutui_at, post.image_keys,
-    post.soutui_status, soutuiIssue(post).images]);
-  const cached = view.picks[key];
-  if (cached?.version === version) return cached;
+  const merged = isSoutuiMerge(post);
   const flags = soutuiIssue(post).images || {};
-  const keep = (post.image_urls || []).map((_, i) => i)
-    .filter(i => !/劣质\s*AI/i.test(flags[i + 1] || ""));
+  const version = JSON.stringify([post.run_id, post.image_revision, post.image_keys,
+    ...(merged ? [] : [post.soutui_at, post.soutui_status, flags])]);
+  const cached = view.picks[key];
+  if (!merged && cached?.version === version) return cached;
+  const candidates = cached?.version === version ? cached.keep : (post.image_urls || []).map((_, i) => i);
+  const keep = candidates
+    .filter(i => !isLowQualityAi(flags[i + 1]));
   return { version, keep };
 }
 
 function regenLabel(remaining, total) {
   return remaining > 0 && remaining < total ? `补图 ${total - remaining} 张` : "重出整篇";
+}
+
+function isSoutuiMerge(post) {
+  return post.publish === "soutui_only";
+}
+
+function postLabel(post) {
+  const idx = fmt.n(post.idx);
+  return isSoutuiMerge(post) ? `合并篇 ${idx}` : `第 ${idx} 篇`;
+}
+
+function soutuiButtons(row) {
+  return `<button class="btn btn-sm" data-act="bs-soutui-image" data-id="${esc(row.run_id)}"
+    data-pid="${esc(row.product_id)}" data-idx="${esc(row.idx)}" data-dry="1">搜推图文自检</button>
+    <button class="btn btn-sm" data-act="bs-soutui-image" data-id="${esc(row.run_id)}"
+    data-pid="${esc(row.product_id)}" data-idx="${esc(row.idx)}" data-dry="0">搜推发图文</button>`;
 }
 
 function postThumbs(post) {
@@ -313,13 +337,16 @@ function postThumbs(post) {
   const key = `${post.product_id}:${post.idx}`;
   return `<div class="bs-thumbs">${urls.map((url, i) => {
     const reason = images[i + 1];
-    const label = `第${post.idx}篇第${i + 1}张` + (reason ? ` · 搜推提示：${reason}` : "");
+    const source = post.soutui_sources?.[i];
+    const label = `${postLabel(post)} · 第 ${i + 1} 张`
+      + (source ? ` · 来自第 ${source.idx} 篇第 ${source.image_number} 张` : "")
+      + (reason ? ` · 搜推提示：${reason}` : "");
     return `<div class="bs-thumb"><button type="button" data-bs-preview="${esc(url)}"
       title="商品 ${esc(post.product_id)} · ${esc(label)}" aria-label="放大${esc(label)}"
       class="${reason ? "bs-flagged" : ""}">
       <img src="${esc(thumbSrc(url))}" alt="${esc(label)}" loading="lazy" />
       ${reason ? `<span>第${i + 1}张</span>` : ""}</button>
-      <label title="勾选保留，取消勾选可补图">
+      <label title="${isSoutuiMerge(post) ? "勾选参与搜推发布" : "勾选保留，取消勾选可补图"}">
         <input type="checkbox" data-bs-thumb data-key="${esc(key)}" data-i="${i}"
           aria-label="保留${esc(label)}" ${keep.includes(i) ? "checked" : ""}
           ${post.status === "generated" ? "" : "disabled"} />
@@ -349,7 +376,7 @@ function detailCard(detail) {
   const failedCount = posts.filter((post) => post.status === "failed").length;
   // 文案面料和商品标题对不上的篇（发布时会被拦下）
   const copyIssueCount = posts.filter((post) => post.copy_issue
-    && post.publish !== "published" && post.soutui_status !== "published").length;
+    && !isSoutuiMerge(post) && post.publish !== "published" && post.soutui_status !== "published").length;
   // 还在跑/还可能开跑的篇：终止按钮只在有活干的时候出现
   const liveCount = posts.filter((post) => ["new", "submitted", "generating"].includes(post.status)).length;
   // 被「终止这批」取消掉的篇：可以原地恢复（暂停 → 继续）
@@ -385,7 +412,7 @@ function detailCard(detail) {
     <div class="card">
       <div class="card-head">
         <div><h3>批次 ${esc(String(run.run_id || "").slice(0, 22))}</h3>
-          <p>${esc(summary.line || "")}</p>
+          <p>${esc(summary.line || "")}${summary.merged ? ` · 搜推合并 ${fmt.n(summary.merged)} 篇` : ""}</p>
           <p>勾选保留，搜推标出的劣质 AI 图默认不选。${run.provider === "jimeng" ? "补图只替换未勾选的图片。" : "平台通道仅支持整篇重出。"}</p></div>
         <div class="toolbar">
           ${spaceReady.length ? `<a class="btn btn-sm" target="_blank" rel="noopener"
@@ -413,6 +440,8 @@ function detailCard(detail) {
             </select>
           <button class="btn btn-primary btn-sm" data-act="bs-batch-soutui">批量搜推发布<span
             id="bs-pick-count3"></span></button>
+          <button class="btn btn-sm" data-act="bs-soutui-merge"
+            title="勾选同商品的多篇及其可用图片，合成一篇搜推草稿">合并选图</button>
           ${reviewable.length ? `<button class="btn btn-sm" data-act="bs-publish"
             data-id="${esc(run.run_id)}">整套上传图片空间</button>` : ""}
           ${reviewable.length ? `<button class="btn btn-sm" data-act="bs-discard"
@@ -434,30 +463,34 @@ function detailCard(detail) {
           render: (row) => {
             // 只有「光合正在发」和「没出图」不能勾；光合已发布的篇仍然可以发搜推
             const locked = ["guanghe_publishing"].includes(row.publish);
-            const can = row.status === "generated";
+            const can = row.status === "generated" && !isSoutuiMerge(row);
             const soutui = String(row.soutui_status || "");
             return `<input type="checkbox" data-bs-pick="1" data-pid="${esc(row.product_id)}"
-              data-idx="${fmt.n(row.idx)}" data-pub="${esc(row.publish)}"
+              data-idx="${esc(row.idx)}" data-pub="${esc(row.publish)}"
               data-soutui="${esc(soutui)}" data-copy="${row.copy_issue ? "1" : ""}"
               ${locked || !can ? "disabled" : ""} />`;
           },
         },
-        { label: "篇", render: (row) => `第 ${fmt.n(row.idx)} 篇` },
+        { label: "篇", render: postLabel },
         {
           label: "商品",
-          render: (row) => `<label class="bs-pick" title="勾选=这个商品的这一篇一起选中"
+          render: (row) => isSoutuiMerge(row) ? `<span class="mono">${esc(row.product_id)}</span>`
+            : `<label class="bs-pick" title="勾选=这个商品的这一篇一起选中"
             style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
             <input type="checkbox" data-bs-pick-product="1" data-pid="${esc(row.product_id)}" />
             <span class="mono">${esc(row.product_id)}</span></label>`,
         },
-        { label: "出图", render: (row) => `<div>${POST_LABEL[row.status] || row.status}
+        { label: "出图", render: (row) => `<div>${isSoutuiMerge(row) ? "已合并" : POST_LABEL[row.status] || row.status}
+          ${row.soutui_sources?.length ? `<div class="hint">来源 ${row.soutui_sources.map(source =>
+            `第 ${esc(source.idx)} 篇第 ${esc(source.image_number)} 张`).join("、")}</div>` : ""}
           ${row.replace_indices?.length ? `<div class="hint">重出第 ${row.replace_indices.map(i => i + 1).join("、")} 张</div>` : ""}
           ${POST_HINT[row.status] ? `<div class="hint">${esc(POST_HINT[row.status])}</div>` : ""}
           ${row.error ? `<div class="hint" style="color:#dc2626">${esc(String(row.error).slice(0, 60))}</div>` : ""}
           </div>${postThumbs(row)}` },
         { label: "张数", render: (row) => `<span data-bs-count="${esc(row.product_id)}:${row.idx}"></span>` },
         { label: "标题", render: (row) => `<span class="dim">${esc(String(row.title || "—").slice(0, 24))}</span>
-          ${row.copy_issue ? `<div class="hint" style="color:#dc2626" title="发布时会被拦下：${esc(row.copy_issue)}">⚠ ${esc(String(row.copy_issue).slice(0, 40))}</div>
+          ${row.copy_issue ? `<div class="hint" style="color:#dc2626" title="发布时会被拦下：${esc(row.copy_issue)}">⚠ ${esc(String(row.copy_issue).slice(0, 40))}</div>` : ""}
+          ${row.copy_issue && !isSoutuiMerge(row) ? `
             <button class="btn btn-sm" data-act="bs-rewrite" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
               title="按商品标题重写这一篇的标题、正文和话题（面料只用商品标题里的词）">按商品标题重写文案</button>` : ""}` },
@@ -501,7 +534,10 @@ function detailCard(detail) {
             style="border:0;background:none;padding:0;cursor:pointer;text-align:left">📁 ${esc(String(row.archive_dir).split("\\").pop() || "共享盘")}</button>` : ""}` },
         {
           label: "操作",
-          render: (row) => (row.status === "generated" ? `<div class="toolbar">
+          render: (row) => (isSoutuiMerge(row) ? (
+            ["published", "queued"].includes(row.soutui_status) ? '<span class="dim">—</span>'
+              : `<div class="toolbar">${soutuiButtons(row)}</div>`
+          ) : row.status === "generated" ? `<div class="toolbar">
             <button class="btn btn-sm" data-act="bs-copy" data-channel="soutui" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">复制搜推</button>
             <button class="btn btn-sm" data-act="bs-copy" data-channel="guanghe" data-id="${esc(row.run_id)}"
@@ -521,12 +557,7 @@ function detailCard(detail) {
             <button class="btn btn-sm" data-act="bs-guanghe" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
               data-dry="0">光合发布</button>
-            <button class="btn btn-sm" data-act="bs-soutui-image" data-id="${esc(row.run_id)}"
-              data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
-              data-dry="1">搜推图文自检</button>
-            <button class="btn btn-sm" data-act="bs-soutui-image" data-id="${esc(row.run_id)}"
-              data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
-              data-dry="0">搜推发图文</button>
+            ${soutuiButtons(row)}
             <button class="btn btn-primary btn-sm" data-act="bs-mark" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">标记已发布</button>
           </div>` : row.status === "failed" ? `<button class="btn btn-sm" data-act="bs-retry"
@@ -550,14 +581,14 @@ function detailCard(detail) {
             const { keep } = imageSelection(post);
             const images = soutuiIssue(post).images || {};
             return (post.image_urls || []).map((url, index) => `
-            <figure class="bs-item" title="${index === 0 ? '商品 ' + esc(post.product_id) + ' · 第 ' + fmt.n(post.idx) + ' 篇 · 共 ' + fmt.n((post.image_urls || []).length) + ' 张' : ''}"${index === 0 ? ' style="cursor:help"' : ''}>
+            <figure class="bs-item" title="${index === 0 ? '商品 ' + esc(post.product_id) + ' · ' + esc(postLabel(post)) + ' · 共 ' + fmt.n((post.image_urls || []).length) + ' 张' : ''}"${index === 0 ? ' style="cursor:help"' : ''}>
               <label class="bs-pick" title="勾选这张一起发布">
                 <input type="checkbox" data-bs-img="1" data-key="${esc(key)}"
                   data-i="${fmt.n(index)}"
                   ${keep.includes(index) ? "checked" : ""} ${post.status === "generated" ? "" : "disabled"} />
               </label>
-              <img src="${esc(url)}" alt="第${fmt.n(post.idx)}篇-${fmt.n(index + 1)}" loading="lazy" />
-              <figcaption>第 ${fmt.n(post.idx)} 篇 · ${fmt.n(index + 1)}/${fmt.n((post.image_urls || []).length)}
+              <img src="${esc(url)}" alt="${esc(postLabel(post))} · 第 ${fmt.n(index + 1)} 张" loading="lazy" />
+              <figcaption>${esc(postLabel(post))} · ${fmt.n(index + 1)}/${fmt.n((post.image_urls || []).length)}
                 <span class="hint" data-bs-count="${esc(key)}"></span>
                 ${images[index + 1] ? `<strong class="bs-soutui-reason">搜推 · ${esc(images[index + 1])}</strong>` : ""}
               </figcaption>
@@ -857,6 +888,7 @@ function bind(root, ctx, info = {}) {
             batches += 1;
             const all = Array.isArray(detail.posts) ? detail.posts : [];
             const todo = (Array.isArray(all) ? all : []).filter((post) => post && post.status === "generated"
+              && !isSoutuiMerge(post)
               && !["published", "slot_full"].includes(String(post.soutui_status || "")));
             skipped += all.length - todo.length;
             for (const post of todo) {
@@ -891,6 +923,66 @@ function bind(root, ctx, info = {}) {
           + `｜失败 ${failed} 篇｜处理 ${batches} 个批次`, failed || copyBlocked ? "warn" : "ok");
         if (failures.length) console.warn("[bs-batch-runs-soutui]", failures);
         await ctx.reload();
+        return;
+      }
+      if (action === "bs-soutui-merge") {
+        const detail = info.detail;
+        const boxes = [...root.querySelectorAll("input[data-bs-pick]:checked")];
+        if (boxes.length < 2) {
+          toast("请先勾选同一商品的至少两篇，再勾选要合并的图片", "warn");
+          return;
+        }
+        const productId = boxes[0].dataset.pid;
+        if (boxes.some(box => box.dataset.pid !== productId)) {
+          toast("每次只能合并同一商品的篇，请取消其他商品的勾选", "warn");
+          return;
+        }
+        const selected = new Set(boxes.map(box => Number(box.dataset.idx)));
+        const sources = [];
+        const ordered = detail.posts.filter(post => post.product_id === productId && selected.has(post.idx))
+          .sort((left, right) => left.idx - right.idx);
+        for (const post of ordered) {
+          const picks = imageSelection(post).keep.map(index => index + 1);
+          if (!picks.length) continue;
+          if (post.status !== "generated" || post.replace_indices?.length || isSoutuiMerge(post)
+              || ["queued", "published"].includes(post.soutui_status)) {
+            toast(`第 ${post.idx} 篇暂不可用于合并，请取消勾选该篇`, "warn");
+            return;
+          }
+          const flags = soutuiIssue(post).images || {};
+          const flagged = picks.filter(position => isLowQualityAi(flags[position]));
+          if (flagged.length) {
+            toast(`第 ${post.idx} 篇第 ${flagged.join("、")} 张被搜推标为疑似劣质 AI，请取消这些图片的勾选`, "warn");
+            return;
+          }
+          sources.push({ idx: post.idx, picks, image_revision: post.image_revision || "" });
+        }
+        if (sources.length < 2) {
+          toast("至少从两篇各勾选一张可用图片", "warn");
+          return;
+        }
+        const count = sources.reduce((sum, source) => sum + source.picks.length, 0);
+        if (count < 3 || count > 9) {
+          toast(`合并搜推需要 3–9 张图，当前选了 ${count} 张，请调整勾选`, "warn");
+          return;
+        }
+        const positions = sources.map(source => `第 ${source.idx} 篇第 ${source.picks.join("、")} 张`).join("，");
+        const ok = await confirmAction(
+          `将商品 ${productId} 的 ${count} 张图合成一篇搜推草稿（${positions}）。文案取第 ${sources[0].idx} 篇。`,
+          { okText: "创建搜推草稿" });
+        if (!ok) return;
+        view.busy = true;
+        try {
+          const result = await ws.buyershowSoutuiMerge({
+            run_id: detail.run.run_id, product_id: productId, sources,
+          });
+          view.soutuiFilter = "";
+          view.focus = { pid: productId, idx: result.idx };
+          toast(`已创建合并篇 ${result.idx}，共 ${result.count} 张图，可在本篇自检或发布`, "ok");
+          await ctx.reload();
+        } finally {
+          view.busy = false;
+        }
         return;
       }
       if (action === "bs-batch-soutui") {
@@ -975,17 +1067,24 @@ function bind(root, ctx, info = {}) {
       }
       if (action === "bs-soutui-image") {
         const dryRun = data.dry === "1";
-        const picks = picksForPost(root, data.pid, Number(data.idx));
+        const post = (info.detail?.posts || []).find(row => row.product_id === data.pid
+          && row.idx === Number(data.idx));
+        const merged = post && isSoutuiMerge(post);
+        const picks = merged ? imageSelection(post).keep : picksForPost(root, data.pid, Number(data.idx));
         if (picks && picks.length < 3) {
-          toast("搜推至少需勾选 3 张，请先补图", "err");
+          toast(merged ? "搜推至少需勾选 3 张合格图片" : "搜推至少需勾选 3 张，请先补图", "err");
+          return;
+        }
+        if (merged && picks.some(index => isLowQualityAi(soutuiIssue(post).images?.[index + 1]))) {
+          toast("请先取消搜推标为疑似劣质 AI 的图片", "warn");
           return;
         }
         const linkInput = root.querySelector("#bs-link-product");
-        const linkId = (linkInput && linkInput.value || "").trim();
+        const linkId = merged ? "" : (linkInput && linkInput.value || "").trim();
         const count = picks ? picks.length : 4;
         const ok = await confirmAction(
           `${dryRun ? "只填不点确认（自检）" : "真的点「确认」发到搜推素材"}` +
-          `：商品 ${data.pid} 第 ${data.idx} 篇，${count} 张图 + 标题 + 正文` +
+          `：商品 ${data.pid} ${merged ? postLabel(post) : `第 ${data.idx} 篇`}，${count} 张图 + 标题 + 正文` +
           (picks ? `（按勾选：第 ${picks.map((i) => i + 1).join("/")} 张）` : "（整套）") +
           `${linkId ? `，关联商品 ${linkId}` : ""}。`,
           { okText: dryRun ? "开始自检" : "发布", danger: !dryRun });
@@ -1034,7 +1133,8 @@ function bind(root, ctx, info = {}) {
         const found = await ws.buyershowFind(view.find);
         const byKey = new Map((found.rows || []).map((row) => [`${row.run_id}|${row.product_id}|${row.idx}`, row]));
         const chosen = [...root.querySelectorAll("input[data-bs-find]:checked")]
-          .map((box) => byKey.get(`${box.dataset.id}|${box.dataset.pid}|${box.dataset.idx}`)).filter(Boolean);
+          .map((box) => byKey.get(`${box.dataset.id}|${box.dataset.pid}|${box.dataset.idx}`))
+          .filter(row => row && !isSoutuiMerge(row));
         if (!chosen.length) {
           toast("先勾选要处理的篇（可以点「全选」）", "err");
           return;
@@ -1382,6 +1482,11 @@ function bindImagePicks(root, detail) {
     box.addEventListener("change", () => {
       const { key, i } = box.dataset;
       const post = posts.get(key);
+      if (isSoutuiMerge(post) && box.checked && isLowQualityAi(soutuiIssue(post).images?.[Number(i) + 1])) {
+        box.checked = false;
+        toast("这张图已被搜推标为疑似劣质 AI", "warn");
+        return;
+      }
       const { version, keep } = imageSelection(post);
       const chosen = new Set(keep);
       if (box.checked) chosen.add(Number(i));

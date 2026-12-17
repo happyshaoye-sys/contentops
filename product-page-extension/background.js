@@ -5735,6 +5735,21 @@ function qualityProblemText(quality) {
   return "";
 }
 
+function exactSoutuiCards(thumbs, prefix, expected) {
+  const cards = new Map();
+  const marker = prefix + "-";
+  for (const card of thumbs) {
+    if (!card.src) continue;
+    const names = String(card.name || "").split(/[\s：:"']+/).filter(name => name.startsWith(marker));
+    const numbers = new Set(names.map(name => Number(name.slice(marker.length).match(/^(\d+)\.(?:jpe?g|png|webp)$/i)?.[1]))
+      .filter(number => number > 0 && number <= expected));
+    if (numbers.size !== 1) continue;
+    const [number] = numbers;
+    if (!cards.has(number)) cards.set(number, card);
+  }
+  return cards;
+}
+
 async function runSoutuiVideo(item, config, payload) {
   /** 搜推素材 → 发视频 / 发图文：发布素材 ▾ → 发视频|发图文 → 抽屉里上传素材 + 标题 + 内容描述 → 确认。
    *
@@ -5753,13 +5768,16 @@ async function runSoutuiVideo(item, config, payload) {
   const uploadFiles = form === "image"
     ? (imagePaths.length ? imagePaths : (videoPath ? [videoPath] : []))
     : (videoPath ? [videoPath] : []);
+  const requireExactImages = form === "image" && payload.require_exact_images === true;
+  const localKeyword = String(payload.local_keyword || "").trim();
+  const need = Math.max(3, Math.min(uploadFiles.length || 3, 9));
   const title = String(payload.title || "").slice(0, 20);
   const caption = String(payload.caption || "").slice(0, 1000);
   const productId = String(payload.product_id || "");
   const confirm = Boolean(payload.confirm);
   const skipLink = Boolean(payload.skip_link);
   const forceConfirm = Boolean(payload.force_confirm);
-  let qualityPrefix = String(payload.space_keyword || payload.local_keyword || "");
+  let qualityPrefix = requireExactImages ? localKeyword : String(payload.space_keyword || localKeyword);
   const pickerImages = [];
   const inspectQuality = () => scanQualityBadges(tabId, drawerFrameId, qualityPrefix, pickerImages, uploadFiles.length);
   const fileName = uploadFiles.length ? String(uploadFiles[0]).split("\\").pop() : "";
@@ -6910,6 +6928,14 @@ async function runSoutuiVideo(item, config, payload) {
   }).then((rows) => rows?.[0]?.result || {found: false, chip: false}).catch(() => ({found: false, chip: false}));
 
   try {
+    if (requireExactImages && (!localKeyword || imagePaths.length !== need
+      || !imagePaths.every((file, index) => {
+        const name = file.split(/[\\/]/).pop();
+        return /\.(?:jpe?g|png|webp)$/i.test(name)
+          && name.replace(/\.[^.]+$/, "") === localKeyword + "-" + (index + 1);
+      }))) {
+      throw new Error("合并篇须提供 3–9 张带本次上传编号的图片");
+    }
     const tab = await ensureSoutuiTab(url);
     tabId = tab.id;
     if (tab.status && tab.status !== "complete") await waitForTab(tabId, 60000).catch(() => {});
@@ -7006,7 +7032,7 @@ async function runSoutuiVideo(item, config, payload) {
     // ⚠️ 必须在 attach 之后刷新：抽屉里有未保存内容时页面会 register beforeunload，
     //    Chrome 会弹「重新加载此网站？」——那个对话框只有 debugger（onEvent 里 auto-accept）
     //    才能放行，attach 之前刷新就是「弹个框等人点」，整条链路就卡在那儿了。
-    if (payload.reload_first) {
+    if (payload.reload_first || requireExactImages) {
       const stripped = await chrome.scripting.executeScript({
         target: {tabId, allFrames: true},
         func: () => {
@@ -7027,7 +7053,7 @@ async function runSoutuiVideo(item, config, payload) {
       await chrome.tabs.reload(tabId).catch(() => {});
       await waitForTab(tabId, 60000).catch(() => {});
       const readyIn = await waitMaterialReady(30000);
-      record("刷新页面", true, `reload_first=true，已重新加载素材中心（清 beforeunload：${stripped} 帧）`
+      record("刷新页面", true, `已重新加载素材中心（清 beforeunload：${stripped} 帧）`
         + (readyIn >= 0 ? `｜列表 ${Math.round(readyIn / 1000)}s 后出来` : "｜等了 30s 列表还没出来（网速慢？）"));
     }
 
@@ -7511,12 +7537,15 @@ async function runSoutuiVideo(item, config, payload) {
           func: (name) => (document.body.innerText || "").includes(name),
         }).then((rows) => Boolean(rows?.[0]?.result)).catch(() => false)
       : false;
-    if (form === "image" && pickedInDrawer >= 3) {
+    if (requireExactImages && pickedInDrawer > 0) {
+      throw new Error(`合并篇的发布抽屉已有 ${pickedInDrawer} 张图片，请重新执行`);
+    }
+    if (form === "image" && !requireExactImages && pickedInDrawer >= 3) {
       uploaded = true;
       record(uploadLabel, true, `抽屉里已经选好 ${pickedInDrawer} 张图，跳过选择`);
     } else if (!uploadFiles.length && form !== "image") {
       record(uploadLabel, false, `任务没带${form === "image" ? "图片" : "视频"}文件`);
-    } else if (alreadyUploaded) {
+    } else if (alreadyUploaded && !requireExactImages) {
       uploaded = true;
       record(uploadLabel, true, `抽屉里已经有 ${fileName}，跳过上传`);
     } else if (form === "image") {
@@ -7600,14 +7629,13 @@ async function runSoutuiVideo(item, config, payload) {
       if (picker.open) {
         // A 路线：在「图片空间」里按关键词搜这批图（光合传过的都在），不重复上传
         let spaceKeyword = String(payload.space_keyword || "").trim();
-        const localKeyword = String(payload.local_keyword || "").trim();
-        const need = Math.max(3, Math.min(uploadFiles.length || 3, 9));
         let picked = Number(picker.selected) || 0;
+        if (requireExactImages && picked) throw new Error("合并篇的图片弹层已有选中项，请重新执行");
         // 没有 space_keyword（光合那一步没记关键词）时，先用 mtop 读接口查一下图片空间里
         // 有没有「<local_keyword>-N.jpg」。命中 ≥3 张就直接当 A 路线搜回来（零上传）；
         // 查不到才走本地上传。这一步就是为了不再把同一批图传第二遍。
         let reuseCount = 0;
-        if (!spaceKeyword && localKeyword) {
+        if (!requireExactImages && !spaceKeyword && localKeyword) {
           const scan = await scanPictureSpace(localKeyword, need).catch((error) => ({
             count: 0, numbers: [], why: String(error.message || error)}));
           reuseCount = scan.count;
@@ -7621,7 +7649,8 @@ async function runSoutuiVideo(item, config, payload) {
         }
         // 没有 space_keyword（这批图没走过光合，图片空间里根本没有）→ 只能本地上传；
         // local_upload=true 时强制走本地上传（就算图片空间里已经有一份也重传，图个可控）
-        const forceLocal = (Boolean(payload.local_upload) || !spaceKeyword) && !reuseCount;
+        const forceLocal = requireExactImages
+          || ((Boolean(payload.local_upload) || !spaceKeyword) && !reuseCount);
         qualityPrefix = forceLocal ? localKeyword : spaceKeyword;
         /** 在弹层里按关键词搜图（图片空间按文件名搜），返回是否搜到。 */
         const searchInPicker = async (keyword, tag) => {
@@ -7835,7 +7864,9 @@ async function runSoutuiVideo(item, config, payload) {
                 for (let round = 0; round < 3; round += 1) {
                   if (round) await sleep(4000);
                   await searchInPicker(localKeyword, round ? `本地上传回搜（第 ${round + 1} 次）` : "本地上传回搜");
-                  foundCount = (picker.thumbs || []).length;
+                  foundCount = requireExactImages
+                    ? exactSoutuiCards(picker.thumbs || [], localKeyword, need).size
+                    : (picker.thumbs || []).length;
                   if (foundCount >= Math.min(need, uploadFiles.length || need)) break;
                 }
               } else {
@@ -7851,12 +7882,20 @@ async function runSoutuiVideo(item, config, payload) {
           record("图片勾选", false, "本地上传没成功（file input 没塞进去），跳过勾选，"
             + "不去勾弹层里的旧图");
         }
-        const cards = pickBlocked ? [] : (picker.thumbs || []).slice(0, Math.max(need, Math.min(9,
-          (picker.thumbs || []).length)));
+        let cards = pickBlocked ? [] : (picker.thumbs || []).slice(0, 9);
+        if (requireExactImages && !pickBlocked) {
+          const exactCards = exactSoutuiCards(picker.thumbs || [], localKeyword, need);
+          cards = [...exactCards].sort(([left], [right]) => left - right).map(([, card]) => card);
+        }
+        if (requireExactImages && (cards.length !== need || Number(picker.selected) > 0)) {
+          throw new Error(`合并篇需要 ${need} 张，图片空间找到 ${cards.length} 张可核对的图片，已选 ${picker.selected || 0} 张`);
+        }
         // 记住最近一次「探到过的」弹层帧 id：探针偶尔会返回 open 但没有 frameId，
         // 直接拿来用会报 frameIds invalid，所以只接受整数帧 id
-        for (const {src, name} of cards) {
-          if (src && name) pickerImages.push({src, name});
+        if (!requireExactImages) {
+          for (const {src, name} of cards) {
+            if (src && name) pickerImages.push({src, name});
+          }
         }
         let goodFrame = Number.isInteger(picker.frameId) ? picker.frameId : undefined;
         for (const [index, card] of cards.entries()) {
@@ -7865,10 +7904,17 @@ async function runSoutuiVideo(item, config, payload) {
           try {
             const fresh = await pickerInfo();
             if (Number.isInteger(fresh?.frameId)) goodFrame = fresh.frameId;
-            if (fresh?.open && (fresh.thumbs || []).length) spot = fresh.thumbs[index] || card;
-          } catch (error) { /* 用旧的 */ }
-          const frameId = Number.isInteger(picker.frameId) ? picker.frameId
-            : (Number.isInteger(goodFrame) ? goodFrame : undefined);
+            if (requireExactImages) {
+              spot = exactSoutuiCards(fresh.thumbs || [], localKeyword, need).get(index + 1);
+              if (!fresh.open || !spot) break;
+            } else if (fresh?.open && (fresh.thumbs || []).length) {
+              spot = fresh.thumbs[index] || card;
+            }
+          } catch (error) {
+            if (requireExactImages) break;
+          }
+          const frameId = requireExactImages || !Number.isInteger(picker.frameId)
+            ? goodFrame : picker.frameId;
           if (!Number.isInteger(frameId)) {
             // frameIds 传 undefined 会直接抛「frameIds Error at index 0」，宁可停手也不瞎点
             record(`勾选第 ${index + 1} 张`, false, "弹层帧 id 丢了（帧清单过期），停止勾选");
@@ -7884,6 +7930,10 @@ async function runSoutuiVideo(item, config, payload) {
           await sleep(1000);
           picker = await pickerInfo();
           if (Number.isInteger(picker.frameId)) goodFrame = picker.frameId;
+          if (requireExactImages) {
+            if (!picker.open || Number(picker.selected) !== picked + 1) break;
+            pickerImages.push({src: spot.src, name: spot.name});
+          }
           picked = Number(picker.selected) || picked;
           if (!picker.open) {
             // 选完一张弹层有时会自己关掉：重新点「上传图片」把它叫回来
@@ -7901,17 +7951,18 @@ async function runSoutuiVideo(item, config, payload) {
             }
           }
         }
-        record("图片勾选", picked >= 3,
+        const selectionReady = requireExactImages ? picked === need : picked >= 3;
+        record("图片勾选", selectionReady,
           `可选 ${(picker.thumbs || []).length} 张，已选 ${picked} 张（平台要求 3-9 张）`);
         // 「确定」有多个（上传结果层一个、弹层一个）：优先带张数的「确定（N）」
         const okButtons = (picker.actions || []).filter((row) => /^确定/.test(row.text));
         const okButton = okButtons.find((row) => /确定\s*[（(]\s*\d/.test(row.text)) || okButtons[0];
-        if (okButton && picked >= 3) {
+        if (okButton && selectionReady) {
           await press(okButton.frameId || picker.frameId, okButton, `点「${okButton.text}」`);
           await sleep(3000);
         } else {
-          record("图片确定", false, picked < 3
-            ? `只勾到 ${picked} 张（平台最少 3 张），不点确定`
+          record("图片确定", false, !selectionReady
+            ? `只勾到 ${picked} 张（需要 ${requireExactImages ? need : 3} 张），不点确定`
             : `弹层里没找到「确定」按钮（按钮：${
               (picker.actions || []).map((row) => row.text).join("/") || "无"}）`);
         }
@@ -7923,7 +7974,15 @@ async function runSoutuiVideo(item, config, payload) {
             return rect.width >= 40 && rect.height >= 40;
           }).length,
         }).then((rows) => Number(rows?.[0]?.result || 0)).catch(() => 0);
-        uploaded = thumbsInDrawer >= Math.min(uploadFiles.length, 3);
+        if (requireExactImages && okButton && selectionReady) {
+          for (let attempt = 0; attempt < 5 && !uploaded; attempt += 1) {
+            if (attempt) await sleep(700);
+            const verified = await inspectQuality();
+            uploaded = verified.total === need && verified.indexBasis === "upload";
+          }
+        } else if (!requireExactImages) {
+          uploaded = thumbsInDrawer >= Math.min(uploadFiles.length, 3);
+        }
         record(uploadLabel, uploaded,
           `${uploadFiles.length} 张｜${how}｜勾选 ${picked} 张｜抽屉里缩略图 ${thumbsInDrawer} 个`
           + (uploaded ? "" : "（平台要求最少 3 张）"));
@@ -7966,6 +8025,10 @@ async function runSoutuiVideo(item, config, payload) {
           `封面=${state.hasCover}｜时长=${state.duration}s｜文件=${state.fileName || "-"}`
           + `｜上传中=${state.uploading}｜${String(state.sample || "").slice(0, 80)}`);
       }
+    }
+
+    if (requireExactImages && !uploaded) {
+      throw new Error(`发布抽屉未能核对齐 ${need} 张合并篇图片，已停止提交流程`);
     }
 
     // 平台角标异步出现。图片进抽屉后先短等，已命中就结束本篇并原样回传图位。
@@ -8307,6 +8370,12 @@ async function runSoutuiVideo(item, config, payload) {
         record("提交", false, `没点确认（提示：${(blocker.need || []).join("/") || "无"}`
           + `｜候选：${(await shortTexts()).join("/")}）`);
       } else if (hit) {
+        if (requireExactImages) {
+          const verified = await inspectQuality();
+          if (verified.total !== need || verified.indexBasis !== "upload") {
+            throw new Error(`提交前未能核对齐 ${need} 张合并篇图片，已停止提交`);
+          }
+        }
         await press(hit.frameId, hit, `点「${hit.text}」`);
         // 有些角标在点击后才出现。趁提示还在读取，已被拦截时不再补点。
         const checkRejection = async (checkOuter = false) => {
@@ -13688,7 +13757,7 @@ async function pollLane(lane, force = false) {
     if (!config.autoRun && !force) return {busy: false, lane, disabled: true};
     const others = otherProducts(lane);
     const payload = await request(config,
-      `/api/rpa/next?shop_id=${encodeURIComponent(config.shopId)}&client=extension&lane=${lane}`
+      `/api/rpa/next?shop_id=${encodeURIComponent(config.shopId)}&client=extension&lane=${lane}&exact_images=1`
       + (others.length ? `&exclude_products=${encodeURIComponent(others.join(","))}` : ""));
     if (!payload.item) return {busy: false, lane, item: null};
     claimed = payload.item;

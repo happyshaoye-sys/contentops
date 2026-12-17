@@ -1754,6 +1754,21 @@ def buyershow_guanghe():
                    message=("已排队光合自检填充（只填不发）" if dry_run else "已排队光合发布（真的点发布）"))
 
 
+@bp.post("/api/buyershow/soutui-merge")
+def buyershow_soutui_merge():
+    payload = json_payload()
+    run_id = str(payload.get("run_id") or "")
+    product_id = str(payload.get("product_id") or "")
+    if not run_id or not item_id(product_id):
+        return jsonify(error="请选择同一批次、同一商品的原篇"), 400
+    try:
+        with db.connect() as connection:
+            result = buyershow.merge_soutui_images(connection, run_id, product_id, payload.get("sources"))
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    return jsonify(ok=True, **result)
+
+
 @bp.post("/api/buyershow/soutui-image")
 def buyershow_soutui_image():
     """买家秀 → 搜推素材「发图文」：发布素材 ▾ → 发图文 → 上传图片 + 标题 + 描述 → 确认。
@@ -3807,7 +3822,8 @@ def rpa_next():
     # exclude_products：别的通道正在跑的商品先别派，避免两个坑位同时开同一商品页
     exclude = [item for item in (request.args.get("exclude_products") or "").split(",") if item.strip()]
     with db.connect() as connection:
-        item = engine.claim_rpa(connection, client, shop, lane=lane, exclude_products=exclude)
+        item = engine.claim_rpa(connection, client, shop, lane=lane, exclude_products=exclude,
+                               exact_images=request.args.get("exact_images") == "1")
         if item is None:
             return jsonify(item=None, queued=0)
     base = request.host_url.rstrip("/")
