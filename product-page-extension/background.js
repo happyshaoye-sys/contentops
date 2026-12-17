@@ -5268,7 +5268,7 @@ async function runSoutuiVideo(item, config, payload) {
   const confirm = Boolean(payload.confirm);
   const skipLink = Boolean(payload.skip_link);
   const forceConfirm = Boolean(payload.force_confirm);
-  const qualityPrefix = String(payload.space_keyword || payload.local_keyword || "");
+  let qualityPrefix = String(payload.space_keyword || payload.local_keyword || "");
   const pickerImages = [];
   const inspectQuality = () => scanQualityBadges(tabId, drawerFrameId, qualityPrefix, pickerImages, uploadFiles.length);
   const fileName = uploadFiles.length ? String(uploadFiles[0]).split("\\").pop() : "";
@@ -7054,6 +7054,7 @@ async function runSoutuiVideo(item, config, payload) {
         // 没有 space_keyword（这批图没走过光合，图片空间里根本没有）→ 只能本地上传；
         // local_upload=true 时强制走本地上传（就算图片空间里已经有一份也重传，图个可控）
         const forceLocal = (Boolean(payload.local_upload) || !spaceKeyword) && !reuseCount;
+        qualityPrefix = forceLocal ? localKeyword : spaceKeyword;
         /** 在弹层里按关键词搜图（图片空间按文件名搜），返回是否搜到。 */
         const searchInPicker = async (keyword, tag) => {
           const fresh = await pickerInfo();
@@ -7366,10 +7367,41 @@ async function runSoutuiVideo(item, config, payload) {
       }
     }
 
+    // 平台角标异步出现。图片进抽屉后先短等，已命中就结束本篇并原样回传图位。
+    const stopOnImageQuality = async (stage, rechecks = 0) => {
+      if (form !== "image" || !confirm || captureApi || forceConfirm) return false;
+      let quality = await inspectQuality();
+      for (let attempt = 0; uploaded && attempt < rechecks && !hasQualityProblem(quality); attempt += 1) {
+        await sleep(700);
+        quality = await inspectQuality();
+      }
+      if (!hasQualityProblem(quality)) return false;
+
+      const reason = qualityProblemText(quality);
+      record("质量预检", false, `${stage}拦截：${reason}`);
+      const shot = await snapShot(config, {tabId}, "soutui-image-quality");
+      try {
+        const cancel = await findTextIn(drawerFrameId, ["取消"], {exact: true, maxLen: 4});
+        if (cancel) await press(drawerFrameId, cancel, "质量预检命中：取消本篇");
+      } catch (error) {
+        record("清理现场", false, String(error.message || error));
+      }
+      await report(config, item.rpa_id, {
+        state: "needs_review",
+        message: `搜推素材：${reason}，已在${stage}停止本篇`,
+        facts: {steps, frames: frameList.map(row => ({frameId: row.frameId,
+          href: String(row.href || "").slice(0, 120)})), drawerFrameId, uploaded, linked: false,
+          submitted: false, quality, payload_title: title, calls: calls.slice(0, 60), shot},
+      });
+      return true;
+    };
+    if (await stopOnImageQuality("填写文案前", 2)) return;
+
     // ③ 标题 + 内容描述
     const titleOk = await fillField(drawerFrameId, 'input[maxlength="20"]', title, "标题");
     if (!titleOk) await fillField(drawerFrameId, 'input[type="text"]:not([type="hidden"])', title, "标题（兜底）");
     await fillField(drawerFrameId, "textarea", caption, "内容描述");
+    if (productId && !skipLink && await stopOnImageQuality("关联商品前")) return;
 
     // ④ 关联商品（必填：抽屉里写着「请关联1个商品」）；skip_link=true 时不动它
     let linked = false;

@@ -54,3 +54,53 @@ test("只出现整篇提示时不推测具体图号", () => {
   assert.equal(quality.flagged.length, 0);
   assert.ok(quality.textHits.includes("疑似劣质AI"));
 });
+
+async function runBeforeLink(readings, overrides = {}) {
+  const events = [];
+  const receipts = [];
+  const clean = { total: 4, flagged: [], textHits: [] };
+  const context = {
+    form: "image", uploaded: true, confirm: true, captureApi: false, forceConfirm: false,
+    skipLink: false, productId: "101", title: "标题", caption: "描述",
+    tabId: 1, drawerFrameId: 2, config: {}, item: { rpa_id: "job" }, steps: [], calls: [], frameList: [],
+    inspectQuality: () => { events.push("检查图片"); return readings.shift() || clean; },
+    sleep: () => {}, record: (...step) => context.steps.push(step), snapShot: () => "截图",
+    findTextIn: () => ({ x: 1, y: 2 }), press: () => events.push("取消"),
+    report: (_, __, result) => receipts.push(result),
+    fillField: (_, __, ___, label) => { events.push(label); return true; },
+    enterLink: () => events.push("关联商品"), ...overrides,
+  };
+  const helpers = source.slice(source.indexOf("function hasQualityProblem("),
+    source.indexOf("async function runSoutuiVideo("));
+  const beforeLink = source.slice(source.indexOf("    const stopOnImageQuality ="),
+    source.indexOf("    // ④ 关联商品（必填"));
+  await vm.runInNewContext(helpers + "\n(async () => {" + beforeLink + "\nenterLink(); })()", context);
+  return { events, receipts };
+}
+
+test("图片角标延迟出现时也在填写文案和关联商品前停止并回传原图位", async () => {
+  const quality = scan();
+  const { events, receipts } = await runBeforeLink([null, quality]);
+  assert.deepEqual(events, ["检查图片", "检查图片", "取消"]);
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].state, "needs_review");
+  assert.equal(receipts[0].facts.submitted, false);
+  assert.equal(receipts[0].facts.quality, quality);
+});
+
+test("填文案期间出现质量提示时跳过关联商品", async () => {
+  const { events, receipts } = await runBeforeLink([null, null, null, scan({toast: true})]);
+  assert.deepEqual(events, ["检查图片", "检查图片", "检查图片", "标题", "内容描述", "检查图片", "取消"]);
+  assert.match(receipts[0].message, /关联商品前/);
+});
+
+test("无质量提示的图文继续，视频与自检不进入提前拦截", async () => {
+  const normal = await runBeforeLink([]);
+  assert.equal(normal.events.at(-1), "关联商品");
+  assert.equal(normal.receipts.length, 0);
+  for (const options of [{form: "video"}, {confirm: false}, {forceConfirm: true}, {captureApi: true}]) {
+    const { events, receipts } = await runBeforeLink([scan()], options);
+    assert.deepEqual(events, ["标题", "内容描述", "关联商品"]);
+    assert.equal(receipts.length, 0);
+  }
+});
