@@ -59,6 +59,26 @@ function paint(root, ctx, data) {
   const budgetRatio = kpi.budget ? Math.min(1, (kpi.cost_today || 0) / kpi.budget) : 0;
   const queueTotal = (counts.pending || 0) + (counts.fetching || 0) + (counts.generating || 0);
   const history = data.history || [];
+  const funnel = data.buyershow_funnel || {};
+  const funnelTotal = Math.max(1, Number(funnel.total) || 0);
+  const funnelRows = [
+    { label: "光合图文", value: funnel.guanghe || 0, note: "publish = published（发布端确认）" },
+    { label: "搜推图文", value: funnel.soutui || 0, note: "soutui_status = published（发布端确认）" },
+    { label: "主图视频", value: funnel.video_main || 0, note: "video_targets 已发（发布端确认）" },
+    { label: "光合视频", value: funnel.video_guanghe || 0, note: "已并入「光合发布」，不重复计" },
+    { label: "搜推视频", value: funnel.video_soutui || 0, note: "video_targets 已发（发布端确认）" },
+    { label: "图文待发布", value: funnel.ready || 0, note: "已出图，两边都没发（篇）" },
+    { label: "视频未发布", value: funnel.video_backlog || 0, note: "一条视频三个坑位都没发（条）" },
+    { label: "出图中", value: funnel.generating || 0, note: "图文排队 / 生成中（篇）" },
+    { label: "需人工", value: funnel.attention || 0, note: "执行失败 + 搜推坑位已满（次）" },
+  ];
+  // 行名 → 明细接口的 bucket（点「出口」在新标签打开具体记录）
+  const funnelKey = {
+    "光合图文": "guanghe", "搜推图文": "soutui",
+    "主图视频": "video_main", "光合视频": "video_guanghe", "搜推视频": "video_soutui",
+    "图文待发布": "ready", "视频未发布": "video_backlog",
+    "视频排队中": "video", "需人工": "attention",
+  };
 
   root.innerHTML = `
     <div class="grid cols-4">
@@ -89,18 +109,18 @@ function paint(root, ctx, data) {
     <div class="grid split">
       <section class="card">
         <div class="card-head">
-          <div><h3>位置分层产出（4.9 规格矩阵口径）</h3><p>时长、画幅、查重、频控与成本一律按内容位置分层统计</p></div>
+          <div><h3>内容产出分层</h3><p>按出口统计：光合图文 / 搜推图文 / 待发布 / 出图中 / 需人工</p></div>
           <span class="chip plain">${esc(data.today)}</span>
         </div>
         ${table([
-          { label: "内容位置", render: (row) => `<span class="strong">${esc(row.label)}</span>` },
-          { label: "今日任务", align: "right", render: (row) => fmt.n(row.tasks) },
-          { label: "成片", align: "right", render: (row) => fmt.n(row.produced) },
-          { label: "已提交", align: "right", render: (row) => fmt.n(row.published) },
-          { label: "异常", align: "right", render: (row) => row.failed ? `<span class="trend down">${fmt.n(row.failed)}</span>` : '<span class="dim">0</span>' },
-          { label: "平均生成耗时", align: "right", render: (row) => row.average_seconds ? `${row.average_seconds}s` : '<span class="dim">—</span>' },
-        ], data.positions || [], { onEmpty: "今日还没有生产任务。先从右上角新建任务。" })}
-        <div class="card-foot">单商品单位置 3 条安全线、5 条硬上限；100 条/天需覆盖 20–30 个商品 ID。</div>
+          { label: "出口", render: (row) => `<a class="strong" target="_blank" rel="noopener" href="/api/funnel/detail?bucket=${encodeURIComponent(funnelKey[row.label] || "")}&limit=500">${esc(row.label)}</a>` },
+          { label: "篇数", align: "right", render: (row) => fmt.n(row.value) },
+          { label: "占比", align: "right", render: (row) => fmt.pct(row.value / funnelTotal, 1) },
+          { label: "说明", render: (row) => esc(row.note) },
+          { label: "占比条", align: "right", render: (row) => meter(row.value / funnelTotal) },
+          { label: " ", align: "right", render: () => "" },
+        ], funnelRows, { onEmpty: "还没有买家秀记录。" })}
+        <div class="card-foot">光合与搜推各自独立计数，同一篇两边都发过会各记一次；「待发布」只算已出图且两边都没发的。</div>
       </section>
 
       <section class="card">
@@ -110,7 +130,7 @@ function paint(root, ctx, data) {
           <div class="mt-12 hint">待处理合计 ${fmt.n(kpi.attention)} 条（需人工处理）· 待确认积分 ${fmt.n(counts.credit_required || 0)} 条 · 待发布 ${fmt.n(counts.ready || 0)} 条 · 已发布累计 ${fmt.n(counts.published || 0)} 条</div>
           <div class="inline-actions mt-12">
             <button class="btn btn-sm" data-goto="tasks">查看全部任务</button>
-            <button class="btn btn-sm" data-goto="publish">去发布中心</button>
+            <button class="btn btn-sm" data-goto="tasks">待发布与频控</button>
           </div>
         </div>
       </section>

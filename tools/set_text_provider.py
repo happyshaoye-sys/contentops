@@ -1,11 +1,12 @@
-"""切换买家秀文本通道（beicai=素材大师 / local=中台自建）。
+"""查看或单独切换生图中心的场景和文案来源。
 
 用法：
-  python tools/set_text_provider.py            # 看当前值
-  python tools/set_text_provider.py local      # 切到自建
-  python tools/set_text_provider.py beicai     # 切回素材大师
+  python tools/set_text_provider.py                 # 查看两个通道
+  python tools/set_text_provider.py local           # 场景用中台本地规划
+  python tools/set_text_provider.py --copy beicai   # 文案用素材大师
 """
 
+import argparse
 import io
 import sys
 
@@ -16,14 +17,17 @@ from contentops import buyershow, db  # noqa: E402
 
 
 def main():
-    want = sys.argv[1].strip().lower() if len(sys.argv) > 1 else ""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("scene", nargs="?", choices=("local", "beicai"))
+    parser.add_argument("--copy", choices=("local", "beicai"))
+    args = parser.parse_args()
     with db.connect() as connection:
-        if want in ("local", "beicai"):
-            db.set_setting(connection, "buyershow_text_provider", want)
-            print(f"文本通道已切换为 {want}")
-        current = buyershow.text_provider_of(connection)
-    print(f"当前文本通道：{current}"
-          f"（{'中台自建场景+文案' if current == 'local' else '素材大师 scene-plan/copy'}）")
+        if args.scene:
+            db.set_setting(connection, "buyershow_text_provider", args.scene)
+        if args.copy:
+            db.set_setting(connection, "buyershow_copy_provider", args.copy)
+        print(f"场景：{buyershow.text_provider_of(connection)}")
+        print(f"文案：{buyershow.copy_provider_of(connection)}")
 
 
 if __name__ == "__main__":

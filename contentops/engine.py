@@ -16,13 +16,29 @@ from uuid import uuid4
 
 import workflow as flow
 
-from . import buyershow, channels, const, db, dedupe, media, rules, specs, submissions, variants
+from . import buyershow, channels, const, copy_guard, db, dedupe, media, rules, specs, submissions, variants
 
 LOGGER = logging.getLogger("contentops.engine")
 WAKE = threading.Event()
 ENGINE_LOCK = threading.Lock()
 RPA_HEARTBEAT = {"at": 0.0, "client": "", "version": ""}
 MAX_TASK_IMAGES = 4
+MAIN_VIDEO_REVIEW_DELAYS = (3, 5, 10, 20, 30, 45)
+# 主图视频「等千牛审核」是否自动定时重试。
+# 关掉的理由（2026-12-12 用户确认）：每轮重试都会让执行端自动开标签页去查审核，
+# 浏览器会持续自己加载；而且没审过的素材本来就勾不动，自动跑意义不大。
+# 关掉后上传完若没过审就停在「待挂载」，过审后由人工点一次发布（2 小时内不会重传）。
+MAIN_VIDEO_AUTO_REVIEW_RETRY = False
+# 「视频发布」通道包含的动作；其余动作都归「生图」通道。
+# 两条通道可以并行，同一条通道内串行（同一商品的视频同时改会互相冲掉）。
+# 「视频发布」各坑位通道：不同坑位可以并行（2026-12-12），但同一商品必须互斥
+# （同一商品的两个坑位同时开页会互相干扰，主图视频位的 save 是全量覆盖）。
+LANE_ACTIONS = {
+    "main": ("attach_basic_video", "reference_material", "itemvideo_sync"),
+    "soutui": ("soutui_video",),
+    "guanghe": ("content_publish",),
+}
+VIDEO_LANE_ACTIONS = tuple(action for group in LANE_ACTIONS.values() for action in group)
 
 
 # ------------------------------------------------------------------ 基础工具
@@ -616,24 +632,51 @@ def rpa_info():
     }
 
 
-def claim_rpa(connection, client="extension", shop_id=None):
+def claim_rpa(connection, client="extension", shop_id=None, lane=None, exclude_products=()):
     rpa_heartbeat(client)
     # 被中断的任务不要马上重新派：执行端可能还卡在里面，重复派只会反复卡死。
     stale = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat(timespec="seconds")
+    stamp = db.now()
     connection.execute(
         "UPDATE rpa_queue SET status='queued', claimed_by='', claimed_at=NULL, updated_at=? "
-        "WHERE status='claimed' AND claimed_at<?", (db.now(), stale))
+        "WHERE status='claimed' AND claimed_at<?", (stamp, stale))
+    # 业务分道（2026-12-12）：
+    #   lane=image  生图类（其余动作都算）
+    #   lane=video  所有视频发布动作（兼容旧的单通道调用）
+    #   lane=main / soutui / guanghe  按坑位细分，互不阻塞
+    # exclude_products：同一商品在别的通道正在跑时先不派，避免两个坑位同时开同一商品页。
+    lane_sql = ""
+    lane_args = []
+    if lane in LANE_ACTIONS:
+        actions = LANE_ACTIONS[lane]
+        lane_sql = f" AND action IN ({','.join('?' * len(actions))})"
+        lane_args = list(actions)
+    elif lane == "video":
+        lane_sql = f" AND action IN ({','.join('?' * len(VIDEO_LANE_ACTIONS))})"
+        lane_args = list(VIDEO_LANE_ACTIONS)
+    elif lane == "image":
+        lane_sql = f" AND action NOT IN ({','.join('?' * len(VIDEO_LANE_ACTIONS))})"
+        lane_args = list(VIDEO_LANE_ACTIONS)
+    excl_sql = ""
+    excl_args = []
+    products = [str(item) for item in (exclude_products or []) if str(item).strip()][:20]
+    if products:
+        excl_sql = (" AND COALESCE(json_extract(payload, '$.product_id'), '') NOT IN ("
+                    + ",".join("?" * len(products)) + ")")
+        excl_args = products
     row = connection.execute(
         # 任务的默认店铺是 local（中台没指定店铺时），任何执行端都能领，否则这些任务会一直排队
-        "SELECT * FROM rpa_queue WHERE status='queued'"
+        "SELECT * FROM rpa_queue WHERE (status='queued' OR (status='waiting_review'"
+        " AND action='attach_basic_video' AND json_extract(payload, '$.next_review_at')<=?))"
         " AND (? IS NULL OR shop_id=? OR shop_id=? OR shop_id='')"
+        + lane_sql + excl_sql +
         " ORDER BY created_at LIMIT 1",
-        (shop_id, shop_id, const.DEFAULT_SHOP)).fetchone()
+        (stamp, shop_id, shop_id, const.DEFAULT_SHOP, *lane_args, *excl_args)).fetchone()
     if row is None:
         return None
     claimed = connection.execute(
-        "UPDATE rpa_queue SET status='claimed', claimed_by=?, claimed_at=?, updated_at=? WHERE rpa_id=? AND status='queued'",
-        (client, db.now(), db.now(), row["rpa_id"])).rowcount
+        "UPDATE rpa_queue SET status='claimed', claimed_by=?, claimed_at=?, updated_at=? WHERE rpa_id=? AND status=?",
+        (client, stamp, stamp, row["rpa_id"], row["status"])).rowcount
     if claimed != 1:
         return None
     item = dict(row)
@@ -741,6 +784,39 @@ def guanghe_topic(connection) -> str:
     return str(value if value is not None else DEFAULT_GUANGHE_TOPIC).strip()[:40]
 
 
+def copy_block(connection, shop_id, product_id, title="", body="", topics=()):
+    """发布前的面料检查（2026-12-15）：返回拦截原因，空串 = 放行。
+
+    文案里出现商品标题没有的面料词、或商品是「仿××」而文案漏了「仿」→ 拦下不发。
+    只拦真发布；「只填不发」的自检不拦。检查本身出错时放行并记日志（不能因为检查坏了全线停发）。
+    """
+    try:
+        reason = copy_guard.check_post(connection, product_id, shop_id, title, body, topics)
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("面料检查出错，放行：%s", exc)
+        return ""
+    if reason:
+        db.log(connection, shop_id or "", "rpa", "文案面料检查", "已拦下",
+               detail=f"商品 {product_id}｜{reason}"[:300])
+    return reason
+
+
+def _post_copy_block(connection, post, shop_id="", *, include_topics=True):
+    topics = []
+    if include_topics:
+        try:
+            topics = json.loads(post["topics"] or "[]")
+        except (TypeError, ValueError):
+            pass
+    return copy_block(connection, shop_id, str(post["product_id"]), str(post["title"] or ""),
+                      str(post["body"] or ""), topics)
+
+
+def _run_shop(connection, run_id):
+    run = connection.execute("SELECT shop_id FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
+    return str(dict(run)["shop_id"]) if run is not None else ""
+
+
 def enqueue_content_publish(connection, task_id, do_submit=False, declaration="含AI生成内容",
                             form="image", image_path=""):
     """内容中心发布：让扩展填充光合发布页（图片/正文/话题/商品/创作者声明）。
@@ -754,6 +830,11 @@ def enqueue_content_publish(connection, task_id, do_submit=False, declaration="�
         tags = json.loads(task["tags"] or "[]")
     except (TypeError, ValueError):
         tags = []
+    if do_submit:
+        blocked = copy_block(connection, task["shop_id"], task["product_id"], task["title"] or "",
+                             task["caption"] or "", tags)
+        if blocked:
+            return None, blocked
     payload = {
         "module": "content",
         "shop_id": task["shop_id"],
@@ -949,7 +1030,8 @@ def enqueue_basic_video_chain(connection, shop_id, product_id, video_path, task_
 
 def enqueue_attach_basic_video(connection, shop_id, product_id, video_path, task_id="", video_name="",
                                skip_upload=False, search_key="", pick_any=False, force=False,
-                               inspect_only=False):
+                               inspect_only=False, resume_uploaded=False, upload_title="", upload_covers=(),
+                               upload_card_key="", manual_capture=False, protocol_direct=False):
     """主图视频 · 第二段：素材中心「视频」格 → 视频上传 → 在弹层里勾选成片 → 确认上传。
 
     这条弹层（视频选择）就是商品位的选片口，比「先传我的素材库再采纳」少一大圈。
@@ -959,8 +1041,16 @@ def enqueue_attach_basic_video(connection, shop_id, product_id, video_path, task
                "video_path": str(video_path)}
     if video_name:
         payload["video_name"] = str(video_name)[:60]
-    if skip_upload:
+    if skip_upload or resume_uploaded:
         payload["skip_upload"] = True
+    if resume_uploaded:
+        payload["resume_uploaded"] = True
+        if upload_title:
+            payload["upload_title"] = str(upload_title)[:80]
+        if upload_covers:
+            payload["upload_covers"] = [str(cover)[:400] for cover in upload_covers[:4]]
+        if upload_card_key:
+            payload["upload_card_key"] = str(upload_card_key)[:400]
     if search_key:
         payload["search_key"] = str(search_key)[:60]
     if pick_any:
@@ -969,6 +1059,10 @@ def enqueue_attach_basic_video(connection, shop_id, product_id, video_path, task
         payload["force"] = True
     if inspect_only:
         payload["inspect_only"] = True
+    if manual_capture:
+        payload["manual_capture"] = True
+    if protocol_direct:
+        payload["protocol_direct"] = True
     rpa_id = uuid4().hex
     connection.execute(
         "INSERT INTO rpa_queue VALUES (?, ?, ?, 'attach_basic_video', ?, 'queued', NULL, '', '{}', ?, ?)",
@@ -1004,7 +1098,9 @@ def finish_buyershow_page_diag(connection, row, result):
 
 def enqueue_buyershow_publish(connection, shop_id, product_id, keyword, title, body,
                              topics=(), count=4, dry_run=False):
-    """买家秀：种草发布页填表（dry_run 只填不发）。"""
+    """买家秀：种草发布页填表（dry_run 只填不发）。面料检查不过返回 None。"""
+    if not dry_run and copy_block(connection, shop_id, product_id, title, body, topics):
+        return None
     payload = {"module": "content", "shop_id": shop_id, "product_id": str(product_id),
                "keyword": str(keyword), "title": str(title)[:30], "body": str(body)[:1000],
                "topics": [str(value) for value in (topics or [])][:10],
@@ -1046,15 +1142,63 @@ def enqueue_buyershow_space_upload(connection, shop_id, keyword, urls, names):
     return rpa_id
 
 
-def soutui_upload_keyword(run_id, product_id, idx):
+def soutui_upload_keyword(run_id, product_id, idx, revision=""):
     """本地上传用的唯一文件名前缀（图片空间按文件名搜图时，靠它把刚传的几张认回来）。"""
+    if revision:
+        return f"搜推{revision}"
     tail = re.sub(r"[^0-9a-zA-Z]", "", str(run_id or "").split("-")[-1])[:6] or "run"
     pid = re.sub(r"[^0-9]", "", str(product_id or ""))[-4:] or "0000"
     return f"搜推{tail}{pid}p{int(idx)}"
 
 
+# 图片空间（光合/搜推共用的 sucai-selector-ng 素材库）的体积硬约束，
+# 摘自 2026-12-04 的 RPA 回执弹层原文：
+#   「图片要求：最小宽度720；文件大小不低于200KB；文件大小不超过20MB」
+# 低于 200KB 的图在选图器里会直接显示「文件大小不符合要求」且不可勾选 ——
+# 尺寸达标不代表能选，这是之前"4 张里禁 2 张"的真正原因。
+UPLOAD_MIN_BYTES = 200 * 1024
+UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+
+
+def _add_grain(image, sigma):
+    """给图叠一层极轻微的均匀噪点（用于把"怎么压都小"的纯色/白底图抬到体积下限）。
+
+    effect_noise 给的是均值 128 的灰度噪声，相加后减 128 归零偏移，
+    只增加高频细节→JPEG 体积上去，但肉眼几乎看不出颗粒（sigma=3 时标准差约 2.8）。
+    """
+    from PIL import Image, ImageChops
+
+    noise = Image.effect_noise(image.size, float(sigma)).convert("RGB")
+    return ImageChops.add(image, noise, scale=1.0, offset=-128)
+
+
+# ---------------------------------------------------------------------------
+# 混实拍图（即梦图 + 平台商品主图混发）2026-12-15 试过一版，**当天撤回**（用户决定不混实拍）。
+# 撤回时删掉了：real_photos_for_mix / ratio_value / image_ratio_of / REAL_MIX_RATIO_TOLERANCE，
+# enqueue_soutui_image 与 enqueue_buyershow_guanghe 的 mix_real 参数、payload.mix_note、
+# api 里的 /api/buyershow/{soutui-image,guanghe} 的 mix_real、前端「混实拍图」下拉。
+# 要再启用就看 docs/混实拍图-调试-2026-12-15.md，那里记了当时怎么挑图（只混和画幅同比例的
+# 平台实拍图、按 image_clean.noise_score 去促销贴图、追加在最后、混了就整套本地上传）。
+def compress_enabled(connection):
+    """上传前要不要压图（buyershow_compress，默认 1）。
+
+    坑：设置项存的是 JSON，`0` 读出来是整数 0，`x or "1"` 会把它当「没配」退回 1，
+    于是「设 0 关闭压图」永远关不掉（2026-12-15 验 mix_real 时才发现）。
+    这里显式判 None，数字 0 / 字符串 "0" / false / off 都算关闭。
+    """
+    value = db.get_setting(connection, "buyershow_compress", "1")
+    return str("1" if value is None else value).strip().lower() not in ("0", "false", "off")
+
+
 def compress_for_upload(paths, tag, *, max_side=1440, quality=88, name_prefix=""):
-    """把要上传的图压成 JPEG（光合只要 ≥720×720、≤20MB）。
+    """把要上传的图压成 JPEG，并满足**图片空间的体积上下限**。
+
+    平台弹层原话（2026-12-04 从 RPA 回执里抓到的）：
+        「图片要求：最小宽度720；文件大小不低于200KB；文件大小不超过20MB」
+    也就是说尺寸达标不等于能选——**低于 200KB 会被判「文件大小不符合要求」**，
+    而我们 q88 压出来的图常在 190~205KB 之间抖动，于是同一篇 4 张里有的能选有的不能。
+    这里改成：先按目标质量压，再按体积兜底（不够就提质量，超了就降质量），
+    实在提不上去就退回原图（原图通常 600KB~5MB，肯定达标）。
 
     原图仍留在 data/output 里；这里生成的是上传用的临时副本。
     name_prefix 给了就用「<前缀>-<序号>.jpg」命名（搜推本地上传要靠文件名回搜，普通 01.jpg 认不出来）。
@@ -1068,9 +1212,12 @@ def compress_for_upload(paths, tag, *, max_side=1440, quality=88, name_prefix=""
     out_dir.mkdir(parents=True, exist_ok=True)
     compressed = []
     before = after = 0
+    adjusted = 0          # 为凑体积上下限而返工过的张数（按张计，不按次数）
     for index, path in enumerate(paths, 1):
         source = Path(path)
         name = f"{name_prefix}-{index}.jpg" if name_prefix else f"{index:02d}.jpg"
+        target = out_dir / name
+        touched = False
         try:
             before += source.stat().st_size
             with Image.open(source) as image:
@@ -1080,16 +1227,60 @@ def compress_for_upload(paths, tag, *, max_side=1440, quality=88, name_prefix=""
                 if scale < 1.0:
                     image = image.resize((max(1, int(width * scale)), max(1, int(height * scale))),
                                          Image.LANCZOS)
-                target = out_dir / name
                 image.save(target, "JPEG", quality=quality, optimize=True, progressive=True)
+                size = target.stat().st_size
+                # ① 低于 200KB 下限：逐档提质量，最大到 100
+                if size < UPLOAD_MIN_BYTES:
+                    for candidate_quality in (92, 95, 98, 100):
+                        if candidate_quality <= quality:
+                            continue
+                        image.save(target, "JPEG", quality=candidate_quality,
+                                   optimize=True, progressive=True)
+                        touched = True
+                        size = target.stat().st_size
+                        if size >= UPLOAD_MIN_BYTES:
+                            break
+                # ② 还是不够（纯色/白底这类"怎么压都小"）：先加极轻微噪点抬体积，
+                #    这样尺寸还能保持原样（sigma=3 就能把纯色图从 9KB 抬到 300KB+，肉眼看不出来）
+                for sigma in (3, 5, 8, 12):
+                    if size >= UPLOAD_MIN_BYTES:
+                        break
+                    image = _add_grain(image, sigma)
+                    image.save(target, "JPEG", quality=max(92, quality),
+                               optimize=True, progressive=True)
+                    touched = True
+                    size = target.stat().st_size
+                # ③ 噪点也不够（极其极端的平图）：边长再放大 25%，最多两轮
+                tries = 0
+                while size < UPLOAD_MIN_BYTES and tries < 2:
+                    tries += 1
+                    wide, high = image.size
+                    image = image.resize((max(1, int(wide * 1.25)), max(1, int(high * 1.25))),
+                                         Image.LANCZOS)
+                    image.save(target, "JPEG", quality=95, optimize=True, progressive=True)
+                    touched = True
+                    size = target.stat().st_size
+                # ④ 超过 20MB 上限：逐档降质量
+                while size > UPLOAD_MAX_BYTES and quality > 40:
+                    quality -= 10
+                    image.save(target, "JPEG", quality=quality, optimize=True, progressive=True)
+                    touched = True
+                    size = target.stat().st_size
             after += target.stat().st_size
+            if target.stat().st_size < UPLOAD_MIN_BYTES and source.stat().st_size >= UPLOAD_MIN_BYTES:
+                # 实在抬不上去（极端平图）就把原图顶上：原图通常 600KB~5MB，肯定达标
+                size_before = target.stat().st_size
+                shutil.copyfile(source, target)
+                after = after - size_before + target.stat().st_size
+                touched = True
+            if touched:
+                adjusted += 1
             compressed.append(str(target))
         except Exception:  # noqa: BLE001
             # 单张压失败就用原图，不让整篇发布卡住；但文件名要保住前缀，否则上传后搜不回来
             fallback = source
             if name_prefix:
                 try:
-                    target = out_dir / name
                     shutil.copyfile(source, target)
                     fallback = target
                 except OSError:
@@ -1101,8 +1292,14 @@ def compress_for_upload(paths, tag, *, max_side=1440, quality=88, name_prefix=""
                 pass
     if before <= 0 or after <= 0:
         return list(paths), "压缩前后体积读不到，按原图上传"
-    return compressed, (f"{before / 1048576:.1f}MB → {after / 1048576:.1f}MB"
-                        f"（{100 - after * 100 // max(before, 1)}% 省下，最长边 {max_side}px / q{quality}）")
+    saved = 100 - after * 100 // max(before, 1)
+    change = f"{saved}% 省下" if saved >= 0 else f"体积上调 {-saved}%（为满足平台下限）"
+    note = (f"{before / 1048576:.1f}MB → {after / 1048576:.1f}MB"
+            f"（{change}，最长边 {max_side}px / q{quality}，"
+            f"体积区间 {UPLOAD_MIN_BYTES // 1024}KB~{UPLOAD_MAX_BYTES // 1048576}MB")
+    if adjusted:
+        note += f"，{adjusted} 张为凑体积上下限返工过"
+    return compressed, note + "）"
 
 
 def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True, link_product_id="",
@@ -1117,22 +1314,28 @@ def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True,
         (run_id, str(product_id), int(idx))).fetchone()
     if post is None:
         return None, "没有这一篇"
+    if not dry_run:
+        blocked = _post_copy_block(connection, post, _run_shop(connection, run_id))
+        if blocked:
+            return None, blocked
+    if post["regen_plan"]:
+        return None, "这篇正在补图或补图未完成，请先完成补图"
     try:
         image_keys = json.loads(post["image_keys"] or "[]")
         topics = json.loads(post["topics"] or "[]")
     except (TypeError, ValueError):
         return None, "图片或话题不是合法 JSON"
     root = Path(db.DATA).resolve().parent
-    all_paths = []
-    for key in image_keys:
+    all_paths = {}
+    for index, key in enumerate(image_keys):
         text = str(key or "")
         if text.startswith("local:"):
             target = (root / text.split(":", 1)[1]).resolve()
             if target.is_file():
-                all_paths.append(str(target))
+                all_paths[index] = str(target)
     if not all_paths:
         return None, "本地一张图都没有，先确认出图是否落盘"
-    chosen = list(range(len(all_paths)))
+    chosen = list(all_paths)
     if picks is not None:
         wanted = []
         for value in picks if isinstance(picks, (list, tuple, set)) else [picks]:
@@ -1140,7 +1343,7 @@ def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True,
                 number = int(value)
             except (TypeError, ValueError):
                 continue
-            if 0 <= number < len(all_paths) and number not in wanted:
+            if number in all_paths and number not in wanted:
                 wanted.append(number)
         if not wanted:
             return None, "勾选的图片下标都无效"
@@ -1149,18 +1352,22 @@ def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True,
     # 上传文件名带唯一关键词：光合发布时也会把图传进「图片空间」（同一个 sucai-selector-ng 素材库），
     # 名字里没有关键词的话，搜推那一步就认不出这些图，只好再传一遍（2026-12-03 就是这么重复传的）。
     # 现在光合这边就用同一套关键词命名并写回 space_keyword，搜推可以直接按名字搜回来、零上传。
-    kanban_keyword = (str(post["space_keyword"] or "").strip()
-                      or soutui_upload_keyword(run_id, product_id, idx))
+    full_set = chosen == list(range(len(image_keys)))
+    kanban_keyword = soutui_upload_keyword(run_id, product_id, idx, post["image_revision"])
+    if full_set:
+        kanban_keyword = str(post["space_keyword"] or "").strip() or kanban_keyword
+    else:
+        kanban_keyword += "s" + "".join(str(index + 1) for index in chosen)
     # 上传前压图：原图 4×5MB 传 20~40 秒，压完 300~500KB/张、3~5 秒
     compress_note = "未压缩"
-    if str(db.get_setting(connection, "buyershow_compress", "1") or "1").strip() not in ("0", "false", "off"):
+    if compress_enabled(connection):
         max_side = int(db.get_setting(connection, "buyershow_compress_side", 1440) or 1440)
         quality = int(db.get_setting(connection, "buyershow_compress_quality", 88) or 88)
         image_paths, compress_note = compress_for_upload(
             image_paths, f"{run_id}-{product_id}-p{idx}",
             max_side=max(720, min(4096, max_side)), quality=max(60, min(95, quality)),
             name_prefix=kanban_keyword)
-    if not str(post["space_keyword"] or "").strip():
+    if full_set and not str(post["space_keyword"] or "").strip():
         connection.execute(
             "UPDATE buyershow_posts SET space_keyword=?, updated_at=?"
             " WHERE run_id=? AND product_id=? AND idx=?",
@@ -1220,6 +1427,10 @@ def enqueue_buyershow_guanghe_video(connection, run_id, product_id, idx, dry_run
         (run_id, str(product_id), int(idx))).fetchone()
     if post is None:
         return None, "没有这一篇"
+    if not dry_run:
+        blocked = _post_copy_block(connection, post, _run_shop(connection, run_id))
+        if blocked:
+            return None, blocked
     video_key = str(post["video_key"] or "")
     if not video_key.startswith("local:"):
         return None, "这一篇还没生成视频"
@@ -1280,7 +1491,8 @@ def enqueue_buyershow_guanghe_video(connection, run_id, product_id, idx, dry_run
     return rpa_id, ""
 
 
-def enqueue_buyershow_main_video(connection, run_id, product_id, idx):
+def enqueue_buyershow_main_video(connection, run_id, product_id, idx, resume_uploaded=False,
+                                 upload_title="", upload_covers=(), upload_card_key=""):
     """买家秀的视频 → 千牛素材中心「主图视频位」（复用 attach_basic_video）。"""
     post = connection.execute(
         "SELECT * FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
@@ -1298,7 +1510,9 @@ def enqueue_buyershow_main_video(connection, run_id, product_id, idx):
     shop_id = str(dict(run)["shop_id"]) if run is not None else ""
     video_name = f"{product_id}-{idx}-{video_path.stem}"[:40]
     rpa_id = enqueue_attach_basic_video(connection, shop_id, str(product_id), str(video_path),
-                                        task_id="", video_name=video_name)
+                                        task_id="", video_name=video_name, resume_uploaded=resume_uploaded,
+                                        upload_title=upload_title, upload_covers=upload_covers,
+                                        upload_card_key=upload_card_key)
     connection.execute(
         "UPDATE buyershow_posts SET publish='main_video_queued', error='', updated_at=?"
         " WHERE run_id=? AND product_id=? AND idx=?", (db.now(), run_id, str(product_id), int(idx)))
@@ -1432,21 +1646,28 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
         (run_id, str(product_id), int(idx))).fetchone()
     if post is None:
         return None, "没有这一篇"
+    if not dry_run:
+        blocked = _post_copy_block(connection, post, _run_shop(connection, run_id), include_topics=False)
+        if blocked:
+            return None, blocked
+    if post["regen_plan"]:
+        return None, "这篇正在补图或补图未完成，请先完成补图"
     try:
         image_keys = json.loads(post["image_keys"] or "[]")
     except (TypeError, ValueError):
         return None, "图片不是合法 JSON"
     root = Path(db.DATA).resolve().parent
-    all_paths = []
-    for key in image_keys:
+    # 保留图墙原始下标，缺文件、只勾部分和压缩改名都不应改变原图号。
+    all_paths = {}
+    for index, key in enumerate(image_keys):
         text = str(key or "")
         if text.startswith("local:"):
             target = (root / text.split(":", 1)[1]).resolve()
             if target.is_file():
-                all_paths.append(str(target))
+                all_paths[index] = str(target)
     if not all_paths:
         return None, "本地一张图都没有，先确认出图是否落盘"
-    chosen = list(range(len(all_paths)))
+    chosen = list(all_paths)
     if picks is not None:
         wanted = []
         for value in picks if isinstance(picks, (list, tuple, set)) else [picks]:
@@ -1454,18 +1675,26 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
                 number = int(value)
             except (TypeError, ValueError):
                 continue
-            if 0 <= number < len(all_paths) and number not in wanted:
+            if number in all_paths and number not in wanted:
                 wanted.append(number)
         if not wanted:
             return None, "勾选的图片下标都无效"
         chosen = sorted(wanted)
     image_paths = [all_paths[index] for index in chosen]
+    if not dry_run and len(image_paths) < 3:
+        return None, "搜推发布至少需要 3 张图，请先补图或调整勾选"
     space_keyword = str(post["space_keyword"] or "").strip()
     # 图片空间里没有这批图（没走过光合上传）→ 只能本地上传；
     # 本地文件名带唯一前缀，传完在弹层里按文件名搜回来，勾选不会勾到别人的图
-    local_keyword = "" if space_keyword else soutui_upload_keyword(run_id, product_id, idx)
+    keyword = soutui_upload_keyword(run_id, product_id, idx, post["image_revision"])
+    local_keyword = "" if space_keyword else keyword
+    # 子集压缩后会从 1 重新编号，不能按整套的关键词复用图片空间中的旧文件。
+    if chosen != list(range(len(image_keys))):
+        space_keyword = ""
+        local_keyword = keyword + "s" + "".join(
+            str(index + 1) for index in chosen)
     compress_note = "未压缩"
-    if str(db.get_setting(connection, "buyershow_compress", "1") or "1").strip() not in ("0", "false", "off"):
+    if compress_enabled(connection):
         max_side = int(db.get_setting(connection, "buyershow_compress_side", 1440) or 1440)
         quality = int(db.get_setting(connection, "buyershow_compress_quality", 88) or 88)
         image_paths, compress_note = compress_for_upload(
@@ -1481,6 +1710,7 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
     link_id = str(link_product_id or product_id)
     payload = {"module": "content", "shop_id": shop_id, "product_id": link_id,
                "form": "image", "image_paths": image_paths, "compress_note": compress_note,
+               "image_numbers": [index + 1 for index in chosen],
                # 图片空间里这批图的关键词（光合上传时打的），有它就能直接在素材库搜出来，不用重传
                "space_keyword": space_keyword,
                # 没有关键词时的本地上传文件名前缀（弹层里按它搜回来）
@@ -1517,6 +1747,10 @@ def enqueue_soutui_video_post(connection, run_id, product_id, idx, dry_run=False
         (run_id, str(product_id), int(idx))).fetchone()
     if post is None:
         return None, "没有这一篇"
+    if not dry_run:
+        blocked = _post_copy_block(connection, post, _run_shop(connection, run_id), include_topics=False)
+        if blocked:
+            return None, blocked
     video_key = str(post["video_key"] or "")
     if not video_key.startswith("local:"):
         return None, "这一篇还没生成视频"
@@ -1531,12 +1765,63 @@ def enqueue_soutui_video_post(connection, run_id, product_id, idx, dry_run=False
                                  title=str(post["title"] or "")[:20],
                                  caption=str(post["body"] or "")[:1000],
                                  confirm=not bool(dry_run))
+    return rpa_id, (None if rpa_id else "文案面料检查没过，已拦下")
+
+
+def enqueue_guanghe_video_file(connection, shop_id, product_id, video_path, cover_path="",
+                               title="", caption="", topics=(), dry_run=False,
+                               link_product_id=""):
+    """本地视频直接发光合「发视频」（不依赖买家秀批次）。
+
+    与 `enqueue_buyershow_guanghe_video` 的区别：视频、封面、文案都由调用方给，
+    不去 buyershow_posts 里取 —— 视频仓库导入的本地视频走这条。
+    """
+    source = Path(str(video_path or ""))
+    if not source.is_file():
+        return None, f"视频文件不存在：{source.name}"
+    if not dry_run:
+        blocked = copy_block(connection, shop_id, product_id, title, caption, topics)
+        if blocked:
+            return None, blocked
+    cover = str(cover_path or "")
+    if cover and not Path(cover).is_file():
+        cover = ""
+    link_id = str(link_product_id or product_id)
+    payload = {
+        "module": "content",
+        "shop_id": shop_id,
+        "task_id": "",
+        "product_id": link_id,
+        "do_submit": not bool(dry_run),
+        "declaration": "含AI生成内容",
+        "form": "video",
+        "topic": guanghe_topic(connection),
+        "video_path": str(source),
+        "cover_path": cover,
+        "link_product_id": link_id,
+        "buyershow": {"run_id": "", "product_id": str(product_id), "idx": 0,
+                      "link_product_id": link_id, "kind": "video", "source": "local_import"},
+        "task": {"title": str(title or "")[:30], "caption": str(caption or "")[:1000],
+                 "tags": [str(item) for item in (topics or [])][:10], "product_id": link_id},
+    }
+    rpa_id = uuid4().hex
+    connection.execute(
+        "INSERT INTO rpa_queue VALUES (?, '', ?, 'content_publish', ?, 'queued', NULL, '',"
+        " '{}', ?, ?)",
+        (rpa_id, shop_id, json.dumps(payload, ensure_ascii=False), db.now(), db.now()))
+    db.log(connection, shop_id, "rpa", "光合 · 发视频（本地导入）",
+           "排队", detail=f"商品 {product_id}｜{source.name}｜{'提交' if not dry_run else '只填不发'}")
     return rpa_id, None
 
 
 def enqueue_soutui_video(connection, shop_id, product_id, video_path, title="", caption="",
                         confirm=False):
-    """搜推素材 → 发视频：发布素材 ▾ → 发视频 → 抽屉上传视频 + 标题 + 描述 → 确认。"""
+    """搜推素材 → 发视频：发布素材 ▾ → 发视频 → 抽屉上传视频 + 标题 + 描述 → 确认。
+
+    只返回 rpa_id；要真提交（confirm）而文案面料检查不过时返回 None（原因见 copy_block / 日志）。
+    """
+    if confirm and copy_block(connection, shop_id, product_id, title, caption):
+        return None
     payload = {"module": "content", "shop_id": shop_id, "product_id": str(product_id),
                "video_path": str(video_path or ""), "title": str(title or "")[:20],
                "caption": str(caption or "")[:1000], "confirm": bool(confirm),
@@ -1562,6 +1847,7 @@ def finish_soutui_video(connection, row, result):
     except ValueError:
         payload = {}
     ref = payload.get("buyershow") or {}
+    auto_status = ""
     if ref.get("run_id"):
         submitted = bool(((result or {}).get("facts") or {}).get("submitted"))
         confirm = bool(payload.get("confirm"))
@@ -1574,11 +1860,13 @@ def finish_soutui_video(connection, row, result):
                 status = "published" if (state == "ok" and submitted) else "failed"
         else:
             status = "selfcheck"
+        detail = buyershow.soutui_detail(status, payload, result or {})
         connection.execute(
-            "UPDATE buyershow_posts SET soutui_status=?, soutui_at=?, updated_at=?"
+            "UPDATE buyershow_posts SET soutui_status=?, soutui_at=?, updated_at=?, soutui_detail=?"
             " WHERE run_id=? AND product_id=? AND idx=?",
-            (status, db.now(), db.now(), ref["run_id"], str(ref.get("product_id") or ""),
+            (status, db.now(), db.now(), detail, ref["run_id"], str(ref.get("product_id") or ""),
              int(ref.get("idx") or 0)))
+        auto_status = status
     label = ("搜推素材 · 发图文" if str(row.get("action") or "") == "soutui_image"
              else "搜推素材 · 坑位探测" if str(row.get("action") or "") == "soutui_slots"
              else "搜推素材 · 发视频")
@@ -1586,6 +1874,20 @@ def finish_soutui_video(connection, row, result):
                        ("done" if state in ("ok", "needs_review") else "failed",
                         json.dumps(_trim_result(result), ensure_ascii=False)[:60000], db.now(),
                         row["rpa_id"]))
+    # 搜推图文被打回 / 失败 → 自动处理（去掉劣质图重发、重出坏图、原样重发一次）
+    if str(row.get("action") or "") == "soutui_image" and auto_status:
+        try:
+            done = buyershow.soutui_auto_after(connection, payload, result or {}, auto_status)
+            if done and done != "done":
+                post = connection.execute(
+                    "SELECT auto_fix FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?",
+                    (ref["run_id"], str(ref.get("product_id") or ""), int(ref.get("idx") or 0))).fetchone()
+                note = json.loads((post["auto_fix"] if post else "") or "{}").get("note", "")
+                db.log(connection, row["shop_id"], "rpa", "搜推素材 · 自动处理",
+                       {"drop": "去掉劣质图重发", "regen": "重新生图", "retry": "失败重发"}.get(done, "需人工"),
+                       detail=f"{ref.get('product_id')} 第 {ref.get('idx')} 篇｜{note}"[:300])
+        except Exception:  # noqa: BLE001 - 自动处理出错不能影响回执落库
+            LOGGER.error("搜推自动处理异常\n%s", traceback.format_exc())
     db.log(connection, row["shop_id"], "rpa", label,
            "成功" if state == "ok" else ("需人工核对" if state == "needs_review" else "失败"),
            detail=str((result or {}).get("message") or "")[:300])
@@ -2072,6 +2374,86 @@ def finish_probe(connection, row, result):
     return True, "探测完成，证据已写入第 1、3 项"
 
 
+def _finish_main_video(connection, row, result):
+    payload = json.loads(row["payload"] or "{}")
+    review_attempt = payload.get("review_poll_attempt", 0)
+    if (row["status"] not in ("queued", "claimed") or
+            result.get("review_poll_attempt", 0) != review_attempt):
+        return True, "该次执行回执已处理"
+
+    state = str(result.get("state") or "failed")
+    stamp = db.now()
+    if state == "awaiting_review":
+        result = dict(result)
+        facts = result.get("facts")
+        facts = facts if isinstance(facts, dict) else {}
+        if (payload.get("inspect_only") or
+                not (result.get("upload_ui_confirmed") is True or facts.get("upload_ui_confirmed") is True
+                     or payload.get("resume_uploaded") is True)):
+            state = "failed"
+            result.update(state=state, message="未确认视频上传成功，无法安排审核回查")
+        else:
+            # 审核回查只用已上传的素材。即使浏览器关闭或进程重启，下一次领取时也不会重传。
+            payload.update(resume_uploaded=True, skip_upload=True)
+            for key, limit in (("upload_title", 80), ("upload_card_key", 400)):
+                value = result.get(key) or facts.get(key)
+                if isinstance(value, str) and value:
+                    payload[key] = value[:limit]
+            covers = result.get("upload_covers") or facts.get("upload_covers")
+            if isinstance(covers, list) and covers:
+                payload["upload_covers"] = [cover[:400] for cover in covers[:4] if isinstance(cover, str)]
+            if not MAIN_VIDEO_AUTO_REVIEW_RETRY:
+                # 关掉自动回查：停在「待挂载」，不排下一次、不开标签页。
+                # 素材仍保留续传标记，2 小时内人工点发布不会重复上传。
+                state = "pending_attach"
+                result.update(state=state,
+                             message="素材还在千牛审核，过审后重新点一次发布即可挂载")
+                payload.pop("next_review_at", None)
+            elif review_attempt < len(MAIN_VIDEO_REVIEW_DELAYS):
+                due = datetime.fromisoformat(stamp) + timedelta(minutes=MAIN_VIDEO_REVIEW_DELAYS[review_attempt])
+                payload.update(next_review_at=due.isoformat(timespec="seconds"),
+                               review_poll_attempt=review_attempt + 1)
+            else:
+                state = "pending_attach"
+                result.update(state=state, message="已结束定时回查，待千牛视频可选后可补挂")
+                payload.pop("next_review_at", None)
+                # 定时回查用尽后不要让续传标记继续粘着：素材库副本可能已被清理/改名，
+                # 再按旧文件名找会永远找不到（2026-12-12 实测死循环），下次必须重传。
+                for stale_key in ("resume_uploaded", "skip_upload", "upload_title",
+                                  "upload_card_key", "upload_covers"):
+                    payload.pop(stale_key, None)
+
+    queue_status = {"awaiting_review": "waiting_review", "ok": "done",
+                    "needs_human_pick": "done", "pending_attach": "done"}.get(state, "failed")
+    message = str(result.get("message") or "")
+    receipt = json.dumps(_trim_result(result), ensure_ascii=False)
+    if len(receipt) > 60000:
+        facts = result.get("facts")
+        facts = facts if isinstance(facts, dict) else {}
+        summary = {key: facts[key] for key in ("submitted", "slot_full", "already_attached_exact",
+                   "already_attached", "slot", "upload_completed", "injected") if key in facts}
+        receipt = json.dumps({"state": state, "message": message[:1500],
+                              "error_type": result.get("error_type"), "facts": summary}, ensure_ascii=False)
+    updated = connection.execute(
+        "UPDATE rpa_queue SET status=?, result=?, payload=?, updated_at=?"
+        " WHERE rpa_id=? AND status=? AND claimed_at IS ? AND payload=?",
+        (queue_status, receipt, json.dumps(payload, ensure_ascii=False), stamp,
+         row["rpa_id"], row["status"], row["claimed_at"], row["payload"])).rowcount
+    if not updated:
+        return True, "该次执行回执已处理"
+    db.log(connection, row["shop_id"], "rpa", "主图视频 · 第二段（挂商品位）",
+           {"ok": "成功", "needs_human_pick": "等人工点选", "needs_review": "待核对",
+            "awaiting_review": "等待千牛审核", "review_rejected": "审核未通过",
+            "pending_attach": "待挂载"}.get(state, "失败"),
+           error_type=str(result.get("error_type") or ""), detail=message[:400])
+    if state == "needs_human_pick":
+        db.alert(connection, "warning", "attach_waiting_human",
+                 f"商品 {payload.get('product_id', '')} 的主图视频已列在弹层里，"
+                 f"请在浏览器里点一下卡片缩略图，扩展会自动确认上传",
+                 shop_id=row["shop_id"])
+    return state in ("ok", "pending_attach", "awaiting_review", "review_rejected"), message[:220]
+
+
 def finish_rpa(connection, rpa_id, result):
     row = connection.execute("SELECT * FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone()
     if row is None:
@@ -2111,24 +2493,7 @@ def finish_rpa(connection, rpa_id, result):
     if row["action"] == "materials_cleanup":
         return finish_materials_cleanup(connection, dict(row), result)
     if row["action"] == "attach_basic_video":
-        state = str((result or {}).get("state") or "failed")
-        # 回执要装下选片取证（search_log / list_log / 每次点法的读数），给到 60KB：
-        # 截断会长出半截 JSON，事后连 message 都读不出来。
-        connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
-                           ("done" if state in ("ok", "needs_human_pick") else "failed",
-                            json.dumps(_trim_result(result), ensure_ascii=False)[:60000], db.now(),
-                            row["rpa_id"]))
-        payload = json.loads(row["payload"] or "{}")
-        db.log(connection, row["shop_id"], "rpa", "主图视频 · 第二段（挂商品位）",
-               {"ok": "成功", "needs_human_pick": "等人工点选", "needs_review": "待核对"}.get(state, "失败"),
-               error_type=str((result or {}).get("error_type") or ""),
-               detail=str((result or {}).get("message") or "")[:400])
-        if state == "needs_human_pick":
-            db.alert(connection, "warning", "attach_waiting_human",
-                     f"商品 {payload.get('product_id', '')} 的主图视频已列在弹层里，"
-                     f"请在浏览器里点一下卡片缩略图，扩展会自动确认上传",
-                     shop_id=row["shop_id"])
-        return state == "ok", str((result or {}).get("message") or "")[:220]
+        return _finish_main_video(connection, row, result or {})
     if row["action"] == "probe_links":
         state = str((result or {}).get("state") or "failed")
         # 探针回执要能装下表格行/控件坐标，给到 120KB（截断会长出半截 JSON，读不出来）
@@ -2365,6 +2730,11 @@ def worker(stop_event=None):
                     busy = buyershow.tick(connection) or busy
                 except Exception:  # noqa: BLE001
                     LOGGER.error("买家秀流水线异常\n%s", traceback.format_exc())
+                try:
+                    # 搜推自动处理：重新生图出完的篇自动重发
+                    busy = buyershow.soutui_auto_tick(connection) or busy
+                except Exception:  # noqa: BLE001
+                    LOGGER.error("搜推自动重发异常\n%s", traceback.format_exc())
         except Exception:  # 单次故障不终止调度线程
             LOGGER.error("调度循环异常\n%s", traceback.format_exc())
             busy = False

@@ -69,6 +69,8 @@ export const ws = {
   cancelTask: (id) => api.post(`/api/tasks/${id}/cancel`, {}),
   publishTask: (id, body) => api.post(`/api/tasks/${id}/publish`, body || {}),
   materials: () => api.get("/api/materials"),
+  // 本地文件夹扫描（只读）：返回图片/视频清单，缩略图走 /api/materials/local/thumb
+  materialsScan: (body) => api.post("/api/materials/local/scan", body),
   outputs: () => api.get("/api/outputs"),
   publishes: () => api.get("/api/publishes"),
   channels: () => api.get("/api/channels"),
@@ -128,17 +130,36 @@ export const ws = {
   buyershowVideoPublish: (body) => api.post("/api/buyershow/video-publish", body),
   videos: () => api.get("/api/videos"),
   videosPublish: (body) => api.post("/api/videos/publish", body),
+  videosSyncGuanghe: (body) => api.post("/api/videos/sync-guanghe", body || {}),
+  videosSyncGuangheState: (rpaId, videoIds) => api.get(`/api/videos/sync-guanghe/state?rpa_id=${encodeURIComponent(rpaId)}&video_ids=${encodeURIComponent((videoIds || []).join(","))}`),
+  // 把本地一批视频登记进视频仓库（product_id 由前端从文件名解析后传入）
+  videosImport: (body) => api.post("/api/videos/local/import", body),
+  // 按文件名里的款号匹配商品 ID（读 style_mappings；一对多时只给候选，不自动填）
+  videosLocalMatch: (body) => api.post("/api/videos/local/match", body),
   buyershowGen: () => api.get("/api/buyershow/gen"),
   buyershowSetGen: (body) => api.post("/api/buyershow/gen", body),
   buyershowMark: (body) => api.post("/api/buyershow/mark", body),
+  buyershowRewriteCopy: (body) => api.post("/api/buyershow/rewrite-copy", body),
+  buyershowFind: (opts = {}) => api.get(`/api/buyershow/find?${new URLSearchParams({
+    kind: opts.kind || "soutui_failed", q: opts.q || "", days: String(opts.days || 0) })}`),
   buyershowTodo: () => api.get("/api/buyershow/todo"),
   buyershowProvider: () => api.get("/api/buyershow/provider"),
   buyershowSetProvider: (provider) => api.post("/api/buyershow/provider", { provider }),
   buyershowReverify: (body) => api.post("/api/buyershow/reverify", body),
   buyershowToken: () => api.post("/api/buyershow/token", {}),
+  // 生图实验台（新「买家秀」模块：只试参考图策略，不碰生图中心的生产链）
+  imageLabRefs: (productId, shop = "") =>
+    api.get(`/api/image-lab/refs?product_id=${encodeURIComponent(productId)}&shop=${encodeURIComponent(shop)}`),
+  imageLabStart: (body) => api.post("/api/image-lab/start", body),
+  imageLabRuns: (limit = 20) => api.get(`/api/image-lab/runs?limit=${limit}`),
+  imageLabRun: (runId) => api.get(`/api/image-lab/run/${encodeURIComponent(runId)}`),
+  imageLabStop: (body) => api.post("/api/image-lab/stop", body),
   // 登录 / 会话
   me: () => api.get("/api/me"),
   login: (body) => api.post("/api/login", body),
   logout: () => api.post("/api/logout", {}),
   changePassword: (body) => api.post("/api/password", body),
+  // 光合话题活动（发布时挂的官方话题）
+  guangheTopic: () => api.get("/api/guanghe/topic"),
+  setGuangheTopic: (body) => api.post("/api/guanghe/topic", body),
 };

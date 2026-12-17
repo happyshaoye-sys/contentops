@@ -13,14 +13,28 @@
 from __future__ import annotations
 
 import json
+import re
+import urllib.parse
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 from . import db
+from .localfiles import VIDEO_EXT
 
 TARGETS = ("main", "soutui", "guanghe")
 TARGET_LABEL = {"main": "主图视频位", "soutui": "搜推素材位", "guanghe": "光合视频"}
 TARGET_SUPPORTED = {"main": True, "soutui": True, "guanghe": True}
+RETRYABLE_TARGETS = {"idle", "failed", "cancelled", "checked", "unsupported",
+                     "available", "pending_attach"}
+MAIN_VIDEO_CAPACITY = 5
+# 「续传/补挂」只在最近一次上传后短时间内可信：素材库副本被清理或改名后，
+# 继续按文件名去找会永远找不到，于是每次都跳过上传、永远卡在等审核
+# （2026-12-12 实测：商品 1096514734143 五个空位，一次都没真正上传过）。
+MAIN_VIDEO_RESUME_HOURS = 2
+TARGET_ROWS = """SELECT t.*, q.status AS queue_status, q.result AS receipt, q.payload AS payload
+    FROM video_targets t LEFT JOIN rpa_queue q ON q.rpa_id=t.rpa_id"""
+PRODUCT_ID = re.compile(r"[0-9]{6,20}")
 
 
 def ensure_tables(connection):
@@ -40,12 +54,19 @@ def ensure_tables(connection):
         CREATE INDEX IF NOT EXISTS idx_video_assets_product ON video_assets (product_id);
     """)
     columns = {row["name"] for row in connection.execute("PRAGMA table_info(video_assets)")}
-    if "poster" not in columns:
-        connection.execute("ALTER TABLE video_assets ADD COLUMN poster TEXT DEFAULT ''")
+    for name, definition in (("poster", "TEXT DEFAULT ''"),
+                             # 本地导入的视频不属于买家秀批次，需要自己记店铺
+                             ("shop_id", "TEXT DEFAULT ''"),
+                             ("title", "TEXT DEFAULT ''"),
+                             ("caption", "TEXT DEFAULT ''"),
+                             ("topics", "TEXT DEFAULT '[]'")):
+        if name not in columns:
+            connection.execute(f"ALTER TABLE video_assets ADD COLUMN {name} {definition}")
 
 
 def register(connection, *, path, run_id="", product_id="", idx=0, archive_dir="",
-             source="jimeng", prompt="", note="", video_id="", poster=""):
+             source="jimeng", prompt="", note="", video_id="", poster="", shop_id="",
+             title="", caption="", topics=()):
     """登记一条视频（同一 path 只登记一次）。返回 video_id。"""
     ensure_tables(connection)
     text = str(path or "")
@@ -55,14 +76,22 @@ def register(connection, *, path, run_id="", product_id="", idx=0, archive_dir="
         if poster:
             connection.execute("UPDATE video_assets SET poster=? WHERE video_id=? AND poster=''",
                                (str(poster), str(existing["video_id"])))
+        if product_id:
+            connection.execute(
+                "UPDATE video_assets SET product_id=?, shop_id=COALESCE(NULLIF(shop_id,''), ?)"
+                " WHERE video_id=? AND COALESCE(product_id,'')=''",
+                (str(product_id), str(shop_id or ""), str(existing["video_id"])))
         return str(existing["video_id"])
     vid = video_id or f"vid-{uuid4().hex[:12]}"
     connection.execute(
         "INSERT INTO video_assets (video_id, run_id, product_id, idx, path, archive_dir,"
-        " source, prompt, note, poster, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " source, prompt, note, poster, created_at, shop_id, title, caption, topics)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (vid, str(run_id or ""), str(product_id or ""), int(idx or 0), text,
          str(archive_dir or ""), str(source or "jimeng"), str(prompt or "")[:500],
-         str(note or "")[:200], str(poster or ""), db.now()))
+         str(note or "")[:200], str(poster or ""), db.now(), str(shop_id or ""),
+         str(title or "")[:60], str(caption or "")[:1000],
+         json.dumps([str(item) for item in (topics or [])][:10], ensure_ascii=False)))
     for target in TARGETS:
         connection.execute(
             "INSERT OR IGNORE INTO video_targets (video_id, target, status, rpa_id, message,"
@@ -71,7 +100,6 @@ def register(connection, *, path, run_id="", product_id="", idx=0, archive_dir="
 
 
 def set_target(connection, video_id, target, status, rpa_id="", message=""):
-    ensure_tables(connection)
     connection.execute(
         "INSERT INTO video_targets (video_id, target, status, rpa_id, message, updated_at)"
         " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(video_id, target) DO UPDATE SET"
@@ -80,27 +108,153 @@ def set_target(connection, video_id, target, status, rpa_id="", message=""):
         (video_id, target, status, rpa_id or "", str(message or "")[:300], db.now()))
 
 
+def _json_object(value):
+    try:
+        parsed = json.loads(value or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _main_slot_outcome(facts, message):
+    if facts.get("slot_full") is True:
+        return "full", message or "主图视频位已满（5/5）"
+    if facts.get("already_attached_exact") is True or not facts.get("already_attached"):
+        return "done", message
+    # 旧版把有视频的商品一律跳过，从回执里的显示数量恢复可追加状态。
+    slot = facts.get("slot")
+    count = str(slot.get("cell_text") or "").strip() if isinstance(slot, dict) else ""
+    if re.fullmatch(r"[0-9]{1,2}", count):
+        occupied = int(count)
+        if occupied >= MAIN_VIDEO_CAPACITY:
+            return "full", f"主图视频位已满（已占 {occupied}/{MAIN_VIDEO_CAPACITY}）"
+        return "available", f"主图视频位已占 {occupied}/{MAIN_VIDEO_CAPACITY}，可再次提交追加"
+    return "available", "主图视频位已有视频，再次提交时会重新检查剩余空位"
+
+
+def _main_resume_evidence(row, filename):
+    receipt = _json_object(row["receipt"])
+    facts = receipt.get("facts")
+    facts = facts if isinstance(facts, dict) else {}
+    previous = _json_object(row["payload"])
+    covers = previous.get("upload_covers") or receipt.get("upload_covers") or facts.get("upload_covers") or []
+    covers = [cover for cover in covers if isinstance(cover, str)] if isinstance(covers, list) else []
+    title = str(previous.get("upload_title") or receipt.get("upload_title") or facts.get("upload_title") or "")
+    card_key = str(previous.get("upload_card_key") or receipt.get("upload_card_key") or facts.get("upload_card_key") or "")
+    if not title:
+        # 旧回执只保存了上传请求的片段。提取千牛实际使用的标题，原文件名可能已被平台截短。
+        frames = facts.get("recorded")
+        for frame in frames if isinstance(frames, list) else []:
+            calls = frame.get("calls") if isinstance(frame, dict) else None
+            for call in calls if isinstance(calls, list) else []:
+                if not isinstance(call, dict) or "/h5/mtop.taobao.seller.content.video.publish/" not in str(call.get("url", "")):
+                    continue
+                body = urllib.parse.unquote_plus(str(call.get("body", "")))
+                match = re.search(r'\\"title\\"\s*:\s*\\"([^"\\]{1,80})\\"', body)
+                if match and Path(filename).stem.casefold().startswith(match[1].casefold()):
+                    return {"upload_title": match[1], "upload_covers": covers, "upload_card_key": card_key}
+    return {"upload_title": title, "upload_covers": covers, "upload_card_key": card_key}
+
+
+def _target_info(row):
+    """用执行回执区分已提交、待核对以及可安全重试的任务。"""
+    target = row["target"]
+    status, message = row["status"], row["message"]
+    queue_status = row["queue_status"]
+    payload = _json_object(row["payload"])
+    receipt = _json_object(row["receipt"])
+    resume_uploaded = target == "main" and payload.get("resume_uploaded") is True
+    # 续传有时效：超过 MAIN_VIDEO_RESUME_HOURS 就不再按旧素材找，改为重新上传
+    resume_fresh = True
+    if row["updated_at"]:
+        try:
+            age = datetime.now() - datetime.fromisoformat(str(row["updated_at"]))
+            resume_fresh = age.total_seconds() < MAIN_VIDEO_RESUME_HOURS * 3600
+        except (ValueError, TypeError):
+            resume_fresh = True
+    next_review_at = None
+    if queue_status == "claimed":
+        status, message = "running", "执行端已接单"
+    elif target == "main" and queue_status == "waiting_review":
+        status = "waiting_review"
+        message = str(receipt.get("message") or "视频素材等待千牛审核")
+        next_review_at = payload.get("next_review_at")
+    elif queue_status == "cancelled":
+        status, message = "cancelled", "排队已取消"
+    elif queue_status in ("done", "failed"):
+        state = receipt.get("state")
+        facts = receipt.get("facts")
+        facts = facts if isinstance(facts, dict) else {}
+        injected = facts.get("injected")
+        may_have_uploaded = (resume_uploaded or facts.get("upload_completed") is True or
+                             (isinstance(injected, dict) and injected.get("ok") is True))
+        legacy_pending = (receipt.get("error_type") in ("waiting_human_pick", "attach_upload_pending")
+                          and may_have_uploaded)
+        diagnostic = (payload.get("inspect_only") is True or
+                      (target == "soutui" and payload.get("confirm") is False) or
+                      (target == "guanghe" and payload.get("do_submit") is False))
+        message = str(receipt.get("message") or "")
+        if facts.get("submitted") is True or state in ("submitted", "published"):
+            status = "submitted"
+        elif diagnostic and queue_status == "done":
+            status = "checked"
+        elif target == "main" and state == "ok":
+            status, message = _main_slot_outcome(facts, message)
+        elif target == "main" and (state == "pending_attach" or legacy_pending):
+            status = "pending_attach"
+            if state != "pending_attach" or not message:
+                message = "文件已交给千牛，待在视频空间核对并补挂"
+        elif target == "main" and state == "review_rejected":
+            status, message = "rejected", message or "千牛视频素材审核未通过"
+        elif state in ("needs_review", "needs_human_pick") or not state or queue_status == "done":
+            status, message = "review", message or "执行回执待核对"
+        else:
+            status, message = "failed", message or "执行失败，可重试"
+    elif not queue_status and row["rpa_id"] and status in ("queued", "running"):
+        status, message = "review", "找不到原队列记录，请先核对"
+    # 回采确认过「已发布」的坑位，不再被执行回执覆盖回 submitted
+    # （视频发布后回执只有「已提交」，真实状态要靠 sync_video_guanghe.py 回采写入）
+    if str(row["status"] or "") == "published":
+        status = "published"
+        message = message or "已发布（回采确认）"
+    return {
+        "status": status, "rpa_id": row["rpa_id"], "message": message,
+        "updated_at": row["updated_at"], "supported": TARGET_SUPPORTED.get(target, False),
+        "label": TARGET_LABEL.get(target, ""), "can_publish": status in RETRYABLE_TARGETS,
+        "next_review_at": next_review_at,
+        "resume_uploaded": resume_fresh and (
+            status == "pending_attach" or (resume_uploaded and status in ("failed", "cancelled"))),
+    }
+
+
 def list_videos(connection, limit=200):
     ensure_tables(connection)
     rows = connection.execute(
         "SELECT * FROM video_assets ORDER BY created_at DESC LIMIT ?", (int(limit),)).fetchall()
     targets = {}
-    for row in connection.execute("SELECT * FROM video_targets"):
-        targets.setdefault(row["video_id"], {})[row["target"]] = {
-            "status": row["status"], "rpa_id": row["rpa_id"], "message": row["message"],
-            "updated_at": row["updated_at"], "supported": TARGET_SUPPORTED.get(row["target"], False),
-            "label": TARGET_LABEL.get(row["target"], row["target"]),
-        }
+    for row in connection.execute(
+            TARGET_ROWS + " WHERE t.video_id IN (SELECT video_id FROM video_assets ORDER BY created_at DESC LIMIT ?)",
+            (int(limit),)):
+        targets.setdefault(row["video_id"], {})[row["target"]] = _target_info(row)
     out = []
     root = Path(db.DATA).resolve().parent
     for row in rows:
         item = dict(row)
         path = str(item.get("path") or "")
         local = path.split(":", 1)[1] if path.startswith("local:") else path
-        full = (root / local).resolve() if local else None
+        candidate = Path(local)
+        full = (candidate if candidate.is_absolute() else (root / local)).resolve() if local else None
         item["exists"] = bool(full and full.is_file())
         item["size_kb"] = int(full.stat().st_size / 1024) if item["exists"] else 0
-        item["url"] = f"/api/buyershow/image?key={path}" if path.startswith("local:") else ""
+        item["name"] = full.name if full else ""
+        if path.startswith("local:"):
+            item["url"] = f"/api/buyershow/image?key={path}"
+        elif full and full.is_file():
+            # 本地导入的视频：直接走本地文件代理（支持 Range）
+            item["url"] = f"/api/materials/local/file?path={urllib.parse.quote(str(full), safe='')}"
+        else:
+            item["url"] = ""
+        item["manually_titled"] = bool(str(item.get("title") or ""))
         poster = str(item.get("poster") or "")
         if not poster and item.get("run_id") and item.get("product_id"):
             # 没存封面就用该篇的第一张成图当封面
@@ -118,7 +272,7 @@ def list_videos(connection, limit=200):
                              if str(poster).startswith("local:") else "")
         item["targets"] = {target: targets.get(item["video_id"], {}).get(target, {
             "status": "idle", "supported": TARGET_SUPPORTED[target],
-            "label": TARGET_LABEL[target], "rpa_id": "", "message": ""})
+            "label": TARGET_LABEL[target], "rpa_id": "", "message": "", "can_publish": True})
             for target in TARGETS}
         out.append(item)
     return out
@@ -142,39 +296,219 @@ def sync_from_posts(connection):
     return added
 
 
-def publish(connection, video_id, targets, link_product_id="", dry_run=False):
-    """按勾选的坑位发布；返回 {queued: [...], skipped: [...]}。"""
-    from . import engine
+PRODUCT_ID_IN_NAME = re.compile(r"(?<![0-9])([0-9]{6,20})(?![0-9])")
+
+
+def product_from_name(name: str) -> str:
+    """从文件名里猜商品 ID（形如 979734579639-p1.mp4 → 979734579639）。猜不到返回空。"""
+    match = PRODUCT_ID_IN_NAME.search(Path(str(name or "")).name)
+    return match.group(1) if match else ""
+
+
+def _product_title(connection, product_id, shop_id=""):
+    """取商品标题（只用传进来的连接 + 文件系统，别在这条事务里再开 db.connect——
+    WAL 下嵌套连接会把写锁顶住，实测报 database is locked）。"""
+    try:
+        import workflow as flow
+        from . import scene_planner
+
+        materials = flow.load_browser_materials(str(product_id), str(shop_id or "")) or {}
+        title = str(materials.get("title") or "").strip()
+        if title and scene_planner.title_ok(title):
+            return title
+    except Exception:  # noqa: BLE001
+        pass
+    row = connection.execute(
+        "SELECT title FROM tasks WHERE product_id=? AND COALESCE(title,'')<>''"
+        " ORDER BY updated_at DESC LIMIT 1", (str(product_id),)).fetchone()
+    return str(row["title"] or "") if row is not None else ""
+
+
+def _auto_copy(connection, product_id, shop_id, index=0):
+    """给本地导入的视频准备「标题 / 描述 / 话题」。
+
+    两级兜底，和发图文同一套口径：
+      1. 该商品有买家秀篇 → 直接复用它的文案（同一商品图文/视频说法一致）；
+      2. 没有就本地文案生成器（copy_writer）：按商品标题画像出 3 条，按序号轮换。
+    """
+    from . import copy_writer, scene_planner
+
+    rows = connection.execute(
+        "SELECT copies FROM buyershow_items WHERE product_id=? AND COALESCE(copies,'') NOT IN ('','[]')"
+        " ORDER BY updated_at DESC LIMIT 1", (str(product_id),)).fetchone()
+    if rows is not None:
+        try:
+            copies = json.loads(rows["copies"] or "[]")
+        except ValueError:
+            copies = []
+        if copies:
+            item = copies[int(index or 0) % len(copies)]
+            return {"title": str(item.get("title") or "")[:30],
+                    "body": str(item.get("body") or "")[:1000],
+                    "topics": [str(tag) for tag in (item.get("topics") or [])][:10],
+                    "from": "买家秀文案"}
+    title = _product_title(connection, product_id, shop_id)
+    profile = scene_planner.profile_from_title(title or "")
+    variants = copy_writer.write(profile, [], 3, seed=f"video|{product_id}")
+    item = variants[int(index or 0) % len(variants)] if variants else {}
+    return {"title": str(item.get("title") or "素材展示")[:30],
+            "body": str(item.get("body") or "商品素材展示")[:1000],
+            "topics": [str(tag) for tag in (item.get("topics") or [])][:10],
+            "from": "本地文案生成"}
+
+
+def import_local(connection, items, shop_id="", default_title="", default_caption=""):
+    """把本地视频批量登记进仓库（只登记路径，不复制文件）。
+
+    items: [{path, product_id?, title?, caption?}]；product_id 由前端从文件名解析，解析不到必须手填。
+    """
+    from . import const
 
     ensure_tables(connection)
+    shop = str(shop_id or const.DEFAULT_SHOP)
+    imported, skipped = [], []
+    for index, item in enumerate(items or []):
+        if not isinstance(item, dict):
+            skipped.append({"path": "", "reason": "导入条目缺少文件路径"})
+            continue
+        path = Path(str(item.get("path") or "").strip())
+        product_id = str(item.get("product_id") or "").strip() or product_from_name(path.name)
+        if not path.is_absolute() or not path.is_file():
+            skipped.append({"path": str(path), "reason": "文件不存在或不是绝对路径"})
+            continue
+        if path.suffix.lower() not in VIDEO_EXT:
+            skipped.append({"path": str(path), "reason": "不是视频文件"})
+            continue
+        if not PRODUCT_ID.fullmatch(product_id):
+            skipped.append({"path": str(path), "reason": "没有商品 ID（文件名解析不到，也没手填）"})
+            continue
+        copy = _auto_copy(connection, product_id, shop, index)
+        title = str(item.get("title") or "").strip() or str(default_title or "").strip() or copy["title"]
+        caption = (str(item.get("caption") or "").strip() or str(default_caption or "").strip()
+                   or copy["body"])
+        video_id = register(connection, path=str(path), product_id=product_id, shop_id=shop,
+                            source="local_import", note="本机导入",
+                            title=title[:60], caption=caption[:1000], topics=copy["topics"])
+        association = connection.execute(
+            "SELECT product_id, shop_id FROM video_assets WHERE video_id=?", (video_id,)).fetchone()
+        if association["product_id"] != product_id or (association["shop_id"] and association["shop_id"] != shop):
+            skipped.append({"path": str(path), "reason": "该文件已关联其他商品或店铺"})
+            continue
+        imported.append({"path": str(path), "product_id": product_id, "video_id": video_id,
+                         "title": title[:30], "copy_from": copy.get("from", "")})
+    db.log(connection, shop, "local", "视频仓库 · 导入本地视频", "成功",
+           detail=f"导入 {len(imported)} 条｜跳过 {len(skipped)} 条")
+    return {"imported": imported, "skipped": skipped}
+
+
+def publish(connection, video_id, targets, link_product_id="", dry_run=False):
+    """按勾选的坑位发布；返回 {queued: [...], skipped: [...]}。
+
+    两种来源：
+      - 买家秀篇（有 run_id+product_id+idx）：沿用原来的买家秀发布动作；
+      - 本地导入（有 product_id 无 run_id）：直接按本地文件路径调底层入队函数，
+        不再要求"必须有批次"（原来是 `raise "没有关联批次，不能自动发布"`）。
+    """
+    from . import const, engine
+
+    ensure_tables(connection)
+    # 同一个坑位的检查与入队使用同一个写事务，防止重复请求同时通过。
+    connection.execute("BEGIN IMMEDIATE")
     row = connection.execute("SELECT * FROM video_assets WHERE video_id=?", (video_id,)).fetchone()
     if row is None:
         raise ValueError("视频不存在")
     asset = dict(row)
-    if not asset.get("run_id") or not asset.get("product_id"):
-        raise ValueError("这条视频没有关联批次，不能自动发布")
+    targets = [str(target or "").strip() for target in targets]
+    link_product_id = str(link_product_id or "").strip()
+    product_id = str(asset.get("product_id") or "").strip()
+    if not PRODUCT_ID.fullmatch(product_id):
+        raise ValueError("这条视频没有关联有效的商品 ID（导入时请填 6–20 位数字）")
+    if link_product_id and "guanghe" in targets and not PRODUCT_ID.fullmatch(link_product_id):
+        raise ValueError("光合关联商品 ID 必须是 6–20 位数字")
+    run_id = str(asset.get("run_id") or "").strip()
+    idx = int(asset.get("idx") or 0)
+    shop = str(asset.get("shop_id") or "") or str(const.DEFAULT_SHOP)
+    root = Path(db.DATA).resolve().parent
+    raw_path = str(asset.get("path") or "")
+    local = raw_path.split(":", 1)[1] if raw_path.startswith("local:") else raw_path
+    candidate = Path(local)
+    video_path = candidate if candidate.is_absolute() else (root / local).resolve()
+    if not video_path.is_file():
+        raise ValueError(f"视频文件不见了：{video_path.name}")
+    # 本地导入的没存文案时，现算一份（标题 ≤20 字、描述 ≤1000 字）
+    copy = {"title": str(asset.get("title") or ""), "body": str(asset.get("caption") or ""),
+            "topics": json.loads(asset.get("topics") or "[]")}
+    if not run_id and (not copy["title"] or not copy["body"]):
+        auto = _auto_copy(connection, product_id, shop, idx)
+        copy["title"] = copy["title"] or auto["title"]
+        copy["body"] = copy["body"] or auto["body"]
+        copy["topics"] = copy["topics"] or auto["topics"]
+
     queued, skipped = [], []
     for target in targets:
-        target = str(target or "").strip()
         if target not in TARGETS:
             skipped.append({"target": target, "reason": "未知坑位"})
             continue
         if not TARGET_SUPPORTED.get(target):
-            set_target(connection, video_id, target, "unsupported",
-                       message="执行端未接入，需人工上传")
             skipped.append({"target": target, "reason": "执行端未接入"})
             continue
+        target_row = connection.execute(
+            TARGET_ROWS + " WHERE t.video_id=? AND t.target=?", (video_id, target)).fetchone()
+        current = _target_info(target_row) if target_row is not None else {}
+        if current.get("can_publish") is False:
+            skipped.append({"target": target, "reason": current["message"] or "该坑位已有执行记录，请先核对"})
+            continue
+        if dry_run and target == "main":
+            skipped.append({"target": target, "reason": "主图视频位的自检不执行挂载"})
+            continue
+        rpa_id, error = None, None
         if target == "guanghe":
-            rpa_id, error = engine.enqueue_buyershow_guanghe_video(
-                connection, asset["run_id"], asset["product_id"], int(asset["idx"]),
-                dry_run=dry_run, link_product_id=link_product_id)
+            if run_id:
+                rpa_id, error = engine.enqueue_buyershow_guanghe_video(
+                    connection, run_id, product_id, idx, dry_run=dry_run,
+                    link_product_id=link_product_id)
+            else:
+                cover = ""
+                for suffix in (".jpg", ".jpeg", ".png", ".webp"):
+                    candidate_cover = video_path.with_suffix(suffix)
+                    if candidate_cover.is_file():
+                        cover = str(candidate_cover)
+                        break
+                rpa_id, error = engine.enqueue_guanghe_video_file(
+                    connection, shop, product_id, str(video_path), cover_path=cover,
+                    title=copy["title"][:30], caption=copy["body"], topics=copy["topics"],
+                    dry_run=dry_run, link_product_id=link_product_id)
         elif target == "soutui":
-            rpa_id, error = engine.enqueue_soutui_video_post(
-                connection, asset["run_id"], asset["product_id"], int(asset["idx"]),
-                dry_run=dry_run)
+            if run_id:
+                rpa_id, error = engine.enqueue_soutui_video_post(
+                    connection, run_id, product_id, idx, dry_run=dry_run)
+            else:
+                # 注意：enqueue_soutui_video 只返回 rpa_id（不返回元组）；面料检查先在这里做，拿得到原因
+                error = "" if dry_run else engine.copy_block(
+                    connection, shop, product_id, copy["title"][:20], copy["body"])
+                if not error:
+                    rpa_id = engine.enqueue_soutui_video(
+                        connection, shop, product_id, str(video_path),
+                        title=copy["title"][:20], caption=copy["body"], confirm=not bool(dry_run))
+                    error = None
         else:
-            rpa_id, error = engine.enqueue_buyershow_main_video(
-                connection, asset["run_id"], asset["product_id"], int(asset["idx"]))
+            # 续传（跳过上传）在 2026-12-12 之后不再默认启用：
+            # 数字 videoId 只能从「完成上传」后平台的 seller.content.video.publish 响应里拿到，
+            # 跳过上传就拿不到 ID，于是审核中的素材永远挂不上去（批量里全是这种失败）。
+            # 改成每次真上传一次：慢一点、素材库会多副本，但「审核中也能挂」才成立。
+            resume_uploaded = False
+            evidence = _main_resume_evidence(target_row, video_path.name) if resume_uploaded else {}
+            if run_id:
+                rpa_id, error = engine.enqueue_buyershow_main_video(
+                    connection, run_id, product_id, idx, resume_uploaded=resume_uploaded, **evidence)
+            else:
+                # 注意：enqueue_attach_basic_video 只返回 rpa_id
+                rpa_id = engine.enqueue_attach_basic_video(
+                    connection, shop, product_id, str(video_path),
+                    video_name=(video_path.stem if str(product_id) in video_path.stem
+                                else f"{product_id}-{video_path.stem}")[:40],
+                    resume_uploaded=resume_uploaded, **evidence)
+                error = None
         if not rpa_id:
             set_target(connection, video_id, target, "failed", message=str(error or "排队失败"))
             skipped.append({"target": target, "reason": str(error or "排队失败")})
@@ -182,3 +516,92 @@ def publish(connection, video_id, targets, link_product_id="", dry_run=False):
         set_target(connection, video_id, target, "queued", rpa_id=rpa_id, message="已排队")
         queued.append({"target": target, "rpa_id": rpa_id})
     return {"queued": queued, "skipped": skipped}
+
+
+# --------------------------------------------------------------- 光合视频状态回采
+GUANGHE_WORKSPACE_URL = "https://creator.guanghe.taobao.com/page/workspace/tb"
+
+
+def _guanghe_work_items(connection, video_ids=None):
+    """找出「光合视频」里还没确认发布、但回执里带作品 ID 的坑位。"""
+    rows = connection.execute(
+        "SELECT t.video_id, t.rpa_id, q.result FROM video_targets t"
+        " LEFT JOIN rpa_queue q ON q.rpa_id=t.rpa_id"
+        " WHERE t.target='guanghe' AND COALESCE(t.status,'')<>'published'").fetchall()
+    items = []
+    wanted = {str(item) for item in (video_ids or []) if str(item)}
+    for row in rows:
+        if wanted and str(row["video_id"]) not in wanted:
+            continue
+        try:
+            receipt = json.loads(row["result"] or "{}")
+        except ValueError:
+            continue
+        facts = receipt.get("facts") if isinstance(receipt.get("facts"), dict) else {}
+        work_id = str(facts.get("work_id") or "")
+        if work_id:
+            items.append({"video_id": row["video_id"], "work_id": work_id})
+    return items
+
+
+def guanghe_sync_enqueue(connection, shop_id="", video_ids=None):
+    """把待确认的光合视频作品 ID 交给执行端回采。返回 {rpa_id, works, videos}。"""
+    ensure_tables(connection)
+    text_shop = str(shop_id or "").strip()
+    if not text_shop:
+        # 扩展是按 shop 轮询任务的，shop_id 空会导致它领不到这条回采任务
+        fallback = connection.execute(
+            "SELECT shop_id FROM video_assets WHERE COALESCE(shop_id,'')<>'' LIMIT 1").fetchone()
+        text_shop = str(fallback["shop_id"]) if fallback else "local"
+    items = _guanghe_work_items(connection, video_ids)
+    if not items:
+        return {"rpa_id": "", "works": 0, "videos": 0}
+    ids = sorted({item["work_id"] for item in items})
+    payload = {"module": "content", "shop_id": text_shop, "ids": ids,
+               "url": GUANGHE_WORKSPACE_URL}
+    rpa_id = uuid4().hex
+    connection.execute(
+        "INSERT INTO rpa_queue VALUES (?, '', ?, 'guanghe_work_status', ?, 'queued', NULL, '',"
+        " '{}', ?, ?)",
+        (rpa_id, text_shop, json.dumps(payload, ensure_ascii=False), db.now(), db.now()))
+    connection.commit()
+    return {"rpa_id": rpa_id, "works": len(ids), "videos": len(items)}
+
+
+def guanghe_sync_state(connection, rpa_id, video_ids=None):
+    """查回采任务状态；完成时把结果写回 video_targets。返回进度字典。"""
+    row = connection.execute(
+        "SELECT status, result FROM rpa_queue WHERE rpa_id=?", (str(rpa_id),)).fetchone()
+    if row is None:
+        return {"status": "missing", "message": "找不到这条回采任务"}
+    state = str(row["status"] or "")
+    if state not in ("done", "failed"):
+        return {"status": state or "queued", "message": "执行端处理中"}
+    try:
+        data = json.loads(row["result"] or "{}")
+    except ValueError:
+        data = {}
+    works = (data.get("facts") or {}).get("works") or []
+    if state == "failed" or not works:
+        return {"status": "failed",
+                "message": str(data.get("message") or "没读到作品列表")[:160]}
+    status_by_id = {str(work.get("id")): str(work.get("status") or "") for work in works}
+    summary = {"published": 0, "failed": 0, "submitted": 0, "missing": 0}
+    for item in _guanghe_work_items(connection, video_ids):
+        text = status_by_id.get(item["work_id"])
+        if text is None:
+            summary["missing"] += 1
+            continue
+        if "不通过" in text:
+            new_status = "failed"
+        elif "通过" in text or "已发布" in text:
+            new_status = "published"
+        else:
+            new_status = "submitted"
+        summary[new_status] += 1
+        set_target(connection, item["video_id"], "guanghe", new_status, "",
+                   f"回采：{text}（作品 {item['work_id']}）")
+    connection.commit()
+    summary["status"] = "done"
+    summary["message"] = "回采完成"
+    return summary

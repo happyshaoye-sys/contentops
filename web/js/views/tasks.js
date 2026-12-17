@@ -1,9 +1,11 @@
 // 生产任务：**视频成片任务**的状态机视图（tasks 表）、快速建单、变体轨道与位置规格。
 // 注意：买家秀图文/搜推/光合/主图视频走的是 buyershow_posts + rpa_queue，不在这张表里，
 // 所以本页数字只反映"视频成片任务"，跟横幅里的全局待处理数不是一回事（横幅已按来源拆开）。
+// 2026-12-04：原「发布中心」页并入本页——待发布（ready）任务、频控台账、RPA 队列、买家秀待办都在下面。
 import { ws } from "../api.js";
 import {
-  GENERATOR, MODULE, POSITION, chip, esc, fmt, guard, modal, notice, statusChip, table, toast,
+  GENERATOR, MODULE, POSITION, chip, confirmAction, esc, fmt, guard, modal, notice, statusChip,
+  table, toast,
 } from "../ui.js";
 import { openTask } from "./taskDetail.js";
 
@@ -34,13 +36,94 @@ export async function render(root, ctx) {
   if (state.shop) query.set("shop", state.shop);
   if (filter.q) query.set("q", filter.q);
   const data = await ws.tasks(`?${query.toString()}`);
+  // 待发布与频控（原「发布中心」）：同一张 tasks 表，合到本页显示
+  let publish = { ready: [], queue: [], quotas: [], rpa_online: false, density: 0 };
+  let todo = [];
+  try { publish = await ws.publishes(); } catch { /* 老后端没有就跳过 */ }
+  try { todo = (await ws.buyershowTodo()).posts || []; } catch { todo = []; }
   cache = {
     ...data,
+    publish,
+    buyershowTodo: todo,
     positionTargets: data.position_targets || {},
     materialModules: data.material_modules || [],
     batchModules: data.batch_modules || [],
   };
   paint(root, ctx);
+}
+
+/** 「待发布与频控」：原「发布中心」页并入这里（同一张 tasks 表，状态机 + 发布动作在一页） */
+function publishCard() {
+  const publish = cache.publish || {};
+  const ready = Array.isArray(publish.ready) ? publish.ready : [];
+  const queue = Array.isArray(publish.queue) ? publish.queue : [];
+  const quotas = Array.isArray(publish.quotas) ? publish.quotas : [];
+  const todo = Array.isArray(cache.buyershowTodo) ? cache.buyershowTodo : [];
+  return `
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3>待发布与频控</h3>
+          <p>检查通过的成片任务可自选 RPA（页面自动化）或协议层提交；超过商品×位置上限会被阻断</p>
+        </div>
+        <div class="toolbar">
+          <span class="chip ${publish.rpa_online ? "published" : "block"}">
+            扩展${publish.rpa_online ? "在线" : "离线"}</span>
+          <span class="hint">RPA 队列 ${fmt.n(queue.length)} 条 ·
+            当前小时发布 ${fmt.n(publish.density || 0)} 条</span>
+          ${ready.length ? `<button class="btn btn-primary btn-sm" data-act="publish-all-rpa"
+            data-count="${fmt.n(ready.length)}">全部走 RPA（${fmt.n(ready.length)}）</button>` : ""}
+          <button class="btn btn-sm" data-act="refresh-publish">刷新</button>
+        </div>
+      </div>
+      ${table([
+        { label: "标题", render: (row) => `<div class="strong">${esc(String(row.title || row.product_id || "—").slice(0, 34))}</div>
+            <div class="hint mono">${esc(row.product_id || "")}${row.style_code ? ` · ${esc(row.style_code)}` : ""}</div>` },
+        { label: "位置", render: (row) => esc(POSITION[row.position_type] || row.position_type || "—") },
+        { label: "文案", render: (row) => `<span class="hint" title="${esc(row.caption || "")}">${esc(String(row.caption || "—").slice(0, 40))}</span>` },
+        { label: "重复率", align: "right", render: (row) => (row.similarity == null ? '<span class="dim">—</span>'
+            : `<span class="trend ${row.check_result === "block" ? "down" : row.check_result === "warn" ? "flat" : "up"}">${fmt.pct(row.similarity, 1)}</span>`) },
+        { label: "成片", render: (row) => (row.has_output ? '<span class="chip plain">可预览</span>' : '<span class="dim">—</span>') },
+        {
+          label: "",
+          align: "right",
+          render: (row) => `<div class="inline-actions">
+            <button class="btn btn-primary btn-sm" data-act="publish-rpa" data-id="${esc(row.id)}">走 RPA</button>
+            <button class="btn btn-sm" data-act="publish-protocol" data-id="${esc(row.id)}">走协议层</button>
+            <button class="btn btn-sm" data-act="open" data-id="${esc(row.id)}">详情</button>
+          </div>`,
+        },
+      ], ready, { onEmpty: "没有待发布的成片任务：任务出片并检查通过后会自动出现在这里（状态 ready）。" })}
+      <div class="card-body">
+        <div class="section-label">频控台账（今日 商品 × 位置）</div>
+        ${table([
+          { label: "商品", render: (row) => `<span class="mono">${esc(row.product_id || "—")}</span>` },
+          { label: "位置", render: (row) => esc(POSITION[row.position_type] || row.position_type || "—") },
+          { label: "已提交", align: "right", render: (row) => fmt.n(row.total) },
+        ], quotas, { onEmpty: "今天还没有提交记录。" })}
+
+        <div class="section-label mt-12">RPA 队列（等待浏览器扩展领取）</div>
+        ${table([
+          { label: "动作", render: (row) => esc(row.action_label || row.action) },
+          { label: "对象", render: (row) => esc(String(row.target || "").slice(0, 40)) },
+          { label: "状态", render: (row) => chip(row.status === "claimed" ? "publishing" : "ready",
+            row.status === "claimed" ? `已被 ${row.claimed_by || "扩展"} 领取` : "等待领取") },
+          { label: "入队", render: (row) => `<span class="dim">${esc(fmt.ago(row.created_at))}</span>` },
+        ], queue, { onEmpty: "队列为空：扩展在线且没有排队任务。" })}
+
+        <div class="section-label mt-12">买家秀待办（图已进图片空间，等人工发布）</div>
+        ${table([
+          { label: "商品", render: (row) => `<span class="mono">${esc(row.product_id)}</span>` },
+          { label: "篇", render: (row) => `第 ${fmt.n(row.idx)} 篇` },
+          { label: "关键词", render: (row) => `<span class="mono hint">${esc(row.space_keyword || "—")}</span>` },
+          {
+            label: "",
+            align: "right",
+            render: (row) => `<a class="btn btn-sm" href="#imagegen">去生图中心处理</a>`,
+          },
+        ], todo, { onEmpty: "没有待发布的图：在「生图中心」开一批并提交审核后，图会自动传到图片空间并出现在这里。" })}
+      </div>
+    </div>`;
 }
 
 function counts() {
@@ -136,6 +219,8 @@ function paint(root, ctx) {
         onEmpty: filter.status === "all" && !filter.q ? "还没有任务。点右上角「新建生产任务」粘贴商品 ID 即可，默认配置会直接建单。" : "当前筛选下没有任务。",
       })}
     </div>
+
+    ${publishCard()}
   `;
 
   root.querySelector("#task-status").addEventListener("click", (event) => {
@@ -163,6 +248,40 @@ function paint(root, ctx) {
   guard(root, async (action, data) => {
     if (action === "open") await openTask(data.id, { onChange: ctx.refreshShell });
     if (action === "new") await openCreateTask({}, { shops: cache.shops, shop: ctx.state.shop, onDone: ctx.reload });
+    if (action === "refresh-publish") await ctx.reload();
+    if (action === "publish-rpa" || action === "publish-protocol") {
+      const channel = action === "publish-rpa" ? "rpa" : "protocol";
+      try {
+        const result = await ws.publishTask(data.id, { channel });
+        toast(result.message || `已按${channel === "rpa" ? "页面自动化" : "协议层"}提交发布`, "ok");
+      } catch (error) {
+        toast(error.message || "提交发布失败", "err");
+      }
+      await ctx.reload();
+    }
+    if (action === "publish-all-rpa") {
+      const targets = (cache.publish || {}).ready || [];
+      if (!targets.length) return;
+      const ok = await confirmAction(
+        `把 ${targets.length} 条待发布任务全部按 RPA 通道排队？频控已达上限的商品会被阻断并留在待发布。`,
+        { okText: "全部提交" });
+      if (!ok) return;
+      let queued = 0;
+      const blocked = [];
+      for (const row of targets) {
+        try {
+          await ws.publishTask(row.id, { channel: "rpa" });
+          queued += 1;
+        } catch (error) {
+          blocked.push(`${row.product_id} ${error.message}`);
+        }
+      }
+      toast(blocked.length
+        ? `已排队 ${queued} 条，${blocked.length} 条被阻断：${blocked[0]}`
+        : `已排队 ${queued} 条，等待浏览器扩展领取`,
+        blocked.length ? "warn" : "ok");
+      await ctx.reload();
+    }
   });
 
   // ---------------------------------------------------------- 内容中心批量发布

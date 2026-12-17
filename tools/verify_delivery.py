@@ -1,0 +1,123 @@
+# -*- coding: utf-8 -*-
+"""交付自检：把 2026-12-09 这一批改动逐项验证，一次给出 PASS/FAIL。
+
+为什么有这个脚本：
+    改完代码无法由助手自己运行验证（其执行通道在 win32 上不可用），
+    只能靠人跑一条命令确认「导入是否通过 / 路由是否注册 / 前端标记是否到位」。
+    与其反复口头确认，不如跑这个。
+
+用法：
+    python tools/verify_delivery.py
+退出码：全部通过 0，有失败 1。
+"""
+from __future__ import annotations
+
+import io
+import sqlite3
+import sys
+import traceback
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+
+DB = ROOT / "data" / "jobs.sqlite3"
+results: list[tuple[bool, str, str]] = []
+
+
+def record(ok: bool, name: str, detail: str = "") -> None:
+    results.append((ok, name, detail))
+    print(f"  {'✅' if ok else '❌'} {name}" + (f" — {detail}" if detail and not ok else ""))
+
+
+def main() -> int:
+    print("=" * 62)
+    print("一、后端模块能否导入（语法 + 循环依赖 + 缺失 import）")
+    print("=" * 62)
+    modules = ["contentops.api", "contentops.videos", "contentops.image_lab",
+               "contentops.archive", "contentops.face_cover", "contentops.buyershow"]
+    for name in modules:
+        try:
+            __import__(name)
+            record(True, f"import {name}")
+        except Exception as error:  # noqa: BLE001
+            record(False, f"import {name}", f"{type(error).__name__}: {error}")
+            print("\n--- 完整报错 ---")
+            traceback.print_exc()
+            return 1
+
+    print("\n" + "=" * 62)
+    print("二、Flask 路由是否注册")
+    print("=" * 62)
+    try:
+        import server  # noqa: PLC0415
+        app = server.create_app()
+        rules = {str(rule.rule) + " " + ",".join(sorted(rule.methods - {"HEAD", "OPTIONS"}))
+                 for rule in app.url_map.iter_rules()}
+        joined = "\n".join(rules)
+        for path, method in (("/api/videos/sync-guanghe", "POST"),
+                             ("/api/videos/sync-guanghe/state", "GET"),
+                             ("/api/funnel/detail", "GET"),
+                             ("/api/overview", "GET")):
+            record(path in joined and method in joined, f"路由 {method} {path}")
+    except Exception as error:  # noqa: BLE001
+        record(False, "构建 app 并读取路由", f"{type(error).__name__}: {error}")
+        traceback.print_exc()
+
+    print("\n" + "=" * 62)
+    print("三、数据库结构")
+    print("=" * 62)
+    try:
+        connection = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("buyershow_posts", " buyershow_items".strip(), "video_targets",
+                      "video_assets", "rpa_queue"):
+            record(table in tables, f"表 {table}")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(video_targets)")}
+        for column in ("status", "rpa_id", "message"):
+            record(column in columns, f"video_targets.{column}")
+        connection.close()
+    except Exception as error:  # noqa: BLE001
+        record(False, "读取数据库结构", f"{type(error).__name__}: {error}")
+
+    print("\n" + "=" * 62)
+    print("四、前端标记（文件里是否真的写进去了）")
+    print("=" * 62)
+    frontend_checks = [
+        ("web/js/views/videos.js", "vs-sync-guanghe", "「回采光合状态」按钮"),
+        ("web/js/views/videos.js", "vs-check-target", "批量勾选坑位"),
+        ("web/js/views/videos.js", "shiftKey", "shift 区间选择"),
+        ("web/js/views/videos.js", "published: \"已发布\"", "published 状态标签"),
+        ("web/js/views/videos.js", "vi-filter", "扫描结果名称筛选"),
+        ("web/js/views/buyershow.js", "bs-batch-runs-soutui", "多批次排队搜推按钮"),
+        ("web/js/views/buyershow.js", "data-bs-run", "批次勾选框"),
+        ("web/js/views/buyershow.js", "总篇数", "套数/总篇数分列"),
+        ("web/js/api.js", "videosSyncGuanghe", "回采接口封装"),
+        ("web/js/views/overview.js", "内容产出分层", "总览分层面板"),
+        ("product-page-extension/background.js", "质量预检", "搜推质量预检（自检也报角标）"),
+    ]
+    for path, marker, label in frontend_checks:
+        target = ROOT / path
+        try:
+            text = target.read_text(encoding="utf-8")
+            record(marker in text, label, f"{path} 里找不到 {marker}")
+        except OSError as error:
+            record(False, label, f"读不到 {path}：{error}")
+
+    print("\n" + "=" * 62)
+    passed = sum(1 for ok, _, _ in results if ok)
+    failed = [(name, detail) for ok, name, detail in results if not ok]
+    print(f"结果：{passed} 项通过，{len(failed)} 项失败")
+    if failed:
+        print("\n失败清单：")
+        for name, detail in failed:
+            print(f"  · {name}　{detail}")
+        return 1
+    print("全部通过 ✅")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

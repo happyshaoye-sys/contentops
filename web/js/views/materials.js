@@ -1,7 +1,7 @@
 // 素材中心：L1–L4 素材获取降级链、缺素材队列、浏览器扩展采集归档与素材资产台账。
 import { ws } from "../api.js";
 import {
-  LEVEL, POSITION, chip, esc, fmt, guard, moduleChip, statusChip, table, toast,
+  LEVEL, POSITION, chip, esc, fmt, guard, moduleChip, notice, statusChip, table, toast,
 } from "../ui.js";
 import { openTask } from "./taskDetail.js";
 
@@ -15,11 +15,73 @@ const MEANS = {
 const LEVEL_CODES = ["L1", "L2", "L3", "L4"];
 
 // 视图局部状态：来源级别筛选（本地过滤，不重新请求接口）与提交中标记
-const view = { level: "all", busy: false, data: null };
+const view = {
+  level: "all",
+  busy: false,
+  data: null,
+  // 本地文件夹扫描
+  localPath: "",
+  localRecursive: false,
+  localFiles: [],
+  localInfo: null,
+  localPicked: new Set(),
+  localBusy: false,
+  localError: "",
+  localKind: "all",       // 本地扫描结果的图片/视频筛选
+};
+
+// 本地扫描的 change 监听只挂一次（guard() 管的是 click/data-act）
+const localWired = new WeakSet();
 
 export async function render(root, ctx) {
   view.data = await ws.materials();
   paint(root, ctx);
+}
+
+function thumbUrl(path) {
+  return `/api/materials/local/thumb?path=${encodeURIComponent(path)}`;
+}
+
+function fileUrl(path) {
+  return `/api/materials/local/file?path=${encodeURIComponent(path)}`;
+}
+
+function humanSize(bytes) {
+  const value = Number(bytes) || 0;
+  if (value >= 1048576) return `${(value / 1048576).toFixed(1)} MB`;
+  if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+  return `${value} B`;
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return true;
+  }
+  // 兜底：本地 http 下 clipboard API 可能不可用
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  const ok = document.execCommand("copy");
+  document.body.removeChild(area);
+  return ok;
+}
+
+function localKindCount(kind) {
+  return view.localFiles.filter((row) => row.kind === kind).length;
+}
+
+/** 按「全部 / 图片 / 视频」筛选后的行（勾选状态跨筛选保留） */
+function visibleLocalRows() {
+  if (view.localKind === "all") return view.localFiles;
+  return view.localFiles.filter((row) => row.kind === view.localKind);
+}
+
+function localRows() {
+  return visibleLocalRows().map((row) => ({ ...row, picked: view.localPicked.has(row.path) }));
 }
 
 function paint(root, ctx) {
@@ -28,6 +90,7 @@ function paint(root, ctx) {
   const assets = shopScoped(all, ctx.state.shop);
   const missing = Array.isArray(data.missing) ? data.missing : [];
   const browser = Array.isArray(data.browser) ? data.browser : [];
+  const summary = data.browser_summary || {};
   const chain = chainRows(data.source_levels);
   const shopLabels = new Map(
     (Array.isArray(data.shops) ? data.shops : []).map((shop) => [shop.shop_id, shop.label]),
@@ -67,25 +130,76 @@ function paint(root, ctx) {
 
     <div class="grid cols-4">
       <div class="card"><div class="kpi">
-        <span class="kpi-label">素材资产总数</span>
-        <div class="kpi-value">${fmt.n(total)}<small>条</small></div>
-        <div class="kpi-foot">款号映射覆盖 ${fmt.n(covered)} 个商品</div>
+        <span class="kpi-label">L3 采集库存（出图用）</span>
+        <div class="kpi-value">${fmt.n(summary.products)}<small>个商品页</small></div>
+        <div class="kpi-foot">主图 ${fmt.n(summary.main_images)} 张 ·
+          ${summary.latest_capture ? `最近采集 ${esc(fmt.time(summary.latest_capture))}` : "还没有采集记录"}</div>
       </div></div>
       <div class="card"><div class="kpi">
-        <span class="kpi-label">L1 / L2 官方接口占比</span>
-        <div class="kpi-value">${fmt.pct(total ? official / total : 0)}</div>
-        <div class="kpi-foot">L1 ${fmt.n(levelTotals.L1 || 0)} 条 · L2 ${fmt.n(levelTotals.L2 || 0)} 条</div>
+        <span class="kpi-label">L3 详情图</span>
+        <div class="kpi-value">${fmt.n(summary.detail_images)}<small>张</small></div>
+        <div class="kpi-foot">视频链路取图用；买家秀出图只用主图</div>
       </div></div>
       <div class="card"><div class="kpi">
-        <span class="kpi-label">L3 页面采集</span>
-        <div class="kpi-value">${fmt.n(levelTotals.L3 || 0)}<small>条</small></div>
-        <div class="kpi-foot">扩展已归档 ${fmt.n(browser.length)} 个商品页</div>
+        <span class="kpi-label">L1 / L2 官方接口</span>
+        <div class="kpi-value" style="font-size:20px">${data.official_ready
+          ? chip("pass", "已授权") : chip("block", "未授权")}</div>
+        <div class="kpi-foot">${data.official_ready
+          ? `接口素材 ${fmt.n(official)} 条`
+          : "缺 TAOBAO_APP_KEY/SECRET/SESSION，两级都用不了（不是素材丢了）"}</div>
       </div></div>
       <div class="card"><div class="kpi">
-        <span class="kpi-label">L4 人工补充</span>
-        <div class="kpi-value">${fmt.n(levelTotals.L4 || 0)}<small>条</small></div>
-        <div class="kpi-foot">本机素材目录放入后自动归档</div>
+        <span class="kpi-label">缺素材队列</span>
+        <div class="kpi-value">${fmt.n(missing.length)}<small>条</small></div>
+        <div class="kpi-foot">素材资产台账 ${fmt.n(total)} 条 · 款号覆盖 ${fmt.n(covered)} 个商品</div>
       </div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3>本地文件夹扫描</h3>
+          <p>只读扫描：列出本地图片/视频，勾选后复制路径（不改名、不移动、不删除）</p>
+        </div>
+        <span class="chip plain" id="local-count">${view.localInfo
+          ? `${fmt.n(view.localFiles.length)} 个文件` : "尚未扫描"}</span>
+      </div>
+      <div class="card-body">
+        <div class="filter-bar">
+          <label for="local-path">文件夹</label>
+          <input id="local-path" type="text" style="min-width:420px"
+                 placeholder="E:\\素材\\1204（绝对路径）" value="${esc(view.localPath)}">
+          <label class="hint" style="display:flex;align-items:center;gap:6px">
+            <input id="local-recursive" type="checkbox" ${view.localRecursive ? "checked" : ""}>
+            含子文件夹
+          </label>
+          <button class="btn btn-primary btn-sm" data-act="local-scan"
+            ${view.localBusy ? "disabled" : ""}>${view.localBusy ? "扫描中…" : "扫描"}</button>
+          <span class="grow"></span>
+          <button class="btn btn-sm" data-act="local-all">全选</button>
+          <button class="btn btn-sm" data-act="local-none">清空选择</button>
+          <button class="btn btn-sm" data-act="local-copy-path">复制选中路径</button>
+          <button class="btn btn-sm" data-act="local-copy-name">复制选中文件名</button>
+        </div>
+        ${view.localError ? notice(esc(view.localError), "danger") : ""}
+        <div class="filter-bar mt-12">
+          <div class="segmented" id="local-kind">
+            ${[["all", "全部", view.localFiles.length],
+               ["image", "图片", localKindCount("image")],
+               ["video", "视频", localKindCount("video")]]
+              .map(([code, label, count]) => `<button type="button" data-local-kind="${code}"
+                class="${view.localKind === code ? "on" : ""}">${label}<span class="count">${fmt.n(count)}</span></button>`)
+              .join("")}
+          </div>
+          <span class="grow"></span>
+          <span class="hint" id="local-summary">扫描结果 ${fmt.n(visibleLocalRows().length)}/${fmt.n(view.localFiles.length)} 个 ·
+            已勾选 <span id="local-picked-label">${fmt.n(view.localPicked.size)}</span></span>
+        </div>
+        <div id="local-host">${localTable()}</div>
+        <p class="hint mt-8">支持 jpg/jpeg/png/webp/gif/bmp 与 mp4/mov/webm/mkv/avi/m4v；
+          视频缩略图取第 0.5 秒一帧（首次生成约 1~2 秒，之后走缓存）。
+          点缩略图可在新标签页打开原文件；勾选可跨筛选保留。</p>
+      </div>
     </div>
 
     <div class="grid split">
@@ -96,7 +210,13 @@ function paint(root, ctx) {
         <div class="card-body tight">
           ${table([
             { label: "级别", render: (row) => `<span class="strong">${esc(row.code)}</span><br><span class="hint">${esc(row.label)}</span>` },
-            { label: "可用性", render: (row) => (levelTotals[row.code] ? chip("published", "可用") : chip("plain", "待用")) },
+            { label: "可用性", render: (row) => {
+              if (row.code === "L1" || row.code === "L2") {
+                return data.official_ready
+                  ? chip("published", "可用") : chip("block", "未授权");
+              }
+              return levelTotals[row.code] ? chip("published", "可用") : chip("plain", "待用");
+            } },
             { label: "条数", align: "right", render: (row) => fmt.n(levelTotals[row.code] || 0) },
             { label: "获取手段", render: (row) => `<span class="hint">${esc(row.mean || "—")}</span>` },
           ], chain, { onEmpty: "接口未返回来源级别定义。" })}
@@ -167,7 +287,86 @@ function paint(root, ctx) {
     counter.textContent = `当前筛选 ${fmt.n(visible.length)} 条`;
   });
 
+  // 勾选框用 change 事件（不是 click）：guard() 只处理 data-act 的点击
+  if (!localWired.has(root)) {
+    localWired.add(root);
+    root.addEventListener("change", (event) => {
+      const pick = event.target.closest("[data-local-pick]");
+      if (pick) {
+        if (pick.checked) view.localPicked.add(pick.dataset.localPick);
+        else view.localPicked.delete(pick.dataset.localPick);
+        const label = root.querySelector("#local-picked-label");
+        if (label) label.textContent = `${fmt.n(view.localPicked.size)}`;
+        return;
+      }
+      const recursive = event.target.closest("#local-recursive");
+      if (recursive) view.localRecursive = recursive.checked;
+    });
+    root.addEventListener("click", (event) => {
+      const kind = event.target.closest("[data-local-kind]");
+      if (kind) {
+        view.localKind = kind.dataset.localKind || "all";
+        refreshLocal(root);
+      }
+    });
+  }
+
   guard(root, async (action, data2) => {
+    // 本地扫描相关的动作不占用 view.busy（扫描可能几秒，别把其它按钮一起锁住）
+    if (action === "local-scan") {
+      const input = root.querySelector("#local-path");
+      const recursive = Boolean(root.querySelector("#local-recursive")?.checked);
+      view.localPath = (input?.value || "").trim();
+      view.localRecursive = recursive;
+      view.localError = "";
+      view.localBusy = true;
+      view.localPicked.clear();
+      const button = root.querySelector('[data-act="local-scan"]');
+      if (button) { button.disabled = true; button.textContent = "扫描中…"; }
+      try {
+        const result = await ws.materialsScan({ path: view.localPath, recursive });
+        view.localFiles = Array.isArray(result.files) ? result.files : [];
+        view.localInfo = { folder: result.folder, truncated: result.truncated, limit: result.limit };
+        toast(`扫描到 ${fmt.n(view.localFiles.length)} 个文件（图片 ${fmt.n(result.images)} · 视频 ${fmt.n(result.videos)}）`, "ok");
+      } catch (error) {
+        view.localFiles = [];
+        view.localInfo = null;
+        view.localError = error.message || "扫描失败";
+        toast(view.localError, "err");
+      } finally {
+        view.localBusy = false;
+        if (button) { button.disabled = false; button.textContent = "扫描"; }
+        refreshLocal(root);
+      }
+      return;
+    }
+    if (action === "local-all") {
+      view.localFiles.forEach((row) => view.localPicked.add(row.path));
+      refreshLocal(root);
+      return;
+    }
+    if (action === "local-none") {
+      view.localPicked.clear();
+      refreshLocal(root);
+      return;
+    }
+    if (action === "local-copy-path" || action === "local-copy-name") {
+      const picked = view.localFiles.filter((row) => view.localPicked.has(row.path));
+      if (!picked.length) {
+        toast("先勾选文件（或点「全选」）", "warn");
+        return;
+      }
+      const asPath = action === "local-copy-path";
+      const text = picked.map((row) => (asPath ? row.path : row.name)).join("\r\n");
+      try {
+        const ok = await copyText(text);
+        toast(ok ? `已复制 ${picked.length} 个${asPath ? "路径" : "文件名"}`
+          : "复制失败：浏览器不允许写剪贴板", ok ? "ok" : "err");
+      } catch (error) {
+        toast(`复制失败：${error.message}`, "err");
+      }
+      return;
+    }
     if (view.busy) return;
     view.busy = true;
     try {
@@ -209,6 +408,62 @@ function assetTable(rows, shopLabels) {
     rowAttrs: (row) => `data-act="open-asset" data-id="${esc(row.task_id)}"`,
     onEmpty: "当前筛选下暂无素材资产：先在生产任务里读取商品素材，或用浏览器扩展采集一次商品页。",
   });
+}
+
+function localTable() {
+  const rows = localRows();
+  if (!rows.length) {
+    const reason = view.localFiles.length
+      ? `当前筛选（${view.localKind === "image" ? "图片" : "视频"}）下没有文件。`
+      : (view.localError
+        ? "扫描失败，见上面的提示。"
+        : "还没扫描：填上面的文件夹路径，点「扫描」。只读扫描，不会改动任何文件。");
+    return `<div class="empty-row">${reason}</div>`;
+  }
+  return `<div class="list">${rows.map((row) => `
+    <div class="list-row" style="align-items:flex-start;gap:10px">
+      <input type="checkbox" data-local-pick="${esc(row.path)}" ${row.picked ? "checked" : ""}>
+      <a href="${esc(fileUrl(row.path))}" target="_blank" rel="noopener" style="line-height:0;flex:0 0 auto">
+        <img src="${esc(thumbUrl(row.path))}" alt="${esc(row.name)}" loading="lazy"
+             style="width:72px;height:96px;border-radius:6px;border:1px solid var(--line,#e5e7eb);
+                    ${row.kind === "video"
+                      ? "object-fit:contain;background:#0f172a"
+                      : "object-fit:cover"}">
+      </a>
+      <div class="grow" style="min-width:0">
+        <div class="strong truncate" title="${esc(row.name)}">${esc(row.name)}</div>
+        <div class="sub mono truncate" title="${esc(row.path)}" style="font-size:11px">${esc(row.path)}</div>
+      </div>
+      <div class="hint" style="white-space:nowrap">${row.kind === "video" ? "视频" : "图片"} · ${humanSize(row.size)}</div>
+    </div>`).join("")}</div>`;
+}
+
+function refreshLocal(root) {
+  const host = root.querySelector("#local-host");
+  if (host) host.innerHTML = localTable();
+  const counter = root.querySelector("#local-count");
+  if (counter) {
+    counter.textContent = view.localInfo
+      ? `${fmt.n(view.localFiles.length)} 个文件` : "尚未扫描";
+  }
+  // 分段按钮的计数与选中态一起刷新
+  const segmented = root.querySelector("#local-kind");
+  if (segmented) {
+    segmented.innerHTML = [["all", "全部", view.localFiles.length],
+      ["image", "图片", localKindCount("image")],
+      ["video", "视频", localKindCount("video")]]
+      .map(([code, label, count]) => `<button type="button" data-local-kind="${code}"
+        class="${view.localKind === code ? "on" : ""}">${label}<span class="count">${fmt.n(count)}</span></button>`)
+      .join("");
+  }
+  const summary = root.querySelector("#local-summary");
+  if (summary) {
+    summary.innerHTML = `扫描结果 ${fmt.n(visibleLocalRows().length)}/${fmt.n(view.localFiles.length)} 个 ·
+      已勾选 <span id="local-picked-label">${fmt.n(view.localPicked.size)}</span>`;
+  } else {
+    const label = root.querySelector("#local-picked-label");
+    if (label) label.textContent = `${fmt.n(view.localPicked.size)}`;
+  }
 }
 
 function shopScoped(rows, shop) {

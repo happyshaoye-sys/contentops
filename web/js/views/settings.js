@@ -39,11 +39,14 @@ let cache = {
   credentials: {},
   channels: [],
   source_levels: [],
+  topic: {},
 };
 let handler = null;
 
 export async function render(root, ctx) {
   const data = await ws.settings();
+  let topic = { topic: "", has_topic: false };
+  try { topic = await ws.guangheTopic(); } catch { /* 旧版后端没有这个接口时忽略 */ }
   cache = {
     settings: data.settings || {},
     shops: data.shops || [],
@@ -54,6 +57,7 @@ export async function render(root, ctx) {
     credentials: data.credentials || {},
     channels: data.channels || [],
     source_levels: data.source_levels || [],
+    topic: topic || {},
   };
   paint(root);
   handler = (action, target) => act(action, target, ctx, root);
@@ -67,7 +71,8 @@ export async function render(root, ctx) {
 }
 
 function paint(root) {
-  const { settings, shops, jimeng, publishers, seedance, catalog, credentials, channels, source_levels } = cache;
+  const { settings, shops, jimeng, publishers, seedance, catalog, credentials, channels,
+    source_levels, topic } = cache;
 
   root.innerHTML = `
     <span hidden data-view="${VIEW}"></span>
@@ -262,6 +267,33 @@ function paint(root) {
     <div class="card">
       <div class="card-head">
         <div>
+          <h3>光合话题活动</h3>
+          <p>光合发图文 / 发视频时自动挂的官方话题</p>
+        </div>
+        <div>${topic.has_topic ? chip("pass", "已设置") : chip("block", "未设置（跳过）")}</div>
+      </div>
+      <div class="card-body">
+        <div class="field-row">
+          <label class="field">话题名
+            <input id="gh-topic" type="text" maxlength="40" value="${esc(topic.topic || "")}"
+                   placeholder="例如 秋冬时髦新穿搭">
+            <small>必须是平台「话题选择」里真实存在的官方话题名；留空则发布时跳过选话题</small>
+          </label>
+        </div>
+        <div class="inline-actions mt-8">
+          <button class="btn btn-primary btn-sm" type="button" data-act="guanghe-topic-save">保存话题</button>
+          <button class="btn btn-sm" type="button" data-act="guanghe-topic-clear">清空（不挂话题）</button>
+          <span class="pill-note">当前：${topic.has_topic ? esc(topic.topic) : "未设置"}</span>
+        </div>
+        <p class="hint mt-8">发布时的流程：点「点击添加话题」→ 搜索该话题 → 点结果行 → 确认提交。
+          找不到只记一步失败（<span class="mono">ok=false</span>），<strong>不会阻断发布</strong>。
+          话题名要去平台「话题选择」弹层里抄——中台读不到官方列表（要读列表得改扩展）。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
           <h3>扩展与接入</h3>
           <p>页面自动化（RPA）通道依赖集团店浏览器中的本地扩展</p>
         </div>
@@ -434,6 +466,27 @@ async function act(action, target, ctx, root) {
     return;
   }
 
+  if (action === "guanghe-topic-save") {
+    const next = value("gh-topic").trim();
+    try {
+      const result = await ws.setGuangheTopic({ topic: next });
+      toast(result.message || "话题已保存", "ok");
+      await ctx.reload();
+    } catch (error) {
+      toast(error.message || "保存失败", "err");
+    }
+    return;
+  }
+  if (action === "guanghe-topic-clear") {
+    try {
+      const result = await ws.setGuangheTopic({ topic: "" });
+      toast(result.message || "已清空，发布时跳过选话题", "ok");
+      await ctx.reload();
+    } catch (error) {
+      toast(error.message || "清空失败", "err");
+    }
+    return;
+  }
   if (action === "publisher-save") {
     const publishUrl = value("pub-url");
     const statusUrl = value("pub-status");

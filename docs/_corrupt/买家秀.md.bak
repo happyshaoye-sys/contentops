@@ -1,0 +1,550 @@
+﻿# 涔板绉€ 路 涓彴闆嗘垚璇存槑锛?026-11-30锛?
+
+## 涓€銆佹灦鏋勯€夋嫨
+
+绱犳潗澶у笀鐨?prompt 宸ョ▼涓庣敓鍥捐兘鍔涢兘鍦ㄨ嚜瀹跺悗绔紝鎵€浠?*涓彴涓嶅啀閲嶅啓**锛岃€屾槸锛?
+
+```
+涓彴 Flask锛坈ontentops/buyershow.py锛?  鈫?鐘舵€佹満 / 骞傜瓑 / 鐐规暟宸璁拌处 / 娴佹按绾胯皟搴?
+        鈹?鐩磋繛锛堟寔鏈?ps_token锛?
+        鈻?
+app.petermiao1996.top锛堢礌鏉愬ぇ甯堝悗绔級   鈫?鍦烘櫙瑙勫垝銆佸嚭鍥俱€佹枃妗堛€佸浘搴?
+        鈹?
+鎵ц绔?Chrome 鎵╁睍锛坧roduct-page-extension锛?
+        鈹斺攢 娣樺疂渚?RPA锛氬浘鐗囩┖闂翠笂浼?鈫?瀹℃牳 鈫?绉嶈崏鍙戝竷锛堝緟鍋氾級
+```
+
+## 浜屻€佸凡瀹炴祴鐨勬帴鍙ｅ绾︼紙2026-11-30锛宼oken 鐩磋繛楠岃瘉锛?
+
+| 鎺ュ彛 | 鐢ㄩ€?| 鍏抽敭杩斿洖 |
+| --- | --- | --- |
+| `GET /api/me` | 棰濆害 | `balance_points`銆乣buyer_show_grid4_points`锛堢ず渚嬶細45 鐐?/ 4 鐐规瘡绡囷級 |
+| `POST /api/upload?classify=false` | 涓诲浘鎹?OSS key | multipart 瀛楁 `file` 鈫?`{input_oss_key}` |
+| `POST /api/buyer-show/scene-plan` | 鍦烘櫙瑙勫垝 | `{scenes:[{zh,en,axes:{location,action,camera,light},custom}], product:{features,wearer,is_intimate}, source, unit_points}` |
+| `POST /api/buyer-show/grid4` | 寤哄崟鍑哄浘锛堜竴鍗?4 寮狅級 | `{task_id, set_id, reused, unit_points}` |
+| `GET /api/tasks/{id}` | 杞 | `status=done/failed/running`銆乣output_image_oss_keys[]`銆乣charged_points`銆乣requested_engine` |
+| `POST /api/search-material/copy` | 鏂囨 | `{variants:[{title,body,topics}]}` |
+| `GET /api/image/{key}?raw=1` | 鍙栧浘 | 瀛楄妭娴?|
+
+**韪╄繃鐨勫潙锛堝凡淇級**锛歚prompts` 閲屼紶 `None` 鏃?`str(None)` 浼氬彉鎴愬瓧绗︿覆 `"None"`锛屽悗绔細鎶婂綋鎴?
+銆岀敤鎴疯嚜瀹氫箟鍦烘櫙銆嶅苟鍖呰繘 `<untrusted_customer_json>`锛屽鑷?`zh` 鍙?null銆傜幇鍦ㄧ粺涓€ `_clean_prompt()` 褰掍竴鎴?`None`銆?
+
+## 涓夈€佷腑鍙颁晶瀹炵幇
+
+`contentops/buyershow_client.py`锛氱函 stdlib 鐨?HTTP 瀹㈡埛绔紙`me / upload_image / scene_plan / grid4 /
+task / copy / image_bytes`锛夛紝閿欒褰掍竴鎴?`PlatformError(code, retryable)`銆?
+
+`contentops/buyershow.py`锛氱紪鎺掑眰锛岃涔夌収鎼礌鏉愬ぇ甯堥噷楠岃瘉杩囩殑鍋氭硶锛?
+
+| 鏈哄埗 | 瀹炵幇 |
+| --- | --- |
+| 涓€鍗曞浐瀹?4 寮?| 鍑哄浘瀹屾垚 `len(image_keys) !== 4` 鐩存帴鍒ゅけ璐ュ苟閫€鐐?|
+| 骞傜瓑 | `req_id = run:pid:p{搴忓彿}:a{娆℃暟}` 鈫?`client_request_id`锛涘凡寤哄崟鐨勭瘒鍙疆璇笉閲嶅缓 |
+| 鐐规暟宸璁拌处 | `_charge()`锛氬厛鎸夊缓鍗曞洖鎵ц锛屽畬鎴愭椂鐢?`charged_points` 瑕嗙洊锛涘け璐ュ綊闆?|
+| 骞跺彂 | 鍦ㄩ 鈮?3 鍗曪紙`CONCURRENCY`锛夛紱澶氬嚭鏉ョ殑绡囧仠鍦?`new`锛岄〉闈㈡樉绀恒€屾帓闃熶腑 路 绛夊墠闈㈢瘒鍑哄畬锛堝苟鍙?3锛夊啀涓嬪崟銆?|
+| 杞 | 3 绉掞紱鍗曠瘒 20 鍒嗛挓娌″嚭鍥?鈫?`unconfirmed`锛堜笉閲嶅缓銆佷笉鎹㈠彿閲嶄笅锛?|
+| 鍦烘櫙/鏂囨 | 鎸夊晢鍝佸悇鍋氫竴娆★紝鍦烘櫙閫愮瘒涓嶅悓銆佹枃妗堟寜搴忓彿鍙栦笉鍚?variant |
+| 瀹℃牳 | `review()`锛歚discard` 鎴栨寜鍕鹃€?`publish`锛堟瘡绡囪嚦灏戠暀 3 寮狅級 |
+
+琛細`buyershow_runs` / `buyershow_items` / `buyershow_posts`锛堥娆¤皟鐢ㄨ嚜鍔ㄥ缓锛夈€?
+
+`engine.worker` 姣忚疆棰濆璺?`buyershow.tick()`锛屽紓甯镐笉褰卞搷 RPA 娲惧崟銆?
+
+## 鍥涖€佹帴鍙?
+
+```powershell
+# 1) 浠庢祻瑙堝櫒璇讳竴娆?token锛堟墽琛岀 chrome.cookies 璇?ps_token + 椤哄甫鏍￠獙 /api/me锛?
+D:\python\python.exe tools/buyershow.py token
+# 2) 寮€涓€鎵癸紙涓诲浘鍙互鏄湰鍦拌矾寰勬垨 http(s) URL锛?
+D:\python\python.exe tools/buyershow.py start 1068905091417 "<涓诲浘URL>" --count 1
+# 3) 鐩繘搴?/ 鐪嬬粨鏋?
+D:\python\python.exe tools/buyershow.py watch <run_id>
+D:\python\python.exe tools/buyershow.py state <run_id>
+# 4) 鍙獙璇佸満鏅紙涓嶅缓鍗曘€佷笉鎵ｇ偣锛?
+D:\python\python.exe tools/buyershow_scene.py <run_id> 2
+```
+
+瀵瑰簲 HTTP锛歚POST /api/buyershow/token`銆乣POST /api/buyershow/start`銆乣GET /api/buyershow/state`銆?
+`POST /api/buyershow/review`銆?
+
+## 浜斻€佸疄娴嬬粨鏋滐紙2026-11-30 16:30锛?
+
+`bs-1796027357-9f8d8f4d`锛氬晢鍝?1068905091417锛? 绡?鈫?鍑哄浘 4 寮犮€佸疄鎵?4 鐐广€佺姸鎬?done銆?
+
+鐢熸垚鐗╃ず渚嬶紙鐪熷疄浜у浘锛夛細
+```
+https://app.petermiao1996.top/api/image/outputs/f4999c6348b076528c48f488136bdf4d/buyer_show_grid4_1.jpg
+鈥?_2.jpg / _3.jpg / _4.jpg
+```
+
+璇诲洖鐨勫厓淇℃伅绀轰緥锛?
+```
+product: {features: "Light wash blue wide-leg denim jeans with high waist and contrasting
+          structured side seam panels", wearer: "women", is_intimate: false}
+scene:   鏀剁撼绛愭斁缃湪鍗у鍦版澘涓娾€?/ In an apartment bedroom, the jeans rest neatly in a woven
+         storage basket鈥?axes:{location:"in a storage basket", action:"viewed from its reverse side",
+         camera:"full product view from a doorway", light:"gentle twilight ambient light"}
+copy:    3 鏉?{title, body, topics}
+```
+
+## 鍏€佸墠绔鍥撅紙宸插畬鎴愶級
+
+宸︿晶銆岃祫婧?鈫?涔板绉€銆嶏細濉晢鍝侊紙`鍟嗗搧ID 涓诲浘URL` 姣忚涓€鏉★級銆佸鏁般€侀鏍硷紙浜у搧/妯＄壒锛夈€佹瘡濂楁彁绀鸿瘝锛?
+鐐广€屽紑璺戯紙鍑哄浘锛夈€嶁啋 鐩存帴璋冨悗绔嚭鍥撅紱杩涘害涓庡浘澧欏疄鏃跺彲鐪嬶紝鍥惧彲鐐瑰紑澶у浘銆?
+鎵规鍒楄〃 鈫?鐐广€屾煡鐪嬨€嶇湅姣忕瘒鐨勫満鏅?鏂囨/4 寮犲浘锛涖€屾彁浜ゅ彂甯冦€嶄細鍏堟帓鍥剧墖绌洪棿涓婁紶锛屻€岃繖鎵逛笉鍙戙€嶅彧鏍囪銆?
+
+鎺ュ彛瀵瑰簲锛歚buyershowList / buyershowState / buyershowStart / buyershowReview / buyershowToken`銆?
+
+## 涓冦€佸浘鐗囩┖闂翠笂浼狅紙宸插畬鎴愬苟瀹炴祴锛?
+
+鍔ㄤ綔 `buyershow_space_upload`锛堟墽琛岀锛夛細
+
+1. 鎵撳紑銆屾垜鐨勫浘鐗?瑙嗛銆嶏紙`qn.taobao.com/.../mine-material/sucai-tu`锛夆啋 鍒囥€屽浘鐗囥€峵ab锛?
+2. 鐐广€屼笂浼犳枃浠躲€嶏紝鎶?4 寮犲浘鐢?*鍚庡彴浠ｅ彇 base64**銆侀〉闈㈤噷缁勬垚 4 涓?File 涓€娆℃€у杩?file input锛?
+3. 鏂囦欢鍚嶇粺涓€ `绉嶈崏<run6>-<鍟嗗搧灏?>p<绡囧彿>-1..4.jpg`锛?*鍏抽敭璇嶅湪鏂囦欢鍚嶉噷**锛屽彂甯冮〉鎸夊畠鎼滈€夛級锛?
+4. 绛夐〉闈㈡姤銆孨 涓枃浠朵笂浼犳垚鍔熴€嶁啋 鐐广€岀‘瀹氥€嶏紱
+5. 鎸夊叧閿瘝鍥炴煡锛?*鏁颁笉鍚屾枃浠跺悕**锛堜笉鏄崱鐗囨暟锛夌‘璁?4 寮犻兘鍦ㄣ€?
+
+瀹炴祴锛?026-11-30锛夛細`濉炲叆 4 寮犲浘=True` 鈫?`uploaded: 4` 鈫?鍙鍥炴煡
+`{"count": 4, "names": ["绉嶈崏8d8f4dp1-1.jpg" 鈥?"-4.jpg"]}` 鉁?
+
+閾捐矾锛氬鏍?`publish` 鈫?姣忕瘒绠楀叧閿瘝銆佹帓闃熶笂浼狅紙`buyershow_posts.space_rpa`锛夆啋
+`tick._follow_uploads()` 璺熷洖鎵?鈫?`publish='space_ready'` 鎴?`upload_failed`銆?
+
+### 韪╄繃鐨勫潙
+
+- **鍥炴煡鍒ゆ嵁**锛氬垪琛ㄥ崱鐗囦細鎶婂涓枃浠舵覆鏌撳湪鍚屼竴鍧楁枃鏈噷锛屾寜銆屽崱鐗囦釜鏁般€嶅彧鏁板埌 2 寮?鈫?璇垽澶辫触銆?
+  鏀规垚鎸夊叧閿瘝姝ｅ垯鏀堕泦**涓嶅悓鏂囦欢鍚?*鍘婚噸璁℃暟銆?
+- **浣滅敤鍩?*锛歚verify_only`锛堝彧璇诲洖鏌ワ級鏃朵笂浼犲潡琚?`else` 璺宠繃锛宍hit` 鏈畾涔?鈫?鏁存潯鍔ㄤ綔鎶?
+  `hit is not defined`銆傚凡鎶?`let hit` 鎻愬埌鍧楀銆?
+- **銆屾彁浜ゅ彂甯冦€嶇偣浜嗕竴涓?500**锛歚review()` 鍥炴墽閲屽甫浜?`ok=True`锛宎pi 灞傚張鏄?
+  `jsonify(ok=True, **result)` 鈫?`got multiple values for keyword argument 'ok'`銆?
+  鍥炴墽閲屼笉瑕佸 `ok`锛坉iscard/publish 涓ゅ閮藉幓鎺変簡锛夈€?
+- **鍗虫ⅵ鍥剧殑鍙栧浘鍦板潃**锛歚local:` 鍓嶇紑鐨勫浘涓嶈兘鐢?`origin/api/image/<key>`锛堥偅鏄钩鍙板悗绔殑
+  OSS key 閫氶亾锛夛紝蹇呴』缁欐墿灞?`http://127.0.0.1:18765/api/buyershow/image?key=local%3A...`锛?
+  鍗冪墰椤甸潰鏄叕缃?HTTPS锛屾潵鎷?127.0.0.1 灞炰簬銆屽叕缃戣闂湰鍦扮綉缁溿€嶏紝鎵€浠ヨ鎺ュ彛
+  **GET 涓?OPTIONS 閮借甯?`Access-Control-Allow-Private-Network`**锛屽惁鍒?fetch 鐩存帴琚帎锛?
+  涓婁紶 0 寮犮€佸洖鏌ユ姤銆屾寜鍏抽敭璇嶅彧鏌ュ埌 0 寮犮€嶃€?
+- **鍏抽敭璇嶆挒杞?*锛氬叧閿瘝鍘熸潵鍙敤 `run 灏惧彿 + 绡囧彿`锛屽悓鎵规涓や釜鍟嗗搧鐨勩€岀 1 绡囥€嶉兘鍙?
+  `绉嶈崏6e728fp1` 鈫?鍥剧墖绌洪棿鍥炴煡鍒嗕笉娓呮槸璋佺殑鍥俱€傜幇鍦ㄥ甫鍟嗗搧灏?4 浣嶏細
+  `绉嶈崏6e728f-6772p2`銆?
+- **閲嶅鎻愪氦**锛歚publish` 宸叉槸 `uploading/uploaded/published` 鐨勭瘒涓嶅啀鎺掗槦锛堝洖鎵ч噷鏈?`skipped`锛夛紱
+  鍘嗗彶澶辫触/鍗′綇鐨勭瘒鐢?`tools/buyershow_reset_publish.py <run_id> [all]` 閲嶇疆锛堜細椤哄甫鍙栨秷闃熷垪閲岀殑鏃т换鍔★級銆?
+
+## 鍏箣浜屻€佺敓鍥鹃€氶亾锛氬嵆姊︼紙2026-11-30 鎺ュ叆锛屽凡瀹炴祴锛?
+
+璁剧疆椤?`buyershow_provider`锛歚platform`锛堥粯璁わ紝鍘熷悗绔?nano-banana锛夋垨 `jimeng`锛?*鍗虫ⅵ鍥剧敓鍥?*锛夈€?
+銆屼拱瀹剁銆嶉〉椤堕儴鏈変笅鎷夊彲鐩存帴鍒囨崲銆?
+
+鍗虫ⅵ妯″紡鐨勫疄闄呴摼璺紙`contentops/jimeng_image.py`锛屽皝瑁?`tools/jimeng-canvas/bin/dreamina-canvas.exe`锛夛細
+
+```powershell
+# 1) 涓诲浘鐧昏鎴愬嵆姊﹁祫婧愶紙鏀寔 --source-url 鎴?--file锛?
+dreamina-canvas resource upload --project-id <proj> --source-url <涓诲浘URL> --type image
+# 2) 鍥剧敓鍥撅紝涓€娆″嚭 4 寮?
+dreamina-canvas node create image --project-id <proj> --mode i2i --model seedream_4.7 `
+  --title "<pid pN>" --prompt "<鍦烘櫙鑻辨枃 + 闅忔墜鎷嶇害鏉?" --ratio 3:4 --resolution 2K `
+  --count 4 --ref res:<resourceId> --run --wait --timeout 4m
+# 3) 涓嬭浇浜х墿
+dreamina-canvas resource download <resourceId> --project-id <proj> -o <鏈湴璺緞>
+```
+
+瀹炴祴锛坄bs-1796032140-d9dce26b`锛屽晢鍝?1000006456772锛夛細**4 寮犲叏鍑?*锛?728脳2304锛?:4锛夛紝
+姣忓紶 4.5~5.2MB PNG锛岃惤鍦?`data/output/buyershow/<run_id>/`锛屽洖鎵?key 璁?`local:<鐩稿璺緞>`锛?
+椤甸潰缁?`/api/buyershow/image?key=local:...` 鍚屾簮棰勮锛堝疄娴?200 image/png 4.7MB锛夈€?
+
+瀹炵幇瑕佺偣锛堣俯杩囩殑鍧戦兘鍦ㄨ繖锛夛細
+
+- **`--run` 鏃跺弬鑰冨浘蹇呴』鏄?`res:<id>` 鎴?`node:<id>`**锛屼紶 `uri:` 浼氭姤
+  銆孏eneration reference type uri is not supported when saving a node銆嶏紱**dry-run 涓嶆鏌ヨ繖鏉?*锛?
+  鎵€浠ヤ笉瑕佸彧鐪?dry-run 閫氳繃灏卞綋鐪熴€?
+- **鍙傝€冨浘鏉ユ簮**锛氱敤绱犳潗搴撲富鍥撅紙`resolve_main_image`锛屾湰鍦版枃浠舵垨 alicdn 鍏綉 URL锛夛紝
+  涓嶈兘鐢ㄥ師鍚庣鐨?`uploads/...` OSS key锛堝嵆姊﹁涓嶅埌锛夈€?
+- **鍦烘櫙/鏂囨浠嶈蛋鍘熷悗绔?*锛堢函鏂囨湰銆佷究瀹滐級锛屽彧鏈夌敓鍥炬崲鎴愬嵆姊︼紱鎵€浠?tick 閲屽厛瑙勫垝鍦烘櫙/鏂囨鍐嶅垎娴佺敓鍥俱€?
+- **鐢熸垚鏄?40~90 绉掔骇**锛歚_submit_jimeng` 鎶婄瘒鏍囨垚 `generating` 鍚?*璧风嫭绔嬬嚎绋?*璺戯紝
+  涓嶉樆濉炶皟搴︾嚎绋嬶紙鍚﹀垯 RPA 娲惧崟浼氳鎷栦綇锛夈€?
+- **鎵╁睍鍚嶆寜 contentType 绾犳**锛氭湇鍔＄杩斿洖 PNG 浣嗚矾寰勫彲鑳芥槸 `.jpg`锛屼笅杞藉悗鎸?`contentType` 鏀瑰悕锛?
+  鍚﹀垯娴忚鍣?鍥剧墖鏍￠獙浼氳涓烘牸寮忎笉绗︺€?
+- 鐐规暟璁?0锛堝嵆姊﹁蛋绉垎锛夛紝`quote.maxCredits` 鐢?CLI 鍥炴墽缁欏嚭銆?
+- **鎶ヤ环鎸夐€氶亾璧?*锛?026-11-30 淇級锛歚create_run` 閲?`unit_points` 鍦?jimeng 閫氶亾鐩存帴璁?0锛?
+  `/api/buyershow/start` 鍥炴墽甯?`provider`/`unit_points`/`quote_points`锛?
+  `GET /api/buyershow/provider` 鍚屾椂杩斿洖 `unit_points`/`balance`锛?
+  椤甸潰椤堕儴璇存槑銆佺‘璁ゅ脊绐椼€佸紑璺?toast 閮芥寜鎵€閫夐€氶亾鏄剧ず锛堝嵆姊?= 銆屼笉鎵ｄ腑鍙扮偣鏁般€嶏級锛?
+  涓嶅啀鍐欐銆屾寜 4 鐐?绡囥€嶃€傚巻鍙叉壒娆″凡鐢?`tools/fix_jimeng_unit_points.py` 褰掗浂銆?
+- **鍗虫ⅵ绡囦笉杩?task 杞**锛歚tick` 鍙疆璇?`submitted`锛堝钩鍙板悗绔笅鍗曪級鐨勭瘒锛?
+  `generating` 鐨勭瘒鐢卞嵆姊﹁嚜宸辩嚎绋嬫敹灏撅紱瓒呰繃 20 鍒嗛挓娌″洖鎸夊け璐ヨ璐︼紝閬垮厤姘歌繙鍗′綇銆?
+
+## 涓冦€佸浘鐗囬瑙堬紙鍚屾簮浠ｇ悊锛?
+
+椤甸潰 CSP 鏄?`img-src 'self' data: blob:`锛屽鍩熷浘浼氳鎷︼紝鎵€浠ュ浘鐗囩粺涓€璧?
+`GET /api/buyershow/image?key=...`锛歚local:` 鍓嶇紑璇绘湰鍦扮鐩橈紝鍏朵綑鐢变腑鍙板甫 token 鍘诲悗绔彇銆?
+瀹炴祴锛氬鍩熺洿杩?302銆佷唬鐞?200 `image/jpeg` 1.18MB锛涙湰鍦板嵆姊︿骇鐗?200 `image/png` 4.7MB銆?
+
+## 涓冧箣浜屻€佷富鍥炬潵婧愶細鍏ㄨ嚜鍔紙2026-11-30 瀹炴祴锛?
+
+鍙～鍟嗗搧 ID 灏辫锛屼腑鍙拌嚜宸辨壘涓诲浘锛?
+
+1. `workflow.load_browser_materials(product_id, shop_id)`锛堝凡閲囬泦鐨勭礌鏉愬簱锛屽甫鍝堝笇鏍￠獙锛夐噷鐨勭涓€寮狅紱
+2. 涓ユ牸鏍￠獙涓嶉€氳繃鎴栨病鏈?鈫?鐩存帴璇?`manifest.json` 閲岀殑 `reference` 鍘熷 URL锛坅licdn 鍏綉鍦板潃锛屽彲鐩存帴涓婁紶锛夛紱
+3. 榛樿搴楅摵 `local` 涓嬫病鏈?鈫?**鎵?`data/browser-materials/*/<鍟嗗搧ID>` 鐨勬墍鏈夊簵閾虹洰褰?*鍐嶈瘯涓€娆°€?
+
+鍓嶇銆屽紑璺戙€嶆椂浼氭妸椤舵爮褰撳墠搴楅摵涓€璧蜂紶涓婂幓锛坄shop`锛夛紝閬垮厤钀藉埌榛樿搴楅摵 `local` 涓娿€?
+
+瀹炴祴锛堜綑棰濇墸 4 鐐癸級锛氬晢鍝?`1000006456772` / `979734579639` 閮?*娌″～涓诲浘**锛?
+鍥炴墽 `image: https://gw.alicdn.com/...` 鈫?涓婁紶鎹?OSS key 鈫?4 寮犲鍥剧敓鎴愬畬鎴愩€?
+
+## 鍏箣浜屻€佽繘鍒版棩甯稿彂甯冩祦閲岋紙2026-11-30锛?
+
+**銆屽彂甯冧腑蹇冦€嶉〉鏂板銆屼拱瀹剁寰呭姙銆嶅崱鐗?*锛坄GET /api/buyershow/todo`锛夛細
+鍒楀嚭鍥惧凡杩涘浘鐗囩┖闂淬€佺瓑浜哄伐鍒板钩鍙板彂甯冪殑閭ｅ嚑绡団€斺€斿晢鍝?/ 绡囧彿 / **鍥剧墖绌洪棿鍏抽敭璇?* / 鏍囬锛?
+姣忚涓変釜鎸夐挳锛歚澶嶅埗鏂囨`锛堟爣棰?姝ｆ枃+璇濋锛夈€乣閲嶆柊鏍稿`锛堝彧璇诲洖鏌ヤ笂浼狅紝涓嶆墸鐐癸級銆乣鏍囪宸插彂甯僠銆?
+
+銆岃祫婧?鈫?涔板绉€銆嶉〉閲屾瘡绡囦篃鏈夊悓鏍风殑鎿嶄綔鍒楋紝涓ゅ鐘舵€佷竴鑷达紙閮藉啓鍥?`buyershow_posts.publish`锛夈€?
+
+閰嶅涓や釜淇锛?
+
+- **`topics` 瑙ｆ瀽 bug**锛氬悗绔繑鍥炵殑鏄瓧绗︿覆锛坄"#鏄剧槮鐗涗粩瑁?#闃旇吙"`锛夛紝鏃╂湡鎸夊瓧绗﹂亶鍘嗗瓨鎴愪簡
+  `["#","鏄?,"鐦?,鈥`銆傚凡鍦?`buyershow_client.copy()` 淇锛屽苟鐢?`tools/buyershow_fix_topics.py`
+  鎶婂巻鍙?3 琛岃剰鏁版嵁杩樺師鎴?`["#鏄剧槮鐗涗粩瑁?,"#闃旇吙"]`銆?
+- **璇垽鏁戝洖**锛歚POST /api/buyershow/reverify {keyword, expect}` 鍙鍥炴煡鍥剧墖绌洪棿锛?
+  鍥炴煡鎴愬姛鍚?`finish_buyershow_space_upload` 浼氭妸璇ュ叧閿瘝瀵瑰簲鐨勭瘒浠?`upload_failed` 缈绘垚
+  `space_ready`锛堝疄娴嬶細`绉嶈崏8d8f4dp1` 浠?upload_failed 鈫?space_ready / verified锛屾棤闇€閲嶆柊涓婁紶锛夈€?
+
+## 涓冧箣涓夈€佸洖褰掓祴璇曪紙`tests/test_buyershow.py`锛?3 鏉″叏缁匡級
+
+绾?stdlib `unittest`銆佷笉鑱旂綉涓嶆墸鐐癸紝鐢ㄥ亣瀹㈡埛绔?+ 鍐呭瓨搴撹鐩栫紪鎺掑眰鐨勫叧閿笉鍙橀噺锛?
+
+```powershell
+D:\python\python.exe -m unittest tests.test_buyershow -v
+```
+
+瑕嗙洊鐐癸細骞傜瓑閿牸寮忋€佸弬鏁版牎楠屻€佺己涓诲浘钀?failed銆?*涓€鍗曞繀椤?4 寮?*锛堜笉瓒冲垯澶辫触骞堕€€鐐癸級銆?
+**宸插嚭鍥剧殑绡囦笉鍐嶅缓鍗?*锛堥槻閲嶅鎵ｇ偣锛夈€?*20 鍒嗛挓瓒呮椂缈?unconfirmed**銆佺偣鏁板樊棰濊璐︺€?
+瀹℃牳鍕鹃€夛紙姣忕瘒鈮? 寮狅級銆乨iscard銆佹爣璁板凡鍙戝竷鎺ㄦ壒娆＄姸鎬併€乼odo 鍙垪 space_ready/upload_failed銆?
+鐘舵€佹眹鎬汇€?
+
+### 椤哄甫淇帀鐨勪竴涓湡 bug
+
+**瓒呮椂姘歌繙涓嶈Е鍙?*锛氬師瀹炵幇鐢?`updated_at` 绠楃瓑寰呮椂闀匡紝鑰屾瘡杞疆璇㈤兘浼氬埛鏂板畠 鈫?20 鍒嗛挓姘歌繙鍒颁笉浜嗐€?
+鏂板 `submitted_at`锛堝缓鍗曟椂闂达級锛岃秴鏃舵寜瀹冪畻锛沗test_task_timeout_flips_unconfirmed` 閿佷綇杩欎釜琛屼负銆?
+
+## 鍏€佸彂甯冿細璧?review 妯″紡闂幆锛堜笌绱犳潗澶у笀涓€鑷达紝宸插疄娴嬶級
+
+瀵圭収绱犳潗澶у笀鐨勪拱瀹剁鏃ュ織鍙互鐪嬪嚭锛氬畠鐨勪拱瀹剁涔熸槸 **`publishMode='review'`**鈥斺€?
+鍑哄浘 鈫?4 寮犲浘杩涘浘鐗囩┖闂达紙鍏抽敭璇?`绉嶈崏<灏惧彿>`锛夆啋 **鍋滃湪銆屽緟瀹℃牳銆?*锛岀敱浜虹偣鍙戝竷銆?
+鎵€浠ヤ腑鍙拌繖鏉￠摼涓嶄緷璧栧彂甯冮〉鑷姩鍖栵紝闂幆鏄細
+
+1. 涓彴鍑哄浘 鈫?瀹℃牳 鈫?鑷姩涓婁紶鍥剧墖绌洪棿锛堝叧閿瘝 `绉嶈崏<run6>p<绡囧彿>`锛夆啋 `publish='space_ready'`
+2. 浜哄湪涓彴銆屼拱瀹剁銆嶈鍥鹃噷锛氱湅 4 寮犲浘 + 鏍囬/姝ｆ枃/璇濋 鈫?鐐广€屽鍒舵枃妗堛€?
+3. 浜哄埌骞冲彴锛堢鑽?涔板绉€鍙戝竷椤碉級绮樿创鏂囨銆佹寜鍏抽敭璇嶆悳閫?4 寮犲浘 鈫?鍙戝竷
+4. 鍥炰腑鍙扮偣銆屾爣璁板凡鍙戝竷銆嶁啋 `publish='published'`锛屽叏閮ㄦ爣瀹?鈫?鎵规 `status='published'`
+
+鎺ュ彛锛歚POST /api/buyershow/mark {run_id, product_id, idx, note}`銆?
+瀹炴祴 `bs-1796029222-80b7d011`锛氭爣璁板悗 `publish 鈫?published`銆佹壒娆?`status 鈫?published`銆乣remaining: 0`銆?
+
+### 鍙戝竷椤垫繁閾炬帴涓轰粈涔堟墦涓嶉€氾紙璇婃柇宸插畬鎴愶紝涓嶆槸缃戠粶锛?
+
+鐢?CDP Network 鎶撲簡鏁撮〉鍔犺浇锛坄buyershow_page_diag` 鍔ㄤ綔锛?28 鏉¤姹傦級锛?
+
+- **涓氬姟鎺ュ彛娌℃湁 4xx/5xx**锛岄〉闈㈣嚜宸辩殑 Script/Image 鍏ㄩ儴姝ｅ父锛?
+- 鍞竴鐨勫け璐ユ槸 `log.mmstat.com` / `d-gm.mmstat.com`锛堥樋閲岀粺璁″煁鐐癸紝琚湰鏈烘嫤鎴紝`net::ERR_CONNECTION_CLOSED`锛夛紝
+  涓?SPA 娓叉煋鏃犲叧锛?
+- 浣嗗唴瀹瑰尯濮嬬粓銆屽姞杞戒腑...銆嶏紝`document.readyState=complete`銆佹棤鍐呭 iframe 鈥斺€?
+  **鏄偅涓?SPA 璺敱鑷繁娌℃覆鏌?*锛堟繁閾炬帴杩涘叆鏃跺井搴旂敤鍒濆鍖栦笉璺戯級銆?
+
+缁撹锛?*娣遍摼鎺ユ殏鏃舵棤娉曟棤浜哄寲**銆傝嫢浠ュ悗瑕佸仛鍏ㄨ嚜鍔ㄥ彂甯冿紝闇€瑕佽繍钀ユ彁渚涗汉绫诲叆鍙?
+锛堝乏渚у摢涓彍鍗曘€佺偣瀹岀殑鍦板潃鏍?URL锛夛紝鎴戝啀琛ャ€屾偓鍋滃睍寮€瀛愯彍鍗?鈫?鐐瑰瓙椤?鈫?绛夎〃鍗曘€嶃€?
+`buyershow_publish` 鍔ㄤ綔锛堝惈 `dry_run`锛夊凡缁忓啓濂斤紝鍏ュ彛涓€閫氬氨鑳界敤銆?
+
+## 鍗佷竴銆佸厜鍚堝浘鏂囪嚜鍔ㄥ彂甯冿紙2026-12-01 鎵撻€氬苟鐪熷彂鎴愬姛锛?
+
+**鍙戝竷娓犻亾**锛氭窐瀹?*鍏夊悎骞冲彴**锛坄creator.guanghe.taobao.com` 鈫?鍐呭涓績銆屽彂鍥炬枃銆嶅悓涓€寮犺〃鍗曪紝
+瀹為檯缂栬緫鍣ㄦ槸 `huodong.taobao.com/wow/z/guang/gg_publish/gg-picture`锛夈€備綔鍝佽繘銆屽叕鍩熷鏍镐腑銆嶏紝瀹℃牳閫氳繃鍚庡叕鍩熷彲瑙併€?
+鍗冪墰鍏ュ彛锛歚qn.taobao.com/home.htm/content-center/home3` 鍙充笂瑙掋€屽彂瑙嗛 / 鍙戝浘鏂囥€嶃€?
+
+**鍏ュ彛缁撹锛堣俯鍧戯級**锛歚qn.taobao.com/home.htm/content-center/unifiedPublishContent` 娣遍摼鎺?
+姘歌繙鍗°€屽姞杞戒腑銆嶏紙SPA 寰簲鐢ㄤ笉鍒濆鍖栵級锛涗絾**鍏夊悎缂栬緫鍣ㄥ湴鍧€鐩村紑鏄ソ鐨?*锛屾墍浠ヨ嚜鍔ㄥ寲璧扮紪杈戝櫒 URL锛?
+`ensureContentEditor` 閲屽凡鏈夈€屽彂甯冧綔鍝?鈫?鍙戝浘鏂囥€嶇殑鍏滃簳銆?
+
+閾捐矾锛坄contentops/engine.enqueue_buyershow_guanghe` + 鎵╁睍 `content_publish` 鐨?image 鍒嗘敮锛夛細
+
+1. `POST /api/buyershow/guanghe {run_id, product_id, idx, dry_run, link_product_id}`锛?
+   `dry_run=true` 鍙～涓嶇偣鍙戝竷锛宍false` 鎵嶇湡鍙戯紱
+2. 鎵撳紑缂栬緫鍣?鈫?鐐广€屼笂浼犲浘鐗囥€嶁啋 绱犳潗搴撳脊灞?鈫?鐐广€屾湰鍦颁笂浼犮€嶏紱
+3. `DOM.setFileInputFiles` **涓€娆″ 4 涓粷瀵硅矾寰?*锛堝浘鍦?`data/output/buyershow/<run>/`锛夛紱
+4. 涓婁紶缁撴灉灞傚彸涓嬭鐐?*銆屽畬鎴愩€?*锛堜笉鐐瑰畠绱犳潗搴撴嬁涓嶅埌杩?4 寮狅級鈫?绱犳潗搴撳嬀閫夊墠 4 寮?鈫?鐐广€岀‘瀹氾紙N锛夈€嶏紱
+5. 濉爣棰橈紙鈮?0 瀛楋級銆佹鏂囥€佽瘽棰樸€佸垱浣滆€呭０鏄庛€屽惈AI鐢熸垚鍐呭銆嶏紱
+6. **鍏宠仈鍟嗗搧**锛氬彲浠ャ€屽浘鎷?A銆佹寕 B 鍙戙€嶁€斺€擿link_product_id` 鎸囧畾鎸傚摢涓晢鍝侊紱
+   鎸?ID 鎼滃埌鍙墿 1 寮犲崱灏辫瀹冿紝鎼滀笉鍒版垨鍖归厤涓嶈冻**瀹佸彲涓嶆寕**锛堝畨鍏ㄩ樆姝㈠彂甯冿級锛?
+7. 鐐广€岀珛鍗冲彂甯冦€嶁啋 鍥炴墽浣滃搧 ID锛堟湰娆?`799555280188860`锛夈€?
+
+**椋庢牸/鍙傛暟鎬庝箞璋冿紙2026-12-01锛?*锛氶〉闈㈡柊澧炲洓涓彲淇濆瓨椤癸紙涓嶇敤鏀逛唬鐮侊級锛?
+
+| 椤?| 璁剧疆閿?| 浣滅敤 |
+| --- | --- | --- |
+| 鍗虫ⅵ妯″瀷 | `buyershow_jimeng_model` | 13 涓疄娴嬪彲鐢ㄦā鍨嬶紙Seedream 4.7 / 4.5 / 5.0 Flash銆佸嵆姊?ImageMax銆佸浘鐗囨ā鍨?2.6 Pro/Flash銆?.5 Pro/Flash銆佺編瀛?V8.2銆丯-Pro/N-2.1銆丄nycook鈥︼級 |
+| 鐢诲箙 | `buyershow_gen_ratio` | `3:4`锛堥粯璁わ級/`1:1`/`4:3`/`9:16`/`2:3`/`16:9` |
+| 娓呮櫚搴?| `buyershow_gen_resolution` | `1K`/`2K`锛堥粯璁わ級/`4K` |
+| 椋庢牸琛ュ厖璇?| `buyershow_style_extra` | 杩藉姞鍒板嵆姊︽彁绀鸿瘝灏鹃儴锛堝銆岃兌鐗囬绮掓劅, 鏌斿厜, 閫嗗厜杞粨銆嶏級 |
+
+鎺ュ彛锛歚GET/POST /api/buyershow/gen`锛圥OST 閫愬瓧娈垫牎楠岋紝闈炴硶鍊?400锛夈€?
+`_run_jimeng_post` 姣忔鐢熸垚閮借涓€娆¤缃紝鎵€浠ユ敼瀹屼笅涓€鎵瑰氨鐢熸晥锛涘钩鍙板悗绔€氶亾涓嶅彈褰卞搷銆?
+銆岄鏍笺€嶄笅鎷夛紙浜у搧/妯＄壒锛変粛鍐冲畾 `style_hint` 涓庡悗绔満鏅鍒掞紱銆屾瘡濂楁彁绀鸿瘝銆嶆寜绡囩粰鍦烘櫙銆?
+
+
+**鍙備笌璇濋娲诲姩锛?026-12-01锛?*锛氬厜鍚堝彂甯冿紙鍙戝浘鏂?/ 鍙戣棰戝叡鐢ㄨ繖鏉￠摼璺級鍦ㄥ～瀹屾枃妗堛€佹寕瀹屽晢鍝佸悗锛?
+浼氳嚜鍔ㄥ幓銆屽弬涓庤瘽棰樻椿鍔ㄣ€嶉噷閫変竴涓畼鏂硅瘽棰橈細
+
+```
+鐐广€岀偣鍑绘坊鍔犺瘽棰樸€嶁啋 寮广€岃瘽棰橀€夋嫨銆嶁啋 鎼滅储妗嗚緭鍏ヨ瘽棰樺悕 鈫?鐐广€屾悳绱€?
+鈫?鐐圭粨鏋滈噷鐨勩€? 璇濋鍚嶃€嶁啋 鐐广€岀‘璁ゆ彁浜ゃ€嶁啋 鍥炵紪杈戝櫒鏍￠獙姝ｆ枃鍖哄凡甯︿笂璇ヨ瘽棰?
+```
+
+- 璇濋鍚嶈蛋璁剧疆閿?`guanghe_topic`锛岄粯璁?`绉嬪啲鏃堕鏂扮┛鎼璥锛沗python tools/set_guanghe_topic.py 鏂拌瘽棰榒 鍙敼锛?
+  `--off` 缃┖鍒欒烦杩囪繖姝ワ紱
+- 鍥炴墽閲屾湁 5 姝ョ嫭绔嬭褰曪紙`璇濋娲诲姩-鍏ュ彛 / -杈撳叆 / -鎼滅储 / -閫変腑 / 璇濋娲诲姩`锛夛紝鍝娌℃垚涓€鐪艰兘鐪嬪嚭鏉ワ紱
+- 鎵句笉鍒拌瘽棰?*涓嶄細闃绘柇鍙戝竷**锛堝彧鏄繖涓€姝ヨ `ok=false`锛夛紝閬垮厤鍥犱负瀹樻柟璇濋鏀瑰悕灏辨妸鏁存壒鍗℃銆?
+
+瀹炴祴锛坄9a46ebc3b9824c0784656bd376fb1423`锛宒ry_run 鑷锛夛細
+
+```
+璇濋娲诲姩-鍏ュ彛  鐐逛簡銆岀偣鍑绘坊鍔犺瘽棰樸€嶏紙442,449锛?
+璇濋娲诲姩-杈撳叆  宸茶緭鍏ャ€岀鍐椂楂︽柊绌挎惌銆?
+璇濋娲诲姩-鎼滅储  宸茬偣銆屾悳绱€?
+璇濋娲诲姩-閫変腑  鐐逛簡銆岀鍐椂楂︽柊绌挎惌銆?
+璇濋娲诲姩       宸茬‘璁ゆ彁浜わ綔缂栬緫鍣ㄥ凡甯︿笂銆岀鍐椂楂︽柊绌挎惌銆?
+```
+
+**鎸夊嬀閫夊彂鍥撅紙2026-12-01锛?*锛氬嚭鍥剧粨鏋滈噷姣忓紶鍥惧乏涓婅鏈夊嬀閫夋锛宍鍏夊悎鑷 / 鍏夊悎鍙戝竷` 鍙彂鍕句腑鐨勯偅鍑犲紶锛?
+
+- 鍏ㄥ嬀锛堥粯璁わ級= 鏁村鎸夊師閫昏緫鍙戯紱鍙嬀 1~2 寮犲氨鍙彂杩欏嚑寮狅紙`POST /api/buyershow/guanghe` 鐨?`picks`锛? 璧蜂笅鏍囷級锛?
+- 涓€寮犻兘涓嶅嬀 鈫?鍓嶇鐩存帴鎷︿笅骞舵彁绀猴紝涓嶄細鍙戝嚭绌哄浘锛?
+- 鍕鹃€夌粨鏋滃悓鏃跺啓杩?`buyershow_posts.pick`锛屼簨鍚庤兘鏌ヨ繖娆″彂鐨勬槸鍝嚑寮狅紱
+- 鍥炬敞浼氬疄鏃舵樉绀恒€屽凡閫?N/4锛堟暣濂楋級銆嶏紱閫変腑鐨勫浘鐗囧崱鐗囦細鎻忚竟楂樹寒銆?
+
+鎵╁睍渚у搴旀敼閫狅細`image_paths` 鏈夊€煎氨璧般€屾湰鍦颁笂浼?鈫?瀹屾垚 鈫?鍕鹃€?N 寮?鈫?纭畾銆嶈繖鏉″鍥捐矾寰?
+锛堝師鏉ュ彧鏈?>1 寮犳墠璧帮紝鍗曢€?1 寮犱細鎺夎繘鏃х殑灏侀潰娴佺▼瀵艰嚧纭畾鐐逛笉鍒帮紝宸蹭慨锛夈€?
+
+**棣栨鐪熷彂缁撴灉**锛?026-12-01 10:39锛夛細`bs-1796032940-db6e728f` / 鍟嗗搧 1000006456772 绗?2 绡囷紝
+4 鍥?+ 鏍囬 + 姝ｆ枃 + 4 璇濋 + 澹版槑锛屽叧鑱斿晢鍝?977752510541锛堢櫨瀹跺ソ2026绉嬪啲楂橀姣涜。鈥︼級锛?
+浣滃搧 ID `799555280188860`锛岀姸鎬併€屽叕鍩熷鏍镐腑銆嶏紱`buyershow_posts` 宸茶惤
+`publish='published' / space_state='guanghe_ok' / error='鍏夊悎浣滃搧 799555280188860'`銆?
+
+椤甸潰锛氥€屼拱瀹剁銆嶆壒娆¤鎯呮瘡琛屾湁 **銆屽厜鍚堣嚜妫€銆嶃€屽厜鍚堝彂甯冦€?*锛涙壒娆″ご鏈夈€屽叧鑱斿晢鍝両D銆嶈緭鍏ユ銆?
+銆屽叏閫夊彲鍙戠瘒銆嶅嬀閫夋锛屼互鍙?**銆屾壒閲忓厜鍚堣嚜妫€銆嶃€屾壒閲忓厜鍚堝彂甯冦€?*锛堥€愮瘒鎺掗槦锛屽凡鍙戝竷鐨勭瘒鑷姩涓嶅彲鍕撅級銆?
+
+
+
+## 鍗佷簩銆佷笅涓€姝?
+
+1. ~~鍑哄浘鍓嶅帇鍥緙~ **宸插仛锛?026-12-01锛?*锛歚engine.compress_for_upload()` 鎶?4 寮?PNG 鍘嬫垚 JPEG锛?
+   鏀?`data/tmp/buyershow-upload/<run>-<pid>-p<idx>/01..04.jpg`锛屽師鍥句粛鐣?`data/output/`銆?
+   瀹炴祴 **21.8MB 鈫?1.4MB锛堢渷 94%锛?*锛?080脳1440 / q88锛岃嚜妫€ `filled.images=4` 姝ｅ父銆?
+   璁剧疆閿細`buyershow_compress`锛堥粯璁?1锛岃 0 鍏抽棴锛夈€乣buyershow_compress_side`锛堥粯璁?1440锛夈€?
+   `buyershow_compress_quality`锛堥粯璁?88锛夈€?
+2. **绱犳潗搴撳壇鏈爢绉?*锛氭瘡鍙戜竴绡囧線鍏夊悎绱犳潗搴撳浼?4 涓壇鏈紙宸蹭粠 148 娑ㄥ埌 283锛夈€?
+   鍘嬪浘鍙噺浣撶Н涓嶅噺鏁伴噺锛岄渶瑕佷竴涓€屾寜鍏抽敭璇嶆竻鐞嗘棫鍓湰銆嶇殑瀹氭湡浠诲姟銆?
+3. **鎶婂け鏁堟祴璇曚慨濂?*锛歚test_guanghe` / `test_jimeng_draft` / `test_browser_materials` 杩樺紩
+   `server.initialize`锛堟棭灏辨敼鎴?app factory锛夛紝27 鏉″叏绾€?
+4. **鍙戝竷鍚庢暟鎹洖閲?*锛氬厜鍚堜綔鍝佺殑闃呰/鐐硅禐/杩涘簵鏁版嵁杩樻病鎷夊洖 `metrics_daily`锛堢幇鍦?0 琛岋級銆?
+
+## 鍗佷笁銆佹枃鏈嚜寤猴細鍦烘櫙瑙勫垝鍣?+ 鏂囨鐢熸垚鍣紙2026-12-01锛?
+
+绱犳潗澶у笀鐨勬枃鏈兘鍔涳紙`scene-plan` / `copy`锛夌幇鍦ㄦ湁涓彴鑷缓鐗堟湰锛屾寜寮€鍏冲垏鎹細
+
+```powershell
+python tools/set_text_provider.py local    # 璧颁腑鍙拌嚜寤猴紙鍦烘櫙 + 鏂囨閮戒笉璋冨悗绔級
+python tools/set_text_provider.py beicai   # 鍒囧洖绱犳潗澶у笀
+```
+
+璁剧疆閿細`buyershow_text_provider`锛堥粯璁?`beicai`锛夈€傛敞鎰忥細涓诲浘鐧昏锛坄upload_image`锛変粛璧板悗绔?OSS
+锛坄input_oss_key` 鏄?`scene-plan` 涓庡钩鍙伴€氶亾鐨勫绾︼級锛岃嚜寤烘ā寮忓彧鏄笉鍐嶄緷璧栧畠鐨勬枃鏈帴鍙ｃ€?
+
+### 浠庣礌鏉愬ぇ甯堝弽鎺ㄧ殑鍙ｅ緞
+
+- 鍦烘櫙锛氬厛鍑哄晢鍝佺敾鍍?`features(鑻辨枃)/wearer/is_intimate/for_children`锛屽啀鎸夎酱缁勫悎 N 鏉?鈥斺€?
+  浜у搧娆?`location/action/camera/light`锛屾ā鐗规澶氫竴涓?`person`锛堣韩鏉?鍙戝瀷/姘旇川锛夛紱
+  姣忔潯缁欎腑鏂?+ 鑻辨枃锛堣嫳鏂囧杺妯″瀷锛? axes 鏄庣粏锛涚敤鎴?prompts 褰?location 閿氱偣銆?
+  锛堝疄娴嬪畠鑷繁浼氫笉涓€鑷达細鍙ュ瓙鍐欍€屽崸瀹ょ獥杈广€嶏紝axes 鍗村～ `downstairs in a residential compound`銆傦級
+- 鏂囨锛? 鏉″彉浣擄紝title 15~17 瀛楋紙鎯呯华閽╁瓙 + 椋庢牸 + 鍝佺被锛夛紝body 鍥哄畾 4 鍙?
+  锛堚憼鏉愯川璐ㄦ劅 鈶￠鍨?闂ㄨ缁嗚妭 鈶㈢増鍨嬩笌鏄剧槮 鈶ｆ惌閰嶅満鏅級锛宼opics 4 涓?`#` 鏍囩锛堥鏍?鍗曞搧/鍦烘櫙/瀛ｈ妭锛夈€?
+
+### 鑷缓瀹炵幇
+
+- `contentops/scene_planner.py`锛歚profile_from_title()`锛堝彧鐢ㄥ晢鍝佹爣棰樺仛鐢诲儚锛氬搧绫?鏉愯川/棰嗗瀷/鐗堝瀷/椋庢牸/鍥炬/缁嗚妭璇嶈〃锛?
+  + `plan()`锛?2 浜у搧鍦扮偣 + 12 妯＄壒鍦扮偣 + 11 鏈轰綅 + 10 鍏夌嚎 + 9 鍔ㄤ綔 + 12 閬撳叿 + 6 浜虹墿缁勫悎锛?
+  鍚屾壒 location/light/camera 涓嶉噸澶嶏紝3 绉嶅彞寮忚疆鎹紝涓嫳鍚勮嚜鎴愬彞涓嶆贩鍐欙級銆?
+- `contentops/copy_writer.py`锛歚write()`锛? 鍙ョ粨鏋?+ 璇嶅簱杞崲 + 鎸夊満鏅粰鍦烘櫙鍙?+ 鏍囩杞浆鍘婚噸锛夈€?
+- 鎺ョ嚎锛歚buyershow._plan_scenes()/_plan_copy()` 鎸?`text_provider_of()` 鍒嗘祦锛?
+  `_local_profile()` 鍙栨爣棰橈紙绱犳潗搴撲紭鍏堬紝鍏舵 `tasks.title`锛夈€?
+
+### 瀹炴祴锛坆s-1796100524-e2da1894锛宭ocal 妯″紡锛? 绡囷級
+
+```
+鍦烘櫙 ZH: 闇撹櫣澶滃厜涓嬶紝鍏洯鏈ㄨ川闀挎涓婏紝鑺辩罕閽堢粐寮€琛钩閾哄睍寮€锛屼刊鎷嶅钩閾烘媿鍑哄埄钀界殑鍓涓庢殫鑹茬航鎵ｃ€?
+鏂囨 1 : 绉嬪啲鑷甫鏉惧紱鎰燂紒杩欎欢寮€琛湡鐨勭粷 / 4 鍙?+ 璇濋 #缇庢媺寰疯壊绯?#寮€琛?#缈婚寮€琛?#鑺辩罕閽堢粐
+鍗虫ⅵ鍑哄浘 4 寮狅紝棣栧浘姝ｆ槸銆屽叕鍥湪璐ㄩ暱妞?+ 骞抽摵 + 缈婚鎺掓墸 + 渚у悜鑷劧鍏夈€嶏紝涓庡満鏅枃鏈竴鑷?
+```
+
+### 鎻愮ず璇嶈瑷€锛?026-12-01锛?
+
+銆屾瘡濂楁彁绀鸿瘝銆嶄腑鑻辨枃閮藉彲浠ワ紝閫楀彿鍒嗛殧鎸夌瘒鍒嗛厤锛?
+
+| 浣犲～鐨?| 瑙勫垝鍣ㄦ€庝箞鐢?|
+| --- | --- |
+| 绌?| 鍏ㄩ儴鐢辫瘝琛ㄧ敓鎴愶紙location/light/camera 鍚屾壒涓嶉噸澶嶏級 |
+| 涓枃鍦板悕锛坄鍗у绐楄竟`锛?| 鐢ㄥ唴缃湴鐐硅瘝琛ㄧ炕鎴愯嫳鏂囩姸璇紙`By a bedroom window`锛?|
+| 鑻辨枃锛坄bedroom window`銆乣sunlit cafe patio`銆乣on a marble bathroom counter`锛?| **鍘熸牱浜ょ粰妯″瀷**锛屽彞棣栧姞 `Setting 鈥擿 鏍囩锛岀粷涓嶆敼鍐欐帾杈烇紙`axes.prompt_mode = verbatim`锛?|
+| 璁や笉鍑虹殑涓枃 | 鍘熸牱淇濈暀锛屼笉纭炕 |
+
+銆岄鏍艰ˉ鍏呰瘝銆嶅悓鏍蜂腑鑻辨枃閮借锛坄film grain, soft window light` 鎴?`鑳剁墖棰楃矑鎰? 鏌斿厜`锛夛紝
+瀹冧細琚拷鍔犲埌鍗虫ⅵ鎻愮ず璇嶇殑鏈€鍚庝竴琛岋紝浼樺厛绾ч珮浜庡墠闈㈤偅浜涘浐瀹氱害鏉熴€?
+
+### 宸茬煡宸窛锛堢户缁墦纾ㄧ殑鐐癸級
+
+1. 鐢诲儚涓嶈鍥撅紝鍙潬鏍囬璇嶈〃锛涚礌鏉愬ぇ甯堣兘浠庡浘閲岀湅鍑恒€屾繁娴呮挒鑹茬航鎵ｃ€嶈繖绫荤粏鑺傘€?
+2. 璇嶈〃瑙勬ā鏈夐檺锛岀瘒鏁颁竴澶氫細閲嶅锛涢渶瑕佹墿鍏呰瘝琛ㄦ垨鎺ユ枃鏈ā鍨嬨€?
+3. 鏂囨鏄ā鏉挎嫾鎺ワ紝闀挎枃澶氭牱鎬т笉濡?LLM锛涘厛淇濊瘉銆岃兘鐢ㄣ€佷笉绛変簬鍨冨溇銆嶃€?
+4. 杩樻病鏈?UI 寮€鍏筹紙鍙湁 `tools/set_text_provider.py`锛夈€?
+
+## 鍗佸叚銆佽棰戜粨搴擄紙2026-12-01锛?
+
+宸︿晶瀵艰埅銆岃祫婧?鈫?**瑙嗛浠撳簱**銆嶏細鎵€鏈夌敓鎴愯繃鐨勭煭瑙嗛闆嗕腑鍦ㄨ繖閲岋紝鎸?*鍧戜綅**鍕鹃€夊悗涓€閿彂甯冦€?
+
+| 椤?| 璇存槑 |
+| --- | --- |
+| 鏁版嵁琛?| `video_assets`锛堣棰戞湰韬級+ `video_targets`锛堟瘡涓潙浣嶇殑鍙戝竷鐘舵€侊級 |
+| 鍧戜綅 | `main` 涓诲浘瑙嗛浣?路 `soutui` 鎼滄帹绱犳潗浣嶏紙**宸叉帴鍏?*锛岃鍗佷竷锛壜?`guanghe` 鍏夊悎瑙嗛 |
+| 鑷姩鐧昏 | `涔板绉€ 鈫?鐢熻棰慲 鎴愬姛鍚庤嚜鍔ㄧ櫥璁帮紱`GET /api/videos` 杩樹細鎶婂巻鍙?`buyershow_posts.video_key` 琛ョ櫥璁帮紙骞傜瓑锛?|
+| 涓€閿彂甯?| `POST /api/videos/publish {video_id, targets:[...], link_product_id, dry_run}`锛沗soutui` 璧?`engine.enqueue_soutui_video_post()`锛屾垚鐗?鏍囬/姝ｆ枃鐩存帴鍙栬绡?|
+| 娌℃湁鎵规鐨勮棰?| 鐢诲竷琛ヤ笅杞界殑瑙嗛娌℃湁 run/product 淇℃伅锛?*鍧戜綅鍕鹃€夋鐩存帴绂佺敤**锛堟偓鍋滄彁绀恒€屾棤鎵规銆嶏級锛屾帴鍙ｄ篃浼氬洖 400锛涜鍙戝氨鍏堝叧鑱旀壒娆★細python tools/video_attach.py <video_id> <run_id> <product_id> <idx>锛?-list 鐪嬭繕鏈夊摢浜涙病鍏宠仈锛?|
+| 鎵归噺鍙戝竷瀹归敊 | 涓€閿彂甯冩寜瑙嗛閫愭潯鎻愪氦锛?*鍗曟潯澶辫触涓嶅奖鍝嶅叾瀹冭棰?*锛屾渶鍚庣粺涓€鎶ャ€屽凡鎺掗槦 X 涓潙浣?/ 璺宠繃 Y銆嶏紝澶辫触鏄庣粏鎵撳湪鎺у埗鍙?|
+
+鐢诲竷瀵硅处锛堟壘鍥炪€屽嵆姊﹂噷鐢熸垚浜嗕絾鏈湴娌℃湁銆嶇殑瑙嗛锛?*涓嶉噸鏂扮敓鎴愩€佷笉鎵ｇН鍒?*锛夛細
+
+```powershell
+python tools/video_recover.py             # 鍙垪鍑虹敾甯冮噷鎵€鏈夋垚鍔熻棰戣妭鐐?+ 璧勬簮 ID
+python tools/video_recover.py --download  # 涓嬭浇鍒?data/output/buyershow/_recovered/video 骞剁櫥璁颁粨搴?
+```
+
+瀹炴祴锛氱敾甯?3 鏉℃垚鍔熻棰?鈫?鍏ㄩ儴琛ヤ笅杞斤紙11747/10989/11055 KB锛夊苟鐧昏杩涗粨搴撱€?
+
+## 鍗佷竷銆佹悳鎺ㄧ礌鏉?路 鍙戣棰戯紙2026-12-02 鎵撻€氬苟鐪熷彂鎴愬姛锛?
+
+鍏ュ彛锛氱礌鏉愪腑蹇?鈫?绱犳潗绠＄悊鍒楄〃 鈫?銆?*+ 鍙戝竷绱犳潗 鈻?*銆嶁啋 **鍙戣棰?* 鈫?鎶藉眽 鈫?**纭**锛堜笉鏄€屽彂甯冦€嶏級銆?
+
+| 鐜妭 | 瀹炵幇瑕佺偣 |
+| --- | --- |
+| 涓嬫媺 | 銆屽彂甯冪礌鏉愩€嶆槸 `button.next-btn-primary`锛?*鎮仠鍗冲嚭** `next-balloon`锛堝彂鍥炬枃/鍙戣棰?鎵归噺鍙戝浘鏂囷級銆傜偣涓嶅嚭鏉?99% 鏄潗鏍囪繃鏈燂細椤甸潰 `scroll-behavior: smooth` 鏃?`scrollIntoView` 涔嬪悗绔嬪埢閲?`getBoundingClientRect()`锛岄噺鍒扮殑鏄粴鍔ㄥ墠鐨勪綅缃€傜幇鍦ㄧ粺涓€ `behavior:"instant"` + 姣忚疆閲嶆柊閲忓潗鏍囥€佹渶澶氶噸璇?3 杞?|
+| 鎶藉眽甯?| 鎶藉眽**涓嶅湪椤跺眰椤甸潰**锛屾槸 `https://huodong.taobao.com/wow/z/guang/publish-feeds/videoPreview?ugc_scene=qn_material_manager&pageType=video` 杩欎釜璺ㄥ煙 iframe锛坒rameId 姣忔閮藉彉锛夈€傛墍鏈夊畾浣嶉兘璧?`allFrames` 鎵弿 + `frameOffset()` 閫愮骇绱姞 iframe 鍋忕Щ脳缂╂斁 |
+| 涓婁紶瑙嗛 | 鐐逛笂浼犲尯鎷?`Page.fileChooserOpened`锛涙嫤涓嶅埌灏辩洿鎺?`DOM.getDocument({depth:-1, pierce:true})` 鎵惧埌 `input[type=file]` 鍐?`DOM.setFileInputFiles`锛堝悓杩涚▼ iframe 鑳界┛锛夈€傛娊灞夐噷宸茬粡鏄悓涓€鏂囦欢鍚嶅氨**璺宠繃涓婁紶**锛堥噸浼犱細鎶婂叧鑱斿晢鍝?灏侀潰鍐叉帀锛?|
+| 鏍囬/鎻忚堪 | 鐪熼紶鏍囩偣杈撳叆妗?鈫?**鍏堝師鐢?setter 娓呯┖**锛坄Ctrl+A` 鍦ㄥ甫鑷姩琛ュ叏鐨勬閲岀粡甯搁€変笉涓紝浼氬啓鎴愪袱娈甸噸澶嶏級鈫?`Input.insertText` 鈫?鍥炶鏍￠獙 |
+| 鍏宠仈鍟嗗搧锛堝繀濉級 | 銆屾坊鍔犲晢鍝併€嶁啋 寮瑰眰銆岄€夋嫨鍟嗗搧銆嶏細鎼滅储妗嗚緭鍟嗗搧ID 鈫?銆屾悳绱€嶁啋 鍕鹃€夌粨鏋滃崱鐗?鈫?鐐瑰脊灞?*銆岀‘瀹氥€?銆岀粦瀹氥€?*锛堜袱鑰呴兘鍑虹幇杩囷級鈫?鎶藉眽鍏宠仈鍖哄嚭鐜扮缉鐣ュ浘+鏍囬鍗虫垚鍔熴€傚垽鎴愬姛**涓嶈兘鐪嬫枃妗?*銆岃鍏宠仈1涓晢鍝併€嶁€斺€斿叧鑱旀垚鍔熷悗杩欒鎻愮ず杩樻寕鐫€锛岃鐪嬪叧鑱斿尯鏈夋病鏈夌缉鐣ュ浘+鍟嗗搧鏍囬锛坄linkChipState()`锛?|
+| 鎻愪氦 | 鐐规娊灞夐噷鐨勩€岀‘璁ゃ€嶏紝楠岃瘉鏂瑰紡鏄?*鎶藉眽鍏抽棴**鎴栧嚭鐜般€屽彂甯冩垚鍔?瀹℃牳涓€?|
+| 鍥炴墽鍙栬瘉 | 鎶撳寘鑳界湅鍒?`POST mtop.taobao.spongebob.item.material.publish`锛坄bizCode=s_upload_feeds`锛屽甫鏍囬/鎻忚堪锛? 闅忓悗鐨?`mtop.taobao.feeds.material.item.list` 鍒锋柊 |
+
+鐪熷彂瀹炴祴锛?026-12-02锛屽晢鍝?979734579639锛宍979734579639-p1-7a8d1s.mp4`锛?s锛夛細
+
+- 鍙戝竷鍓嶈鍟嗗搧銆屽崟鍝佺礌鏉愩€嶆渶鏂扮礌鏉?ID `4009609367555522`锛?:28锛夛紱
+- 鐐广€岀‘璁ゃ€嶅悗鎶藉眽鍏抽棴锛屽垪琛ㄥ埛鏂板嚭鐜版柊绱犳潗 **ID `29765576102240`锛屾椂闀?0:08**锛堟埅鍥?`data/_shots/soutui-video-2026-12-02T022050_0000.png`锛夛紝
+  琛屽熬鎻愮ず鍙樻垚銆屽綋鍓嶅彂甯?绡囥€嶃€?
+
+浠诲姟涓庡伐鍏凤細
+
+```powershell
+# 涓彴鎺ュ彛锛坈onfirm=false 鍙～涓嶅彂锛?
+POST /api/buyershow/soutui-video {product_id, video_key, title?, caption?, confirm?}
+# 澶嶇敤宸茬粡濉ソ鐨勬娊灞夈€佺洿鎺ョ偣纭锛坰kip_link + force_confirm锛?
+python tools/soutui_publish_now.py 979734579639
+# 鐩竴鏉′换鍔″埌缁撴潫锛堟妸姝ラ鍐欒繘 data/_watch_<id>.txt锛?
+python tools/soutui_watch.py <rpa_id>
+# 銆屽彂甯冪礌鏉愩€嶄笅鎷夎瘖鏂紙閫愬€欓€夊厓绱犳偓鍋?鐐瑰嚮锛岃褰曟柊澧炲厓绱犱笌娴眰锛?
+python tools/soutui_menu.py
+```
+
+payload 閲岀殑涓や釜閫冪敓寮€鍏筹細`skip_link=true`锛堜笉鍔ㄥ叧鑱斿晢鍝侊級銆乣force_confirm=true`
+锛堟娊灞夎繕鎻愮ず銆岃鍏宠仈1涓晢鍝併€嶄篃鐓ф牱鐐圭‘璁?鈥斺€?骞冲彴閭ｈ竟鍏跺疄宸茬粡甯︿簡鍟嗗搧锛岀偣浜嗚兘杩囷級銆?
+
+## 鍗佷簲銆佸浘鐢熻棰戯紙2026-12-01 鍗虫ⅵ閫氶亾宸插疄娴嬶紝Gemini 寰?key锛?
+
+銆屽嚭鍥剧粨鏋溿€嶉噷鍕鹃€?1~9 寮?鈫?鐐硅琛岀殑 **銆岀敓瑙嗛銆?* 鈫?鍚庡彴鐢熸垚涓€鏉＄煭瑙嗛锛堢害 3~8 鍒嗛挓锛夈€?
+
+### 閫氶亾涓庝唬浠?
+
+| 閫氶亾 | 鐘舵€?| 鍙傛暟 | 浠ｄ环 |
+| --- | --- | --- | --- |
+| 鍗虫ⅵ `seedance_2.5`锛堥粯璁わ級 | **宸插疄娴?* | m2v 澶氬浘 / 3:4 / 720p / 5s | 瀹炴祴鎶ヤ环 **100 绉垎/鏉?*锛堣缃?`buyershow_video_credit_ceiling` 榛樿 300锛岃秴闄愪笉璺戯級 |
+| Google Gemini `veo-3.0-generate-001` | 浠ｇ爜宸插氨缁紝**鏈疄娴?*锛堢己 key锛?| 鍗曢甯?鈫?瑙嗛锛?~8s | 璧?Google 璁¤垂 |
+
+鍒囨崲锛氳缃敭 `buyershow_video_provider` = `jimeng` / `gemini`锛汫emini 杩橀渶瑕?`gemini_api_key`
+锛堝彲閫?`gemini_video_model`锛夈€傛病鏈?key 鏃朵細鐩存帴鎶ャ€屾病鏈?Gemini API key銆嶏紝涓嶄細闈欓粯澶辫触銆?
+
+### 浜х墿
+
+- 鏈湴锛歚data/output/buyershow/<run>/video/<鍟嗗搧ID>-p<绡囧彿>.mp4`锛堝疄娴?5s/720p/3:4 鈮?11MB锛夛紱
+- 鍏变韩鐩橈細鍚屽浘鐗囩洰褰曪紙`Ai\<骞?\<鏈?鏈圽<MMDD>\<娆惧彿>-<鍟嗗搧ID>\`锛夛紝`buyershow_posts.video_key` /
+  `video_archive_dir` 钀藉簱锛岄〉闈€屽彂甯冦€嶅垪鏄剧ず銆岃棰戯細宸茬敓鎴?+ 鎾斁銆嶏紱
+- 涓嬭浇鎵╁睍鍚嶆寜 contentType 绾犳锛岃棰戝洖鎵ф病鏈?contentType 鏃?*淇濈暀璋冪敤鏂圭粰鐨?.mp4**
+  锛堜箣鍓嶄細琚敼鎴?.jpg锛夈€?
+
+### 涓変釜鍙戝竷浣?
+
+| 鐩爣 | 鐘舵€?| 璇存槑 |
+| --- | --- | --- |
+| 鍏夊悎銆屽彂瑙嗛銆?| **宸插疄娴嬶紙dry-run 鍏ㄧ豢锛?* | 澶嶇敤 `content_publish` form=video锛氳棰戜笂浼犫啋灏侀潰鑷姩鐢熸垚鈫掓爣棰?姝ｆ枃/璇濋/澹版槑/鍏宠仈鍟嗗搧/璇濋娲诲姩鈫掋€岀珛鍗冲彂甯冦€嶏紱`video_publishing` 鍥炲啓 |
+| 鍗冪墰涓诲浘瑙嗛浣?| 宸叉帴锛堝鐢?`attach_basic_video`锛?| 绱犳潗涓績閲屾寕鍒板晢鍝佽棰戜綅锛涘悓鍚嶆垚鐗囧敮涓€鍖?|
+| 鎼滄帹绱犳潗浣?| **鏈帴鍏ユ墽琛岀** | `const.POSITION_TARGET["micro_detail"].auto=False`锛屾帴鍙ｄ細鏄庣‘杩斿洖 400銆屽彧鑳藉嚭鍙戝竷鍖呫€嶏紝涓嶅亣瑁呰兘鍙?|
+
+鎺ュ彛锛歚POST /api/buyershow/video {run_id, product_id, idx, picks, prompt, duration}`锛?
+`POST /api/buyershow/video-publish {..., target: guanghe|main|soutui, dry_run}`銆?
+
+### 鍧?
+
+- `sqlite3.Row` 娌℃湁 `.get()`锛氳棰戝洖鍐欐椂韪╄繃涓€娆★紙瑙嗛鐢熸垚鎴愬姛浣嗙姸鎬佹病钀藉簱锛夛紝宸蹭慨锛?
+  宸茬敓鎴愪絾娌″洖鍐欑殑鐢?`tools/video_backfill.py <run_id> <product_id> <idx> <mp4 鐩稿璺緞>` 琛ユ晳锛?*涓嶉噸鏂版墸绉垎**銆?
+
+## 鍗佸洓銆佸嚭鍥惧綊妗ｅ埌鍏变韩鐩橈紙2026-12-01 鎺ラ€氬苟瀹炴祴锛?
+
+鍗虫ⅵ鍑哄浘钀芥湰鍦板悗锛?*鑷姩鍐嶅線鍏变韩鐩樺瓨涓€浠?*锛坄contentops/archive.py`锛夛細
+
+```
+\\10.1.22.253\鍥剧墖瑙嗛\鍥剧墖\璐ф灦\妯＄壒\鐧惧濂介泦鍥㈡棗鑸板簵\Ai\<骞?\<鏈?鏈圽<MMDD>\<娆惧彿>-<鍟嗗搧ID>\
+```
+
+- 鏈堜唤鐩綍娌跨敤鍏变韩鐩樼幇鏈変範鎯紙`11鏈坄 / `12鏈坄锛夛紝鏃ユ湡鐩綍 `MMDD`锛?
+- 鍥剧墖鏂囦欢澶?= **娆惧彿-鍟嗗搧ID**锛堟鍙峰彇鑷?`style_mappings`锛氬厛鏈簵閾猴紝鍐嶅洖閫€榛樿搴楅摵 `local`锛?
+  娌℃槧灏勫氨鐢ㄥ晢鍝?ID 褰撴枃浠跺す鍚嶏級锛?
+- 鍥剧墖鏂囦欢鍚嶄繚鎸佺敓鎴愭椂鐨勫懡鍚?`<鍟嗗搧ID>-p<绡囧彿>-<搴忓彿>.png`锛?
+- **涓嶄細闃绘柇鍑哄浘**锛氬叡浜洏涓嶉€?娌℃潈闄?缂烘鍙?鈫?鍙 `execution_logs`锛坄涔板绉€ 路 鍑哄浘褰掓。`锛夛紝
+  鍥句粛鍦?`data/output/buyershow/<run_id>/`锛?
+- 鍏虫帀褰掓。锛氭妸璁剧疆 `buyershow_archive_root` 璁炬垚绌哄瓧绗︿覆锛涙崲鏍圭洰褰曪細鏀硅繖涓敭鍗冲彲銆?
+
+椤甸潰锛氭壒娆¤鎯呫€屽彂甯冦€嶅垪浼氬涓€琛?**馃搧 娆惧彿-鍟嗗搧ID**锛岀偣涓€涓嬫妸瀹屾暣鍏变韩鐩樿矾寰勫鍒跺埌鍓创鏉?
+锛?uyershow_posts.archive_dir 钀藉簱锛孏ET /api/buyershow/state 鐩存帴杩斿洖锛夈€?
+
+琛ュ綊妗?/ 鏍￠獙璺緞锛?
+
+```powershell
+python tools/archive_run.py --check                     # 鍙畻璺緞涓嶅啓鐩?
+python tools/archive_run.py bs-1796102540-cd58b43b      # 鎶婃煇鎵瑰凡鍑哄浘鐨勭瘒琛ュ綊妗?
+python tools/archive_log.py                             # 鐪嬫渶杩戝綊妗ｆ棩蹇?
+```
+
+瀹炴祴锛?026-12-01锛夛細
+
+```
+bs-1796100524-e2da1894 鈫?Ai\2026\12鏈圽1201\B1234H56789-1000006456772\ 4 寮?
+bs-1796102540-cd58b43b 鈫?Ai\2026\12鏈圽1201\B0625B5JUV2-979734579639\ 4 寮狅紙鑷姩锛屽嚭鍥惧嵆褰掓。锛?
+鏃ュ織锛氫拱瀹剁 路 鍑哄浘褰掓。锝滄垚鍔燂綔4 寮?鈫?鈥B0625B5JUV2-979734579639
+```
+
+## 鍗併€佸墠绔害瀹氾紙韪╄繃涓€娆★紝鍒啀韪╋級
+
+- **`guard()` 鍙寕涓€涓?listener**锛歚#view` 鏄父椹昏妭鐐癸紝姣忔 render 閮戒細閲嶆柊 `guard()`銆?
+  浠ュ墠姣忔閮?`addEventListener`锛屾覆鏌?N 娆″悗鐐逛竴涓嬩細璺?N 涓?handler銆佸脊鍑?N 涓‘璁ゆ
+  浜掔浉椤舵帀锛岀敤鎴风湅鍒扮殑灏辨槸銆岀偣浜嗘病鍙嶅簲銆嶃€傜幇鍦ㄧ敤 `WeakMap` 鎹?handler銆乣WeakSet` 淇濊瘉鍙寕涓€娆°€?
+- **`#modal` 鏄叡浜殑**锛歚modal.open()` 浼氳鐩栦笂涓€涓脊绐楋紝涓婁竴涓?`confirmAction` 鐨?
+  Promise 灏辨案杩滀笉 resolve銆傛墍浠ュ悓涓€鏃跺埢鍙兘鏈変竴涓‘璁ゆ祦绋?鈥斺€?闈犱笂闈㈢殑鍗?listener 淇濊瘉銆?
+- **`view.busy` 鍗′綇瑕佸枈鍑烘潵**锛氳鍥鹃噷瀹佸彲 `toast("涓婁竴姝ヨ繕鍦ㄥ鐞嗏€?)` 涔熶笉瑕侀潤榛?`return`锛?
+  鍚﹀垯鐢ㄦ埛浠ヤ负鎸夐挳鍧忎簡銆?
+

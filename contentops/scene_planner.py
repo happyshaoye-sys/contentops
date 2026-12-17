@@ -169,7 +169,6 @@ LOCATIONS_MODEL = (
     ("地铁车厢里", "inside a subway car"),
     ("江边步道栏杆旁", "along a riverside walkway"),
     ("面包店靠窗位", "at the window seat of a bakery"),
-    ("电影院休息区", "in a cinema lounge"),
     ("小区快递柜旁", "beside the parcel lockers in a compound"),
     ("咖啡店靠墙长桌", "at a long communal table in a cafe"),
     ("小区广场石凳旁", "beside a bench in a community square"),
@@ -179,10 +178,41 @@ LOCATIONS_MODEL = (
     ("街边咖啡店门口", "outside a streetfront coffee shop"),
     ("图书馆书架前", "in front of the library shelves"),
     ("公园长椅旁", "beside a bench in the park"),
-    ("商场扶梯旁", "beside an escalator in a mall"),
     ("电梯间里", "inside a small elevator"),
     ("便利店门口", "outside a convenience store"),
     ("校园长廊", "along a campus corridor"),
+    # 2026-12-06 扩容：买家秀要像真实买家随手拍，运营反馈「场景太单调」。
+    # 补的都是普通消费者家里/通勤/商场里真实会拍照的地方（参考小红书买家秀常见取景）。
+    ("家里玄关换鞋处", "in the entryway of a home by the shoe cabinet"),
+    ("衣柜前的镜子", "in front of a wardrobe mirror"),
+    ("卫生间镜子前", "in front of the bathroom mirror"),
+    ("卧室床边地毯上", "on the rug beside the bed"),
+    ("客厅沙发上", "on the living-room sofa"),
+    ("飘窗上坐着", "sitting on a bay window seat"),
+    ("厨房操作台旁", "by the kitchen counter"),
+    ("阳台上晾衣杆下", "under the drying rack on the balcony"),
+    ("楼道台阶上", "on the stairwell steps"),
+    ("小区楼下花坛边", "by the flower bed downstairs"),
+    ("停车场出口旁", "near the parking garage exit"),
+    ("公交车后排", "on the back seat of a city bus"),
+    ("出租车后排", "on the back seat of a taxi"),
+    ("网约车副驾", "in the passenger seat of a ride-hailing car"),
+    ("楼道拐角处", "on the landing of a residential stairwell"),
+    ("小区门口石阶上", "on the stone steps at a community gate"),
+    ("书店靠墙书架边", "beside the shelves in a bookstore"),
+    ("奶茶店店内座位", "at a seat inside a milk tea shop"),
+    ("快餐店靠窗座位", "at a window seat in a fast-food restaurant"),
+    ("公司工位旁", "beside a desk in the office"),
+    ("办公室茶水间", "in the office pantry"),
+    ("快递驿站门口", "outside a parcel pickup station"),
+    ("超市冷柜前", "in front of the supermarket freezer aisle"),
+    ("健身房更衣区", "in the gym changing area"),
+    ("小区门口快递柜旁", "beside the parcel lockers at the compound gate"),
+    ("学校图书馆自习区", "at a study table in a school library"),
+    ("地铁站台候车线后", "on a subway platform behind the waiting line"),
+    ("斑马线旁等红灯", "beside a crosswalk waiting for the light"),
+    ("朋友家的客厅", "in a friend's living room"),
+    ("酒店房间落地窗前", "by the floor-to-ceiling window of a hotel room"),
 )
 ACTIONS_PRODUCT = (
     ("平铺展开", "lies neatly spread out"),
@@ -292,7 +322,7 @@ LIGHTS = (
     ("镜前灯的均匀白光", "even vanity mirror light"),
     ("顶灯与柜下灯带的混合光", "ceiling light mixed with under-cabinet strips"),
     ("落地灯的单点暖光", "a single warm pool from a floor lamp"),
-    ("玻璃起雾的室内散射光", "indoor light through fogged-up glass"),
+    ("窗边自然光（阴天散射）", "soft overcast daylight from the window"),
     ("空调房里冷白灯的清晰光", "crisp light under cool air-conditioner tubes"),
 )
 DETAIL_CLAUSES = (    ("细腻的纱线纹理与门襟细节", "the fine yarn texture and placket detail"),
@@ -307,7 +337,8 @@ PERSONS = (
     ("娇小", "波波头", "干净", "petite build", "a neat bob haircut", "clean-cut"),
     ("匀称", "长发", "随性", "average build", "long hair", "easygoing"),
     ("高挑", "利落短发", "干练", "tall build", "a short crop", "polished"),
-    ("微胖", "齐肩卷发", "亲和", "curvy build", "shoulder-length waves", "friendly"),
+    # 2026-12-17 运营反馈「模特太丰腴」：原来的「微胖 / curvy build」换成匀称偏瘦
+    ("匀称", "齐肩卷发", "亲和", "slim build", "shoulder-length waves", "friendly"),
     ("纤细", "低马尾", "温柔", "slender build", "a low ponytail", "gentle"),
 )
 # 用户 prompts 里的常见地点 → 英文状语
@@ -407,14 +438,30 @@ def _seed(*parts) -> random.Random:
 # ----------------------------------------------------------------- 季节推断
 WINTER_WORDS = ("羽绒", "棉服", "加厚", "加绒", "抓绒", "羊羔绒", "毛呢", "大衣", "冬季", "秋冬", "冬")
 SUMMER_WORDS = ("短袖", "雪纺", "真丝", "吊带", "夏季", "夏", "薄款", "冰丝", "清凉")
+SPRING_WORDS = ("早春", "春季", "春款", "春装", "春夏", "春")
+AUTUMN_WORDS = ("秋季", "秋款", "秋装", "深秋", "初秋", "春秋", "秋")
 
 
 def season_of(title: str = "", when=None, default: str = "") -> str:
-    """按批次日期定季节，再用标题里的厚薄词修正（12 月拍雪纺也要按冬季处理）。
+    """定季节：**先看商品标题的厚薄/季节词，标题没信息才按批次日期**。
 
+    以前是按批次月份定季、标题只在月份窗口内修正，结果 12 月给「夏季短袖T恤」拍买家秀
+    会被判成冬季：短袖配上光秃行道树、厚外套围巾、室内暖气（2026-12-06 运营反馈
+    「太假」就出在这）。买家秀要像收到货当场拍的，商品的季节比批次月份更该说话。
     when 传 datetime/日期字符串都行；拿不到就用当前时间。
     """
     from datetime import datetime
+
+    text = str(title or "")
+    if any(word in text for word in WINTER_WORDS):
+        return "winter"
+    has_spring = any(word in text for word in SPRING_WORDS)
+    has_autumn = any(word in text for word in AUTUMN_WORDS)
+    if has_spring or has_autumn:
+        # 「春秋款」两季共穿：按后一季（秋）处理，避免出现刚开花的花枝配落叶
+        return "autumn" if has_autumn else "spring"
+    if any(word in text for word in SUMMER_WORDS):
+        return "summer"
 
     month = None
     if when is not None:
@@ -432,11 +479,6 @@ def season_of(title: str = "", when=None, default: str = "") -> str:
         season = "summer"
     else:
         season = "autumn"
-    text = str(title or "")
-    if any(word in text for word in WINTER_WORDS) and month in (10, 11, 12, 1, 2, 3):
-        season = "winter"
-    elif any(word in text for word in SUMMER_WORDS) and month in (5, 6, 7, 8, 9):
-        season = "summer"
     return season or default or "autumn"
 
 
@@ -457,11 +499,14 @@ INDOOR_MARKS = ("室内", "展厅", "大堂", "车厢", "图书馆", "商场", "
 # 明确在户外的地点：靠关键词猜不准（"街边咖啡店门口" 含"咖啡"，但它明明在门外），
 # 所以人物/静物两套地点表各列一份户外清单，其余的按室内处理。
 OUTDOOR_LOCATIONS = {
-    # 人物款
+    # 人物款（户外）
     "公寓阳台", "老居民楼楼道口", "城市天桥护栏边", "社区花园石板路", "沿街橱窗前",
     "露台绿植旁", "菜市场门口", "江边步道栏杆旁", "小区快递柜旁", "小区广场石凳旁",
     "居民街区", "地铁站出入口旁", "街边咖啡店门口", "公园长椅旁", "便利店门口",
-    # 静物款
+    "校园长廊", "小区楼下花坛边", "停车场出口旁", "小区门口石阶上", "快递驿站门口",
+    "小区门口快递柜旁", "楼道台阶上", "楼道拐角处",
+    "斑马线旁等红灯", "地铁站台候车线后", "城市街道人行道上", "超市门口推车区",
+    # 静物款（户外/半户外）
     "公园木质长椅上", "阳台木架上", "露营折叠桌上", "庭院木矮凳上",
 }
 INDOOR_LOCATION_WORDS = ("展厅", "大堂", "车厢", "图书馆", "商场", "电梯", "面包店", "便利店",
@@ -470,11 +515,14 @@ INDOOR_LOCATION_WORDS = ("展厅", "大堂", "车厢", "图书馆", "商场", "�
 INDOOR_LIGHTS = {
     "室内冷白日光灯", "室内暖黄灯光", "台灯与窗光混合光", "室内暖气暖黄灯映着窗外冷调",
     "窗边漫射的室内白光", "柜台上的暖色射灯", "镜前灯的均匀白光", "顶灯与柜下灯带的混合光",
-    "落地灯的单点暖光", "玻璃起雾的室内散射光", "空调房里冷白灯的清晰光",
+    "落地灯的单点暖光", "窗边自然光（阴天散射）", "空调房里冷白灯的清晰光",
 }
-OUTDOOR_ACTION_WORDS = ("户外", "迈步出门", "拎着纸袋走出", "靠着栏杆远望", "蹲下系鞋带")
+OUTDOOR_ACTION_WORDS = ("户外", "迈步出门", "拎着纸袋走出", "靠着栏杆远望", "蹲下系鞋带",
+                        "台阶上坐下", "靠着栏杆", "等红灯")
 INDOOR_ACTION_WORDS = ("对镜", "望向窗外", "坐下整理衣襟", "柜台", "窗台", "衣架",
                        "坐在窗台", "把袖子往上推")
+# 需要现场有镜子才成立的动作：地点里没有「镜 / 卫生间 / 衣柜 / 试衣间」就别用
+MIRROR_ACTIONS = ("对镜", "对着镜子", "镜前")
 # 静物款的动作本来就没有室内外属性，别硬套
 PLACE_NEUTRAL_ACTIONS = ("平铺", "折叠", "斜放", "展开", "叠放", "袖子", "衣襟", "挂着",
                          "搭在", "卷起", "堆成", "提起", "立起来", "摊平", "露出", "对折",
@@ -490,10 +538,13 @@ def _is_indoor(location_zh: str) -> bool:
     return text not in OUTDOOR_LOCATIONS
 
 
-def _action_fits(action_zh: str, indoor: bool) -> bool:
+def _action_fits(action_zh: str, indoor: bool, location_zh: str = "") -> bool:
     text = str(action_zh)
     if any(word in text for word in PLACE_NEUTRAL_ACTIONS):
         return True
+    if any(word in text for word in MIRROR_ACTIONS):
+        # 「对着镜子转身」得现场真有镜子：小区快递柜旁没有
+        return any(key in str(location_zh) for key in ("镜", "卫生间", "衣柜", "试衣间"))
     if any(word in text for word in OUTDOOR_ACTION_WORDS):
         return not indoor
     if any(word in text for word in INDOOR_ACTION_WORDS):
@@ -506,21 +557,125 @@ def _light_fits(light_zh: str, indoor: bool) -> bool:
 
 
 def _mark_for(season: str, location_zh: str, index: int):
-    """按「室内 / 室外」挑当季生活痕迹，避免出现「地铁车厢里…光秃的行道树」。"""
+    """按「室内 / 室外」挑当季生活痕迹，避免出现「地铁车厢里…光秃的行道树」。
+
+    室内没有合适的痕迹时**宁可不加**：以前 pool 为空会退回全量痕迹，结果把
+    「阳光把地面晒得发白」塞进了电梯里（2026-12-06 实测）。
+    """
     marks = list(SEASON_MARKS.get(season) or ())
     if not marks:
         return None
     indoor = _is_indoor(location_zh)
     indoor_set = [row for row in marks
-                  if any(word in row[0] for word in INDOOR_MARKS) or "暖气" in row[0]]
+                  if any(word in row[0] for word in INDOOR_MARKS)
+                  or any(word in row[0] for word in ("暖气", "空调", "风扇", "窗帘"))]
     outdoor_set = [row for row in marks if row not in indoor_set]
     pool = indoor_set if indoor else outdoor_set
-    pool = pool or marks
+    if not pool:
+        return None
     return pool[index % len(pool)]
 
 
+def _is_outerwear_mark(mark) -> bool:
+    """这条「当季生活痕迹」是不是把外套/围巾套在人物身上。
+
+    2026-12-06 实测：7 月的短袖 T 恤排在 12 月出图，冬季痕迹里的「厚外套的毛领和围巾」
+    直接给人物裹上羽绒服+羊毛围巾，商品本体被挡住。商品本身不是外套时就不该出现这类痕迹。
+    """
+    if not mark:
+        return False
+    text = f"{mark[0]} {mark[1] if len(mark) > 1 else ''}".lower()
+    return any(word in text for word in ("外套", "羽绒", "大衣", "围巾", "coat", "puffer",
+                                         "jacket", "scarf"))
+
+
+# ---------------------------------------------------------------- 天色冲突（2026-12-15）
+# 光线和「当季生活痕迹」是两条独立抽的轴，以前没人管它们配不配：
+# 实测拼出过「golden hour side light … bare street trees under a pale grey sky」，
+# 出图天是阴的、墙上却打着金色夕阳，一眼假。这里给光线和痕迹各标一个「天色」，配不上就换一条痕迹。
+_SKY_OVERCAST = ("阴", "雨", "漫射", "散射", "散光", "灰调", "多云", "雪后")
+_SKY_SUN = ("阳光", "金色", "正午", "斑驳", "碎光", "长影", "逆光", "顶光", "清爽日光", "柔和日光", "上午柔光")
+_SKY_DUSK = ("暮", "夜", "霓虹", "街灯", "天色发蓝", "傍晚", "黄昏")
+
+
+def light_sky(light_zh: str) -> set:
+    """光线的天色标签：{'overcast' / 'sun' / 'dusk'}，可能同时有两个（如「傍晚逆光」= sun+dusk）。
+    室内光、判断不了的返回空集（空集和任何痕迹都不冲突）。"""
+    text = str(light_zh or "")
+    if text in INDOOR_LIGHTS:
+        return set()
+    tags = set()
+    if any(word in text for word in _SKY_OVERCAST):
+        tags.add("overcast")
+    elif any(word in text for word in _SKY_SUN):  # 「阴」优先：阴天就不再算晴
+        tags.add("sun")
+    if any(word in text for word in _SKY_DUSK):
+        tags.add("dusk")
+    return tags
+
+
+# 痕迹 → 它不能和哪些天色同时出现
+_MARK_SKY_CONFLICT = (
+    (("灰白天空",), {"sun"}),                         # 灰白天空 ≠ 晴天直射光
+    (("晒得发白", "树影浓密"), {"overcast", "dusk"}),  # 要有大太阳
+    (("天色暗得早",), {"sun"}),                       # 傍晚暗天 ≠ 明亮日光（「傍晚逆光」两个标签都有，也排掉）
+    (("雨后的水痕",), {"sun"}),
+)
+
+
+def mark_fits_light(mark, light_zh: str) -> bool:
+    if not mark:
+        return True
+    tags = light_sky(light_zh)
+    if not tags:
+        return True
+    text = str(mark[0])
+    for words, banned in _MARK_SKY_CONFLICT:
+        if any(word in text for word in words) and tags & banned:
+            return False
+    return True
+
+
+# ---------------------------------------------------------------- 厚外套 × 地点（2026-12-15）
+# 实测：羽绒服被排进「健身房更衣区」、配上哑铃，看着像摆拍。厚外套在家里对镜试穿 / 玄关出门
+# 都是真实买家秀，但「窝在沙发上 / 厨房做饭 / 健身房」穿着羽绒服不合常理，这类地点直接不排。
+HEAVY_OUTERWEAR_TITLE = ("羽绒", "棉服", "棉衣", "大衣", "毛呢", "派克", "皮草", "冲锋衣", "羊羔毛外套")
+HEAVY_OUTERWEAR_BANNED_LOCATIONS = {
+    "健身房更衣区", "厨房操作台旁", "客厅沙发上", "卧室床边地毯上", "飘窗上坐着",
+    "朋友家的客厅", "公司工位旁", "办公室茶水间", "奶茶店店内座位", "快餐店靠窗座位",
+}
+
+
+# ---------------------------------------------------------------- 机位 / 光源 × 地点（2026-12-15）
+# 「镜面自拍视角」得现场有镜子（和 MIRROR_ACTIONS 一个口径；电梯、玄关、更衣室通常都有镜子），
+# 实测出过「公交车后排 + 镜面自拍」。车里也不会有落地灯、台灯、柜台射灯这类家具灯。
+MIRROR_CAMERAS = ("镜面自拍",)
+MIRROR_PLACE_WORDS = ("镜", "卫生间", "衣柜", "试衣间", "电梯", "玄关", "更衣")
+VEHICLE_WORDS = ("车厢", "公交车", "出租车", "网约车")
+FIXTURE_LIGHT_WORDS = ("落地灯", "台灯", "射灯", "镜前灯", "灯带", "柜台")
+
+
+def camera_fits(camera_zh: str, location_zh: str) -> bool:
+    if any(word in str(camera_zh) for word in MIRROR_CAMERAS):
+        return any(word in str(location_zh) for word in MIRROR_PLACE_WORDS)
+    return True
+
+
+def light_fits_place(light_zh: str, location_zh: str) -> bool:
+    if any(word in str(location_zh) for word in VEHICLE_WORDS):
+        return not any(word in str(light_zh) for word in FIXTURE_LIGHT_WORDS)
+    return True
+
+
+def is_heavy_outerwear(title: str = "", profile: dict | None = None) -> bool:
+    text = str(title or "") + str((profile or {}).get("title") or "") \
+        + str((profile or {}).get("category_zh") or "")
+    return any(word in text for word in HEAVY_OUTERWEAR_TITLE)
+
+
 def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "winter",
-               seed: str = "") -> list[dict]:
+               seed: str = "", need_face: bool = False, outerwear_ok: bool = True,
+               heavy_outer: bool = False) -> list[dict]:
     """**整批一次性排好所有场景轴**（洗牌 + 组合去重 + 同款机位有远有近）。
 
     以前每个轴都是 `index % 表长`，而每个商品的 offset 步长正好等于 count：
@@ -535,9 +690,17 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
     count = max(1, int(count))
     rng = _seed("axes", seed, style, season, total, count)
     locations = list(LOCATIONS_MODEL if str(style) == "model" else LOCATIONS_PRODUCT)
+    if heavy_outer and str(style) == "model":
+        # 厚外套不排「窝沙发 / 厨房 / 健身房」这类穿着它不合常理的地点
+        locations = [row for row in locations
+                     if row[0] not in HEAVY_OUTERWEAR_BANNED_LOCATIONS] or locations
     actions = list(ACTIONS_MODEL if str(style) == "model" else ACTIONS_PRODUCT)
     wide, close, mid = (_camera_pool("wide", style), _camera_pool("close", style),
                         _camera_pool("mid", style))
+    if need_face:
+        # 口罩/贴纸/涂鸦都要脸在画面里：领口/袖口/面料特写这类机位抽到就白瞎了，
+        # 所以这种模式下不再安排 close 机位（用它时一律换成中景）。
+        close = list(mid)
     # 季节专用光线排前面：保证一个商品 4 篇里至少 2 篇是当季天色
     lights = list(SEASON_LIGHTS.get(season) or SEASON_LIGHTS["autumn"]) + list(LIGHTS)
     persons = tuple(PERSONS) + tuple(PERSONS_EXTRA)
@@ -566,7 +729,7 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
                 candidate_loc = locations[(index + attempt * 7) % len(locations)]
                 candidate_indoor = _is_indoor(candidate_loc[0])
                 pool = [row for row in actions
-                        if _action_fits(row[0], candidate_indoor)] or actions
+                        if _action_fits(row[0], candidate_indoor, candidate_loc[0])] or actions
                 # 注意步长：这里必须是 1。用 `index * 3` 这类步长时，步长与池长的
                 # 最大公约数会把可选值压缩成 池长/gcd 个（26 条动作配步长 3 只剩 7 个），
                 # 这正是原来"动作重复"的同一个坑。
@@ -584,13 +747,38 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
             location = locations[index % len(locations)]
             action = actions[(index * 3) % len(actions)]
         slot_actions.add(action[0])
+        if not camera_fits(camera[0], location[0]):
+            # 没镜子的地方不用「镜面自拍」：同一档距离里换下一个机位
+            same_kind = {"wide": wide, "close": close}.get(CAMERA_KIND.get(camera[0], "mid"), mid)
+            start = same_kind.index(camera) if camera in same_kind else 0
+            camera = next((row for row in same_kind[start + 1:] + same_kind[:start]
+                           if camera_fits(row[0], location[0])), camera)
+            if not camera_fits(camera[0], location[0]):
+                camera = next((row for row in mid if camera_fits(row[0], location[0])), camera)
         location_indoor = _is_indoor(location[0])
-        light_pool = [row for row in lights if _light_fits(row[0], location_indoor)] or lights
+        light_pool = [row for row in lights if _light_fits(row[0], location_indoor)
+                      and light_fits_place(row[0], location[0])] or lights
         # 同款内光线也不许重复：从旋转后的池子里挑第一个没用过的
         shift = index % len(light_pool)
         rotated = light_pool[shift:] + light_pool[:shift]
         light = next((row for row in rotated if row[0] not in slot_lights), rotated[0])
         slot_lights.add(light[0])
+        mark = None
+        if str(style) == "model":
+            # 按 index 轮转候选痕迹，挑第一条「和光线天色不冲突、也不给非外套裹外套」的；
+            # 一条都配不上就不加（宁缺毋滥，和 _mark_for 的口径一致）
+            for step in range(len(SEASON_MARKS.get(season) or ()) or 1):
+                candidate = _mark_for(season, location[0], index + step)
+                if candidate is None:
+                    break
+                if (not outerwear_ok or heavy_outer) and _is_outerwear_mark(candidate):
+                    # 商品不是外套（短袖/长裤/连衣裙…）：不许把「厚外套+羊毛围巾」套在人物身上；
+                    # 商品本身就是羽绒服/大衣：再写「a heavy coat」会让模型多画一件外套盖在商品上
+                    continue
+                if not mark_fits_light(candidate, light[0]):
+                    continue
+                mark = candidate
+                break
         out.append({
             "location_zh": location[0], "location_en": location[1],
             "action_zh": action[0], "action_en": action[1],
@@ -598,8 +786,7 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
             "light_zh": light[0], "light_en": light[1],
             "person": persons[index % len(persons)] if str(style) == "model" else None,
             # 人物款才加"当季生活痕迹"（裹外套/哈气）；静物平铺加了会出人物
-            "mark": (_mark_for(season, location[0], index)
-                     if str(style) == "model" else None),
+            "mark": mark,
             "season": season,
             "shot": CAMERA_KIND.get(camera[0], "mid"),
         })
@@ -829,7 +1016,7 @@ def _scene_product(rng: random.Random, profile: dict, index: int, prompt: str | 
 PERSONS_EXTRA = (
     ("高挑", "及腰长直发", "清冷", "tall", "long straight hair", "composed"),
     ("匀称", "齐耳短发", "利落", "slim", "chin-length bob", "neat"),
-    ("微胖", "中长卷发", "温柔", "curvy", "mid-length curls", "gentle"),
+    ("纤细", "中长卷发", "温柔", "slender", "mid-length curls", "gentle"),
     ("娇小", "高马尾", "活泼", "petite", "a high ponytail", "lively"),
     ("标准", "低丸子头", "知性", "average build", "a low bun", "bookish"),
     ("偏瘦", "微卷短发", "酷感", "lean", "short wavy hair", "edgy"),
@@ -887,20 +1074,26 @@ SEASON_LIGHTS = {
         ("多云的秋日下午漫射光", "diffused light on a cloudy autumn afternoon"),
     ),
 }
-# 季节的生活痕迹：不加这条，模型只会拍「干净棚拍感」，看不出季节
+# 季节的生活痕迹：不加这条，模型只会拍「干净棚拍感」，看不出季节。
+# 2026-12-06 运营反馈「画面里一片雾气太假」：原来的「空气里带冷感的哈气」会被模型画成
+# 满屏白雾/柔焦光晕，所以这一条换成不起雾的冬季痕迹。
 SEASON_MARKS = {
-    "winter": (("空气里带冷感的哈气", "cold breath fog in the air"),
-               ("裹着厚外套和围巾", "wrapped in a heavy coat and wool scarf"),
-               ("室内暖气烘着的暖意", "the dry warmth of indoor heating"),
-               ("光秃的行道树和灰白天空", "bare street trees under a pale grey sky")),
+    "winter": (("背景里光秃的行道树与灰白天空", "bare street trees under a pale grey sky"),
+               ("厚外套的毛领和围巾", "a heavy coat with a wool scarf"),
+               ("室内暖气烘着的干燥暖意", "the dry warmth of indoor heating"),
+               ("羽绒服上还没拍掉的细小水珠", "a few tiny droplets on the puffer jacket")),
     "spring": (("风里有点湿润的凉意", "a damp chill in the breeze"),
                ("背景有刚开的花枝", "freshly blooming branches in the background"),
                ("外套轻薄、袖口挽起", "a light jacket with sleeves pushed up"),
-               ("地面还留着雨后的水痕", "rain-wet pavement still glistening")),
+               ("地面还留着雨后的水痕", "rain-wet pavement still glistening"),
+               ("窗台上绿植刚冒出的新芽", "fresh shoots on a windowsill plant")),
     "summer": (("阳光把地面晒得发白", "sunlight bleaching the pavement"),
                ("手里拿着冰饮", "an iced drink in hand"),
                ("空气湿热、皮肤微汗", "hot humid air with a faint sheen of sweat"),
-               ("树影浓密、蝉声很响", "dense leaf shade and loud cicadas")),
+               ("树影浓密、蝉声很响", "dense leaf shade and loud cicadas"),
+               ("室内空调吹出的凉意", "the cool hum of air-conditioning indoors"),
+               ("屋里风扇吹动的衣角", "the breeze from a small fan indoors"),
+               ("晒得发白的窗帘透进强光", "strong light through sun-bleached curtains")),
     "autumn": (("风里有凉意", "a cool snap in the breeze"),
                ("地上散着落叶", "fallen leaves scattered on the ground"),
                ("外套领子立起来挡风", "the collar turned up against the wind"),
@@ -926,7 +1119,7 @@ def _scene_model(rng: random.Random, profile: dict, index: int, prompt: str | No
         zh = (f"{prefix}{light_zh}，{loc_zh}，一位{hair_zh}、{mood_zh}风格的年轻女性{action_zh}，"
               f"{camera_zh}展示这件{profile['short_zh']}的上身效果。")
         build_phrase = build_en if build_en.endswith(("build", "fit")) else f"{build_en} build"
-        en = (f"{loc_en[0].upper() + loc_en[1:]} under {light_en}, a Chinese woman with {build_phrase}, "
+        en = (f"{loc_en[0].upper() + loc_en[1:]} under {light_en}, a young Chinese woman in her twenties with {build_phrase}, "
               f"{hair_en} and a {mood_en} vibe {action_en}."
               + (f" {mark_en[0].upper() + mark_en[1:]}." if mark_en else "")
               + f" A {camera_en} captures the {profile['short_en']} she is wearing.")
@@ -951,7 +1144,7 @@ def _scene_model(rng: random.Random, profile: dict, index: int, prompt: str | No
     if anchor["kind"] == "en":
         zh = (f"场景：{anchor['zh']}。{light_zh}里，一位{hair_zh}、{mood_zh}风格的年轻女性{action_zh}，"
               f"{camera_zh}展示这件{profile['short_zh']}的上身效果。")
-        en = (f"Setting — {anchor['en']}. In {light_en}, a Chinese woman with {build_en}, "
+        en = (f"Setting — {anchor['en']}. In {light_en}, a young Chinese woman in her twenties with {build_en}, "
               f"{hair_en} and a {mood_en} vibe {action_en}. A {camera_en} captures the "
               f"{profile['short_en']} she is wearing.")
         return {
@@ -963,7 +1156,7 @@ def _scene_model(rng: random.Random, profile: dict, index: int, prompt: str | No
         }
     zh = (f"{light_zh}里，{loc_zh}，一位{hair_zh}、{mood_zh}风格的年轻女性{action_zh}，"
           f"{camera_zh}展示这件{profile['features_zh']}的上身效果。")
-    en = (f"{loc_en[0].upper() + loc_en[1:]} in {light_en}, a Chinese woman with {build_en}, "
+    en = (f"{loc_en[0].upper() + loc_en[1:]} in {light_en}, a young Chinese woman in her twenties with {build_en}, "
           f"{hair_en} and a {mood_en} vibe {action_en}. A {camera_en} captures the "
           f"{profile['features_en']} she is wearing.")
     return {

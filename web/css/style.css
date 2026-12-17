@@ -277,6 +277,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--brand); box-shad
 textarea { resize: vertical; min-height: 76px; }
 label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--ink-2); font-weight: 550; }
 label.field small { font-weight: 400; color: var(--muted); font-size: 11px; }
+/* 单行勾选项：复选框和文字必须同一行顶部对齐（直接套 label.field 会因为
+   label.field{flex-direction:column} 变成「框在上、字在下」，2026-12-04 踩过） */
+label.check-field { display: flex; flex-direction: row; gap: 10px; align-items: flex-start;
+  padding: 7px 0; font-size: 12px; color: var(--ink-2); cursor: pointer; }
+label.check-field:hover { color: var(--ink); }
+label.check-field input[type="checkbox"] { width: 15px; height: 15px; margin: 2px 0 0; flex: none;
+  accent-color: var(--accent, #6d5efc); }
+label.check-field .check-text { display: flex; flex-direction: column; gap: 2px; line-height: 1.45; }
+label.check-field .check-text strong { font-weight: 600; }
+label.check-field .check-text .hint { font-size: 11.5px; }
 .field-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .field-row.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .field-row.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -486,12 +496,51 @@ details.steps li strong { color: var(--ink); }
   box-shadow: 0 1px 3px rgba(0, 0, 0, .18); cursor: pointer; }
 .bs-item .bs-pick input { width: 15px; height: 15px; margin: 0; cursor: pointer; }
 
+/* 审片灯箱：点小图在本页放大，← → 切图，Esc 关闭 */
+.bs-lightbox { position: fixed; inset: 0; z-index: 9999; display: none;
+  align-items: center; justify-content: center; padding: 24px;
+  background: rgba(15, 23, 42, .88); }
+.bs-lightbox.open { display: flex; }
+.bs-lightbox img { max-width: min(92vw, 1200px); max-height: 86vh; object-fit: contain;
+  border-radius: 8px; background: #0f172a; box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }
+.bs-lightbox .bs-lb-caption { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
+  max-width: 90vw; padding: 6px 12px; border-radius: 999px; font-size: 13px;
+  color: #e5e7eb; background: rgba(15, 23, 42, .72); white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.bs-lightbox .bs-lb-close,
+.bs-lightbox .bs-lb-prev,
+.bs-lightbox .bs-lb-next { position: absolute; display: flex; align-items: center; justify-content: center;
+  width: 44px; height: 44px; border: 0; border-radius: 50%; cursor: pointer;
+  font-size: 26px; line-height: 1; color: #0f172a; background: rgba(255, 255, 255, .9);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .3); }
+.bs-lightbox .bs-lb-close:hover,
+.bs-lightbox .bs-lb-prev:hover,
+.bs-lightbox .bs-lb-next:hover { background: #fff; }
+.bs-lightbox .bs-lb-close { top: 18px; right: 20px; }
+.bs-lightbox .bs-lb-prev { left: 18px; top: 50%; transform: translateY(-50%); }
+.bs-lightbox .bs-lb-next { right: 18px; top: 50%; transform: translateY(-50%); }
+
 /* 批次表格里每篇的 4 张缩略图并排 */
 .bs-thumbs { display: flex; gap: 4px; margin-top: 6px; }
-.bs-thumbs a { display: block; line-height: 0; }
+.bs-thumbs [data-bs-preview] { display: block; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; line-height: 0; cursor: zoom-in; }
+.bs-thumb { position: relative; }
+.bs-thumb label { position: absolute; top: 1px; left: 1px; display: grid; padding: 2px;
+  background: white; border-radius: 4px; cursor: pointer; }
+.bs-thumb input { margin: 0; width: 13px; height: 13px; cursor: pointer; accent-color: #4f46e5; }
+.bs-thumb:has(input:not(:checked)) img { opacity: .62; }
+.bs-thumb:has(input:not(:checked)) .bs-flagged img { opacity: .88; }
+[data-bs-count] { white-space: nowrap; }
 .bs-thumbs img { width: 44px; height: 58px; object-fit: cover; border-radius: 6px;
   border: 1px solid var(--line, #e5e7eb); cursor: zoom-in; transition: transform .12s ease; }
 .bs-thumbs img:hover { transform: translateY(-1px) scale(1.04); }
+.bs-thumbs .bs-flagged { position: relative; }
+.bs-thumbs .bs-flagged img { border: 2px solid #c2410c; }
+.bs-thumbs .bs-flagged span { position: absolute; inset: auto 0 0; text-align: center;
+  border-radius: 0 0 6px 6px; background: #b93808; color: white; font-size: 10px; line-height: 15px; }
+.bs-soutui-reason { display: block; color: #b93808; font-size: 12px; line-height: 1.5;
+  margin-top: 4px; white-space: normal; overflow-wrap: anywhere; }
+td .bs-soutui-reason { min-width: 12em; max-width: 21em; }
 
 .bs-item:has(.bs-pick input:checked) { border-color: #4f46e5;
   box-shadow: 0 0 0 2px rgba(79, 70, 229, .25); }

@@ -1,24 +1,41 @@
 // 视频仓库：所有生成的短视频集中在这里，按坑位勾选后一键发布。
-// 数据源：GET /api/videos（含每个坑位的发布状态），POST /api/videos/publish
+// 数据源：GET /api/videos（含每个坑位的发布状态）、POST /api/videos/publish、
+//        POST /api/videos/local/import（把本地一批视频登记进仓库）
 import { ws } from "../api.js";
 import {
   chip, confirmAction, esc, fmt, guard, notice, table, toast,
 } from "../ui.js";
 
-const view = { busy: false, picks: {} };
+const view = { busy: false, guangheFilter: "" };
 
 const STATUS_LABEL = {
-  idle: "未发布", queued: "已排队", running: "发布中", done: "已发布",
-  failed: "失败", unsupported: "未接入",
+  idle: "未发布", queued: "已排队", running: "执行中", done: "已挂载",
+  submitted: "已提交", published: "已发布", review: "待核对", occupied: "坑位已有视频", checked: "已自检",
+  available: "可追加", full: "视频位已满", pending_attach: "待挂载",
+  waiting_review: "等待千牛审核", rejected: "审核未通过",
+  failed: "失败", cancelled: "已取消", unsupported: "未接入",
 };
 const statusChip = (status) => chip(
-  status === "done" ? "pass" : status === "failed" ? "err"
-    : status === "queued" || status === "running" ? "warn" : "plain",
+  ["done", "submitted", "published"].includes(status) ? "pass" : ["failed", "rejected"].includes(status) ? "err"
+    : ["queued", "running", "review", "occupied", "available", "full", "pending_attach", "waiting_review"].includes(status) ? "warn" : "plain",
   STATUS_LABEL[status] || status || "未发布");
+const SOURCE_LABEL = { local_import: "本地导入", jimeng: "即梦" };
+const PRODUCT_ID = /^[0-9]{6,20}$/;
 
 export async function render(root, ctx) {
   const info = await ws.videos().catch(() => ({ videos: [], targets: [] }));
   const videos = Array.isArray(info.videos) ? info.videos : [];
+  // 光合视频状态筛选（2026-12-09 需求）：按 row.targets.guanghe.status 过滤
+  const guangheOf = (row) => String(((row.targets || {}).guanghe || {}).status || "");
+  const guangheCounts = videos.reduce((acc, row) => {
+    const key = guangheOf(row) || "__empty__";
+    acc[key] = (acc[key] || 0) + 1;
+    return acc;
+  }, {});
+  const guangheFilter = view.guangheFilter || "";
+  const shownVideos = !guangheFilter
+    ? videos
+    : videos.filter((row) => (guangheOf(row) || "__empty__") === guangheFilter);
   const targets = Array.isArray(info.targets) && info.targets.length
     ? info.targets
     : [{ key: "main", label: "主图视频位", supported: true },
@@ -26,21 +43,38 @@ export async function render(root, ctx) {
        { key: "guanghe", label: "光合视频", supported: true }];
 
   root.innerHTML = `
-    ${notice(`这里放所有生成过的短视频。左边是坑位：<strong>${targets.map((item) => item.label).join(" · ")}</strong>；
-      勾选要发的坑位，点「一键发布勾选的坑位」。搜推素材位会走「发布素材 ▾ → 发视频 → 上传 → 确认」，
-      抽屉里必须关联商品，系统会自动搜商品ID勾选并绑定。`)}
+    <div class="card" id="vs-local-scanner"></div>
+      <div class="toolbar" style="padding:8px 16px 0">
+          <select id="vs-guanghe-filter" class="btn btn-sm" style="min-width:190px">
+            <option value="">光合视频：全部（${fmt.n(videos.length)}）</option>
+            ${Object.entries(guangheCounts).sort((a, b) => b[1] - a[1])
+              .map(([key, total]) => `<option value="${esc(key)}">${
+                esc(key === "__empty__" ? "未发布" : (STATUS_LABEL[key] || key))}（${fmt.n(total)}）</option>`)
+              .join("")}
+          </select>
+      </div>
 
     <div class="card">
       <div class="card-head">
-        <div><h3>视频仓库</h3><p>共 ${fmt.n(videos.length)} 条；生图 → 买家秀页「生视频」</p></div>
+        <div><h3>视频仓库</h3><p>共 ${fmt.n(videos.length)} 条 · 关联商品后可勾选发布坑位</p></div>
         <div class="toolbar">
           <label class="field" style="margin:0;min-width:200px">
             <input id="vs-link-product" type="text" placeholder="关联商品ID（光合用，可留空）" />
           </label>
+          <button class="btn btn-sm" data-act="vs-import">导入本地视频</button>
           <button class="btn btn-sm" data-act="vs-refresh">刷新</button>
+          <button class="btn btn-sm" data-act="vs-sync-guanghe">回采光合状态</button>
           <button class="btn btn-primary btn-sm" data-act="vs-publish">一键发布勾选的坑位<span
             id="vs-pick-count"></span></button>
         </div>
+      </div>
+      <div class="toolbar" style="padding:10px 16px 0;flex-wrap:wrap">
+        <button class="btn btn-sm" data-act="vs-check-all">全选所有坑位</button>
+        <button class="btn btn-sm" data-act="vs-check-none">全不选</button>
+        <span class="hint">按坑位批量勾选（只勾还没发布的）：</span>
+        <button class="btn btn-sm" data-act="vs-check-target" data-target="main">主图视频位</button>
+        <button class="btn btn-sm" data-act="vs-check-target" data-target="soutui">搜推素材位</button>
+        <button class="btn btn-sm" data-act="vs-check-target" data-target="guanghe">光合视频</button>
       </div>
       ${table([
         {
@@ -50,7 +84,7 @@ export async function render(root, ctx) {
         {
           label: "视频",
           render: (row) => {
-            const name = String(row.path).split("/").pop();
+            const name = row.name || String(row.path || "").split(/[\\/]/).pop();
             const poster = row.poster_url
               ? `<img src="${esc(row.poster_url + "&thumb=1")}" alt="封面" loading="lazy"
                   style="width:64px;height:80px;object-fit:cover;border-radius:6px;display:block" />`
@@ -72,37 +106,130 @@ export async function render(root, ctx) {
         {
           label: "商品 / 篇",
           render: (row) => {
-            const linked = Boolean(row.run_id && row.product_id);
+            const source = SOURCE_LABEL[row.source] || row.source || "即梦";
+            const detail = row.run_id ? `第 ${fmt.n(row.idx)} 篇 · ${source}` : source;
             return `<span class="mono">${esc(row.product_id || "—")}</span>
-              <div class="hint">${linked ? `第 ${fmt.n(row.idx)} 篇` : "即梦补下载 · 无批次，不能自动发布"} · ${esc(row.source || "jimeng")}</div>`;
+              <div class="hint">${esc(detail)}${!PRODUCT_ID.test(row.product_id || "") ? " · 缺少有效商品 ID" : ""}</div>`;
           },
         },
         ...targets.map((target) => ({
           label: target.label,
           render: (row) => {
             const state = (row.targets || {})[target.key] || {};
-            const linked = Boolean(row.run_id && row.product_id);
-            const disabled = !target.supported || !row.exists || !linked;
-            const why = !row.exists ? "文件缺失" : (!linked ? "无批次" : (!target.supported ? "执行端未接入" : ""));
+            const why = !row.exists ? "文件缺失"
+              : !PRODUCT_ID.test(row.product_id || "") ? "缺少有效商品 ID"
+              : !target.supported ? "执行端未接入"
+              : state.can_publish === false || (state.can_publish == null && ["queued", "running", "done", "waiting_review", "rejected"].includes(state.status))
+                ? STATUS_LABEL[state.status] || "请先核对执行回执" : "";
             return `<label class="hint" style="display:flex;gap:6px;align-items:center"
-                ${why ? `title="${why}，不能勾选"` : ""}>
+                ${why ? `title="${esc(why)}"` : ""}>
               <input type="checkbox" data-vs-target="1" data-id="${esc(row.video_id)}"
-                data-target="${esc(target.key)}" ${disabled ? "disabled" : ""} />
+                data-target="${esc(target.key)}" ${why ? "disabled" : ""} />
               ${statusChip(state.status)}
-            </label>${state.message ? `<div class="hint">${esc(String(state.message).slice(0, 40))}</div>` : ""}`;
+            </label>${state.message ? `<div class="hint" title="${esc(state.message)}">${esc(String(state.message).slice(0, 64))}</div>` : ""}
+            ${state.status === "waiting_review" && state.next_review_at ? `<div class="hint">下次检查 ${esc(fmt.time(state.next_review_at))}</div>` : ""}`;
           },
         })),
         {
           label: "时间",
           render: (row) => `<span class="dim">${esc(fmt.time(row.created_at))}</span>`,
         },
-      ], videos, { onEmpty: "还没有视频：去「买家秀」勾几张图点「生视频」。" })}
+      ], shownVideos, { onEmpty: guangheFilter ? "没有符合该光合状态的视频。" : "暂无视频，可从上方扫描并导入。" })}
     </div>
   `;
 
+  const scanner = root.querySelector("#vs-local-scanner");
+  bindLocalVideoScanner(scanner, ctx);
+  // 光合视频状态筛选：选中值存模块级 view，刷新后保留
+  const guangheSelect = root.querySelector("#vs-guanghe-filter");
+  if (guangheSelect) {
+    guangheSelect.value = view.guangheFilter || "";
+    guangheSelect.addEventListener("change", async (event) => {
+      view.guangheFilter = event.target.value || "";
+      await ctx.reload();
+    });
+  }
   guard(root, async (action, data) => {
+    if (action === "vs-import") {
+      scanner.scrollIntoView({ block: "start" });
+      scanner.querySelector("#vi-path").focus();
+      return;
+    }
     if (view.busy) {
       toast("上一步还在处理，等它回执后再点", "warn");
+      return;
+    }
+    if (action === "vs-sync-guanghe") {
+      // 手动回采光合视频的真实发布状态（页面按钮，2026-12-09）
+      view.busy = true;
+      const pickedVideos = [...root.querySelectorAll("input[data-vs-video]:checked")]
+        .map((box) => box.dataset.id).filter(Boolean);
+      if (!pickedVideos.length) {
+        view.busy = false;
+        toast("先勾选要回采的视频（左侧方框）", "warn");
+        return;
+      }
+      let started = null;
+      try {
+        started = await ws.videosSyncGuanghe({
+          shop: (ctx.state && ctx.state.shop) || "", video_ids: pickedVideos,
+        });
+      } catch (error) {
+        view.busy = false;
+        toast(error.message || "回采排队失败", "err");
+        return;
+      }
+      if (!started || !started.queued) {
+        view.busy = false;
+        toast((started && started.message) || "没有待回采的光合视频", "warn");
+        return;
+      }
+      toast(started.message || "已排队回采，等待执行端…", "ok");
+      try {
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          let state = null;
+          try {
+            state = await ws.videosSyncGuangheState(started.rpa_id, pickedVideos);
+          } catch {
+            continue;
+          }
+          if (state && state.status === "done") {
+            toast(`回采完成：已发布 ${state.published}｜失败 ${state.failed}`
+              + `｜审核中 ${state.submitted}｜未采到 ${state.missing}`, "ok");
+            await ctx.reload();
+            return;
+          }
+          if (state && state.status === "failed") {
+            toast(state.message || "回采失败", "err");
+            return;
+          }
+        }
+        toast("回采超时（执行端没在 3 分钟内回执），稍后刷新看结果", "warn");
+        await ctx.reload();
+      } finally {
+        view.busy = false;
+      }
+      return;
+    }
+    if (action === "vs-check-all") {
+      // 批量勾选：视频行 + 所有「可发布」的坑位（disabled 的说明还没法发，跳过）
+      root.querySelectorAll("input[data-vs-video], input[data-vs-target]:not([disabled])")
+        .forEach((box) => { box.checked = true; });
+      syncCount();
+      return;
+    }
+    if (action === "vs-check-none") {
+      root.querySelectorAll("input[data-vs-video], input[data-vs-target]")
+        .forEach((box) => { box.checked = false; });
+      syncCount();
+      return;
+    }
+    if (action === "vs-check-target") {
+      // 只勾某一列坑位（主图视频位 / 搜推素材位 / 光合视频）
+      root.querySelectorAll(`input[data-vs-target][data-target="${data.target}"]:not([disabled])`)
+        .forEach((box) => { box.checked = true; });
+      syncCount();
       return;
     }
     if (action === "vs-refresh") {
@@ -147,7 +274,11 @@ export async function render(root, ctx) {
         return;
       }
       const linkInput = root.querySelector("#vs-link-product");
-      const linkId = (linkInput && linkInput.value || "").trim();
+      const linkId = chosen.some((item) => item.target === "guanghe") ? (linkInput?.value || "").trim() : "";
+      if (linkId && !PRODUCT_ID.test(linkId)) {
+        toast("光合关联商品 ID 必须是 6–20 位数字", "warn");
+        return;
+      }
       const ok = await confirmAction(
         `发布 ${chosen.length} 个坑位？` + (linkId ? `（光合挂商品 ${linkId}）` : ""),
         { okText: "发布", danger: true });
@@ -187,7 +318,7 @@ export async function render(root, ctx) {
         console.warn("[videos] failed:", failed);
       }
       if (!queued.length && !failed.length) {
-        toast("勾选的坑位都被跳过了，先看下面的原因", "err");
+        toast(skipped[0]?.reason || "勾选的坑位都被跳过了", "warn");
       }
       await ctx.reload();
     }
@@ -203,4 +334,429 @@ export async function render(root, ctx) {
     box.addEventListener("change", syncCount);
   });
   syncCount();
+
+  // Shift+点击区间选择（2026-12-09 需求）
+  //   · 左侧「视频」框：整行区间
+  //   · 三个坑位列：各自独立区间（不会跨列乱连）
+  // checkbox 的 click 事件触发时 checked 已是新值，所以以 box.checked 为准。
+  let lastRowBox = null;
+  const lastTargetBox = {};
+  root.addEventListener("click", (event) => {
+    const box = event.target.closest("input[data-vs-video], input[data-vs-target]");
+    if (!box || box.disabled) return;
+    if (box.matches("input[data-vs-video]")) {
+      if (event.shiftKey && lastRowBox) {
+        const all = [...root.querySelectorAll("input[data-vs-video]")];
+        const from = all.indexOf(lastRowBox);
+        const to = all.indexOf(box);
+        if (from >= 0 && to >= 0) {
+          all.slice(Math.min(from, to), Math.max(from, to) + 1)
+            .forEach((node) => { node.checked = box.checked; });
+        }
+      }
+      lastRowBox = box;
+      return;
+    }
+    const target = box.dataset.target || "";
+    const previous = lastTargetBox[target];
+    if (event.shiftKey && previous) {
+      const all = [...root.querySelectorAll(
+        `input[data-vs-target][data-target="${target}"]:not([disabled])`)];
+      const from = all.indexOf(previous);
+      const to = all.indexOf(box);
+      if (from >= 0 && to >= 0) {
+        all.slice(Math.min(from, to), Math.max(from, to) + 1)
+          .forEach((node) => { node.checked = box.checked; });
+        syncCount();
+      }
+    }
+    lastTargetBox[target] = box;
+  });
+}
+
+// ---------------------------------------------------------------- 导入本地视频
+const PRODUCT_RE = /(?<!\d)(\d{6,20})(?!\d)/;
+
+function guessedProductId(name) {
+  const match = String(name || "").match(PRODUCT_RE);
+  return match ? match[1] : "";
+}
+
+function thumbUrl(path) {
+  return `/api/materials/local/thumb?path=${encodeURIComponent(path)}`;
+}
+
+/** 复用素材中心的扫描与预览，选中后登记视频路径和商品。 */
+function bindLocalVideoScanner(scanner, ctx) {
+  const state = { rows: [], picked: new Set(), busy: false, error: "", filter: "", notes: {} };
+  scanner.innerHTML = `
+    <div class="card-head">
+      <div><h3>本地文件夹扫描</h3><p>扫描视频，核对商品 ID 后导入仓库。</p></div>
+      <button class="btn btn-primary btn-sm" data-vi="import" disabled>导入选中的 0 条</button>
+    </div>
+    <div class="card-body">
+      <div class="filter-bar">
+        <label for="vi-path">文件夹</label>
+        <input id="vi-path" type="text" style="min-width:360px"
+               placeholder="E:\\素材\\1204（绝对路径）">
+        <label class="hint" style="display:flex;align-items:center;gap:6px">
+          <input id="vi-recursive" type="checkbox"> 含子文件夹
+        </label>
+        <button class="btn btn-primary btn-sm" data-vi="scan">扫描</button>
+        <span class="grow"></span>
+        <label class="field" style="margin:0;min-width:150px">统一商品ID
+          <input id="vi-bulk-pid" type="text" placeholder="应用到全部" maxlength="20">
+        </label>
+        <button class="btn btn-sm" data-vi="apply-pid">应用到全部</button>
+      </div>
+      <div class="field-row">
+        <label class="field">默认标题（留空自动）
+          <input id="vi-title" type="text" maxlength="30" placeholder="留空 = 复用买家秀文案 / 本地生成">
+        </label>
+        <label class="field">默认描述（留空自动）
+          <input id="vi-caption" type="text" maxlength="200" placeholder="留空 = 自动生成">
+        </label>
+      </div>
+      <div class="toolbar mt-8">
+        <span class="hint grow" id="vi-state" aria-live="polite">填写绝对路径后扫描。导入只登记原文件路径。</span>
+        <label class="field" style="margin:0;min-width:200px">筛选视频名称
+          <input id="vi-filter" type="text" placeholder="输入文件名关键字，如 1204 或 毛衣">
+        </label>
+        <button class="btn btn-sm" data-vi="apply-pid-filtered">应用到筛选结果</button>
+        <button class="btn btn-sm" data-vi="match-pid" disabled
+                title="按文件名里的款号去 style_mappings 查商品 ID；唯一命中才自动填">按文件名匹配商品ID</button>
+        <button class="btn btn-sm" data-vi="toggle-paste"
+                title="粘贴「文件名,商品ID」一次填满，不依赖款号">粘贴批量填ID</button>
+        <button class="btn btn-sm" data-vi="select-all" disabled>全选</button>
+        <button class="btn btn-sm" data-vi="select-none" disabled>取消全选</button>
+      </div>
+      <div class="field-row mt-8" id="vi-paste-wrap" hidden>
+        <label class="field grow">粘贴「文件名 → 商品ID」批量填
+          <textarea id="vi-paste-pid" rows="3" maxlength="20000"
+            placeholder="每行一条：文件名,商品ID&#10;B1476F58242FlowAI12月10日.mp4,1096514734143"></textarea>
+          <small>支持逗号 / Tab / 空格分隔，顺序任意（商品ID 是纯数字那一列会自动认出来）；文件名可写全名，也可只写去掉扩展名的主干</small>
+        </label>
+        <div class="inline-actions">
+          <button class="btn btn-sm btn-primary" data-vi="apply-pasted">填入</button>
+          <button class="btn btn-sm" data-vi="close-pasted">收起</button>
+        </div>
+      </div>
+      <div id="vi-host" class="mt-8" style="max-height:420px;overflow:auto"></div>
+    </div>`;
+  const host = scanner.querySelector("#vi-host");
+  const stateNode = scanner.querySelector("#vi-state");
+  const importButton = scanner.querySelector('[data-vi="import"]');
+  const scanButton = scanner.querySelector('[data-vi="scan"]');
+
+  // 按视频文件名筛选（2026-12-09 需求）：筛完可以对筛选结果统一改商品 ID
+  const visibleRows = () => {
+    const keyword = String(state.filter || "").trim().toLowerCase();
+    if (!keyword) return state.rows;
+    return state.rows.filter((row) => String(row.name || "").toLowerCase().includes(keyword));
+  };
+  scanner.addEventListener("input", (event) => {
+    if (event.target && event.target.id === "vi-filter") {
+      state.filter = event.target.value || "";
+      paintRows();
+      refreshButtons();
+    }
+  });
+
+  const paintRows = () => {
+    if (!state.rows.length) {
+      host.innerHTML = state.error
+        ? notice(esc(state.error), "danger")
+        : "";
+      return;
+    }
+    const shown = visibleRows();
+    if (!shown.length) {
+      host.innerHTML = notice(`没有名称包含「${esc(state.filter)}」的视频`, "warn");
+      return;
+    }
+    host.innerHTML = `<div class="list">${shown.map((row) => {
+      const index = state.rows.indexOf(row);
+      const picked = state.picked.has(row.path);
+      const pid = row.product_id || "";
+      const bad = !PRODUCT_ID.test(pid);
+      return `<div class="list-row" style="align-items:center;gap:10px">
+        <input type="checkbox" data-vi-pick="${index}" ${picked ? "checked" : ""}>
+        <img src="${esc(thumbUrl(row.path))}" alt="${esc(row.name)}" loading="lazy"
+             style="width:60px;height:80px;object-fit:contain;background:#0f172a;border-radius:6px">
+        <div class="grow" style="min-width:0">
+          <div class="strong truncate" title="${esc(row.path)}">${esc(row.name)}</div>
+          <div class="hint">${Math.round((row.size || 0) / 1024)} KB</div>
+          ${state.notes[row.path] ? `<div class="hint">${esc(state.notes[row.path])}</div>` : ""}
+        </div>
+        <label class="field" style="margin:0;width:170px">
+          <input data-vi-pid="${index}" type="text" maxlength="20" value="${esc(pid)}"
+                 placeholder="商品ID（必填）"
+                 style="${bad ? "border-color:#dc2626" : ""}">
+        </label>
+      </div>`;
+    }).join("")}</div>`;
+  };
+
+  const refreshButtons = () => {
+    const count = state.picked.size;
+    importButton.disabled = state.busy || count === 0;
+    importButton.textContent = `导入选中的 ${count} 条`;
+    scanButton.disabled = state.busy;
+    scanner.querySelector('[data-vi="select-all"]').disabled = state.busy || count === state.rows.length;
+    scanner.querySelector('[data-vi="select-none"]').disabled = state.busy || count === 0;
+    const matchButton = scanner.querySelector('[data-vi="match-pid"]');
+    if (matchButton) matchButton.disabled = state.busy || state.rows.length === 0;
+  };
+
+  /** 按文件名里的款号匹配商品 ID（后端查 style_mappings）。
+   *  唯一命中才自动填；一对多（一个款号对多个商品）只提示候选，绝不乱填；
+   *  已经手填过的行不覆盖。 */
+  const matchProductIds = async () => {
+    if (!state.rows.length) {
+      toast("先扫描出视频再匹配", "warn");
+      return;
+    }
+    state.busy = true;
+    refreshButtons();
+    stateNode.textContent = "按文件名匹配商品 ID…";
+    try {
+      const result = await ws.videosLocalMatch({ names: state.rows.map((row) => row.name) });
+      const byName = new Map((result.results || []).map((item) => [item.name, item]));
+      let filled = 0, ambiguous = 0, missing = 0;
+      const notes = {};
+      state.rows = state.rows.map((row) => {
+        const hit = byName.get(row.name);
+        if (!hit) return row;
+        const ids = hit.product_ids || [];
+        if (ids.length === 1) {
+          if (PRODUCT_ID.test(row.product_id || "")) return row;   // 手填过的不覆盖
+          filled += 1;
+          notes[row.path] = `款号 ${hit.style_code} → ${ids[0]}`;
+          return { ...row, product_id: ids[0] };
+        }
+        if (ids.length > 1) {
+          ambiguous += 1;
+          notes[row.path] = `款号 ${hit.style_code} 对应 ${ids.length} 个商品，请手选：`
+            + ids.join(" / ");
+          return row;
+        }
+        missing += 1;
+        notes[row.path] = hit.style_code
+          ? `款号 ${hit.style_code} 没有商品映射` : "文件名里没有可识别的款号";
+        return row;
+      });
+      state.notes = notes;
+      stateNode.textContent = `匹配完成：唯一命中 ${filled} 条`
+        + (ambiguous ? `｜一对多 ${ambiguous} 条（已列出候选，请手选或改用「统一商品ID」)` : "")
+        + (missing ? `｜未匹配 ${missing} 条` : "");
+      toast(`按文件名匹配：填好 ${filled} 条`
+        + (ambiguous ? `，${ambiguous} 条一对多需人工选` : "")
+        + (missing ? `，${missing} 条没匹配上` : ""),
+        filled ? "ok" : "warn");
+    } catch (error) {
+      stateNode.textContent = error.message || "匹配失败";
+      toast(error.message || "匹配失败", "err");
+    } finally {
+      state.busy = false;
+      paintRows();
+      refreshButtons();
+    }
+  };
+
+  /** 粘贴「文件名,商品ID」批量填（不依赖款号，一对多也能精确指定）。
+   *  容忍逗号 / Tab / 空格分隔且顺序任意：纯数字那一列当商品 ID，其余当文件名。 */
+  const applyPastedIds = () => {
+    const box = scanner.querySelector("#vi-paste-pid");
+    const lines = String(box.value || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    if (!lines.length) {
+      toast("先粘贴内容，每行：文件名,商品ID", "warn");
+      return;
+    }
+    const stemOf = (text) => String(text || "").replace(/\.[A-Za-z0-9]{2,5}$/, "").toLowerCase();
+    const pairs = new Map();   // 主干(小写) -> 商品ID
+    const bad = [];
+    lines.forEach((line) => {
+      const parts = line.split(/[,，\t]+|\s{1,}/).map((item) => item.trim()).filter(Boolean);
+      if (parts.length < 2) {
+        bad.push(line);
+        return;
+      }
+      const pidPart = parts.find((item) => PRODUCT_ID.test(item));
+      if (!pidPart) {
+        bad.push(line);
+        return;
+      }
+      const namePart = parts.filter((item) => item !== pidPart).join(" ").trim();
+      if (!namePart) {
+        bad.push(line);
+        return;
+      }
+      pairs.set(stemOf(namePart), pidPart);
+    });
+    if (!pairs.size) {
+      toast(`没解析出内容（${bad.length} 行格式不对），应为「文件名,商品ID」`, "err");
+      return;
+    }
+    let filled = 0;
+    const missed = [];
+    state.rows = state.rows.map((row) => {
+      const hit = pairs.get(stemOf(row.name)) || pairs.get(stemOf(row.path));
+      if (!hit) {
+        missed.push(row.name);
+        return row;
+      }
+      filled += 1;
+      return { ...row, product_id: hit };
+    });
+    state.notes = {};
+    paintRows();
+    toast(`已按粘贴内容填好 ${filled} 条`
+      + (bad.length ? `｜${bad.length} 行格式不对` : "")
+      + (missed.length ? `｜${missed.length} 条没在粘贴里出现` : ""),
+      filled ? "ok" : "warn");
+    stateNode.textContent = `粘贴填入：命中 ${filled} 条`
+      + (missed.length ? `｜未命中 ${missed.length} 条（${missed.slice(0, 3).join("、")}）` : "");
+  };
+
+  const scan = async () => {
+    const path = scanner.querySelector("#vi-path").value.trim();
+    const recursive = scanner.querySelector("#vi-recursive").checked;
+    state.error = "";
+    state.busy = true;
+    refreshButtons();
+    stateNode.textContent = "扫描中…";
+    try {
+      const result = await ws.materialsScan({ path, recursive, kind: "video" });
+      state.rows = (result.files || []).filter((row) => row.kind === "video").map((row) => ({
+        ...row, product_id: guessedProductId(row.name),
+      }));
+      state.picked = new Set(state.rows.map((row) => row.path));
+      stateNode.textContent = `扫到 ${state.rows.length} 个视频`
+        + (result.truncated ? `，达到扫描上限 ${result.limit}，可按子目录分批扫描。` : "")
+        + (state.rows.length ? " 请核对商品 ID 后导入。" : "。");
+    } catch (error) {
+      state.rows = [];
+      state.picked = new Set();
+      state.error = error.message || "扫描失败";
+      stateNode.textContent = "";
+    } finally {
+      state.busy = false;
+      paintRows();
+      refreshButtons();
+    }
+  };
+
+  scanner.addEventListener("click", async (event) => {
+    const action = event.target.closest("[data-vi]")?.dataset.vi;
+    if (!action || state.busy) return;
+    if (action === "scan") {
+      await scan();
+      return;
+    }
+    if (action === "select-all" || action === "select-none") {
+      state.picked = new Set(action === "select-all" ? visibleRows().map((row) => row.path) : []);
+      paintRows();
+      refreshButtons();
+      return;
+    }
+    if (action === "apply-pid") {
+      const pid = scanner.querySelector("#vi-bulk-pid").value.trim();
+      if (!PRODUCT_ID.test(pid)) {
+        toast("统一商品 ID 必须是 6–20 位数字", "warn");
+        return;
+      }
+      state.rows = state.rows.map((row) => ({ ...row, product_id: pid }));
+      paintRows();
+      toast(`已把 ${state.rows.length} 条视频的商品 ID 设为 ${pid}`, "ok");
+      return;
+    }
+    if (action === "match-pid") {
+      await matchProductIds();
+      return;
+    }
+    if (action === "toggle-paste") {
+      const wrap = scanner.querySelector("#vi-paste-wrap");
+      if (wrap) {
+        wrap.hidden = !wrap.hidden;
+        if (!wrap.hidden) scanner.querySelector("#vi-paste-pid")?.focus();
+      }
+      return;
+    }
+    if (action === "close-pasted") {
+      const wrap = scanner.querySelector("#vi-paste-wrap");
+      if (wrap) wrap.hidden = true;
+      return;
+    }
+    if (action === "apply-pasted") {
+      applyPastedIds();
+      return;
+    }
+    if (action === "apply-pid-filtered") {
+      const pid = scanner.querySelector("#vi-bulk-pid").value.trim();
+      if (!PRODUCT_ID.test(pid)) {
+        toast("统一商品 ID 必须是 6–20 位数字", "warn");
+        return;
+      }
+      const targets = new Set(visibleRows().map((row) => row.path));
+      if (!targets.size) {
+        toast("当前筛选结果为空，先输入文件名关键字", "warn");
+        return;
+      }
+      state.rows = state.rows.map((row) => targets.has(row.path) ? { ...row, product_id: pid } : row);
+      paintRows();
+      toast(`已把筛选出的 ${targets.size} 条视频商品 ID 设为 ${pid}`, "ok");
+      return;
+    }
+    if (action === "import") {
+      const items = state.rows.filter((row) => state.picked.has(row.path))
+        .map(({ path, product_id }) => ({ path, product_id }));
+      const missing = items.filter((item) => !PRODUCT_ID.test(item.product_id));
+      if (missing.length) {
+        toast(`还有 ${missing.length} 条没有商品 ID（标红那几行），先填或用「统一商品ID」`, "warn");
+        return;
+      }
+      state.busy = true;
+      refreshButtons();
+      importButton.textContent = "导入中…";
+      try {
+        const result = await ws.videosImport({
+          items,
+          shop: (ctx && ctx.state && ctx.state.shop) || "",
+          title: scanner.querySelector("#vi-title").value.trim(),
+          caption: scanner.querySelector("#vi-caption").value.trim(),
+        });
+        const okCount = (result.imported || []).length;
+        const skipped = (result.skipped || []);
+        toast(`已导入 ${okCount} 条` + (skipped.length
+          ? `，跳过 ${skipped.length} 条（${skipped[0].reason || ""}）` : ""),
+          skipped.length ? "warn" : "ok");
+        if (okCount) await ctx.reload();
+      } catch (error) {
+        toast(error.message || "导入失败", "err");
+      } finally {
+        state.busy = false;
+        refreshButtons();
+      }
+    }
+  });
+  scanner.addEventListener("change", (event) => {
+    const pick = event.target.closest("[data-vi-pick]");
+    if (pick) {
+      const row = state.rows[Number(pick.dataset.viPick)];
+      if (!row) return;
+      if (pick.checked) state.picked.add(row.path);
+      else state.picked.delete(row.path);
+      refreshButtons();
+      return;
+    }
+    const pid = event.target.closest("[data-vi-pid]");
+    if (pid) {
+      const row = state.rows[Number(pid.dataset.viPid)];
+      if (row) {
+        row.product_id = pid.value.trim();
+        pid.style.borderColor = PRODUCT_ID.test(row.product_id) ? "" : "#dc2626";
+      }
+    }
+  });
+  refreshButtons();
 }

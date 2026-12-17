@@ -5,6 +5,7 @@ import {collectProductPage} from "./extractor.js";
 import {pageOpportunityApi} from "./page_api.js";
 import {listOpportunities, itemsOf, reportItems, quotaOf, mtopRequest} from "./mtop.js";
 import {compareVersions as compareVersionsImpl, shouldAutoReload} from "./version.js";
+import {MAIN_VIDEO_CAPACITY, readMainVideoSlot, finishMainVideoFileUpload, selectUploadedMainVideo} from "./main-video.js";
 
 const DEFAULTS = {
   serverUrl: "http://127.0.0.1:18765",
@@ -39,11 +40,37 @@ const PROBE_URLS = {
   follow: PAGE_URLS.soutui,
 };
 const LOG_LIMIT = 60;
+let pendingReload = "";
+let lastHeartbeat = 0;
+
+/* 业务分道（2026-12-12）：
+ * - image：生图批次（主要靠中台接口，不驱动浏览器）
+ * - video：所有"驱动浏览器"的发布动作（主图视频位 / 搜推 / 光合）
+ *
+ * ⚠️ 视频各坑位**不能**再细分并发：2026-12-12 实测，两条页面驱动任务同时跑会抢
+ * 焦点与前台标签（回执里出现 聚焦=false），搜推流程直接报「没找到发布素材按钮」，
+ * 而这条流程此前 906 次成功。所以视频侧保持单通道串行，只让「生图 ↔ 视频」并行。
+ */
+const LANE_ACTIONS = {
+  video: ["attach_basic_video", "reference_material", "itemvideo_sync",
+    "content_publish", "soutui_video", "soutui_image"],
+};
+const VIDEO_LANE_NAMES = Object.keys(LANE_ACTIONS);
+const VIDEO_LANE_ACTIONS = new Set(VIDEO_LANE_NAMES.flatMap((name) => LANE_ACTIONS[name]));
+const laneOfAction = (action) => (VIDEO_LANE_ACTIONS.has(String(action || "")) ? "video" : "image");
+const LANES = {
+  image: {running: false, since: 0, lastPoll: 0},
+  video: {running: false, since: 0, lastPoll: 0},
+};
+// 各通道正在跑的商品（跨通道互斥用）
+const IN_FLIGHT_PRODUCTS = new Map(); // lane -> productId
+const otherProducts = (lane) => [...IN_FLIGHT_PRODUCTS.entries()]
+  .filter(([name]) => name !== lane).map(([, product]) => product).filter(Boolean);
+// 兼容旧代码里对 running / lastPoll 的引用（弹窗状态展示等）
+const runningState = () => Object.values(LANES).some((state) => state.running);
 let running = false;
 let runningSince = 0;
-let pendingReload = "";
 let lastPoll = 0;
-let lastHeartbeat = 0;
 
 const log = [];
 
@@ -75,7 +102,7 @@ async function request(settingsValue, path, options = {}) {
   const text = await response.text();
   let payload = {};
   try { payload = text ? JSON.parse(text) : {}; } catch { payload = {error: text.slice(0, 200)}; }
-  if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+  if (!response.ok) throw Object.assign(new Error(payload.error || `HTTP ${response.status}`), {status: response.status});
   return payload;
 }
 
@@ -102,13 +129,13 @@ async function heartbeat() {
     const store = await chrome.storage.local.get("autoReload");
     const lastReloadAt = Number((store.autoReload || {}).at || 0);
     if (shouldAutoReload({expected, current: version, lastReloadAt})) {
-      if (!running) {
+      if (!runningState()) {
         await chrome.storage.local.set({autoReload: {at: Date.now(), from: version, to: expected}});
         chrome.runtime.reload();
       } else {
         pendingReload = expected;
       }
-    } else if (pendingReload && !running) {
+    } else if (pendingReload && !runningState()) {
       pendingReload = "";
       chrome.runtime.reload();
     }
@@ -146,6 +173,28 @@ function samePath(currentUrl, targetUrl) {
   } catch {
     return false;
   }
+}
+
+/** 复用同一个「素材中心」标签页，避免每条任务都新开页（用户 2026-12-12 要求）。
+ *
+ *  上传必须借页面能力（阿里云上传 SDK 的授权在页面里），但页面可以只有**一个**：
+ *  每次把同一个标签导航回素材中心 = 干净状态，跑完不关，下一条接着用。
+ */
+const MATERIAL_TAB_KEY = "materialTabId";
+async function ensureMaterialTab(url) {
+  const store = await chrome.storage.local.get(MATERIAL_TAB_KEY).catch(() => ({}));
+  const wanted = Number(store[MATERIAL_TAB_KEY] || 0);
+  if (wanted) {
+    const tab = await chrome.tabs.get(wanted).catch(() => null);
+    if (tab && tab.id) {
+      // 命中就把它导航回素材中心（相当于刷新成干净页），不新建标签
+      await chrome.tabs.update(tab.id, {url, active: true}).catch(() => {});
+      return tab;
+    }
+  }
+  const tab = await chrome.tabs.create({url, active: true});
+  if (tab.id) await chrome.storage.local.set({[MATERIAL_TAB_KEY]: tab.id}).catch(() => {});
+  return tab;
 }
 
 async function ensureTab(url) {
@@ -215,12 +264,446 @@ async function snapShot(config, target, label) {
   }
 }
 
-async function report(settingsValue, rpaId, result) {
-  await request(settingsValue, `/api/rpa/${rpaId}/result`, {
-    method: "POST",
-    body: JSON.stringify(result),
-  }).catch((error) => remember({kind: "error", message: `回传失败：${error.message}`}));
+async function report(settingsValue, rpaId, result, retries = 0) {
+  let accepted = false;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await request(settingsValue, `/api/rpa/${rpaId}/result`, {method: "POST", body: JSON.stringify(result)});
+      accepted = true;
+      break;
+    } catch (error) {
+      if (attempt >= retries || (error.status && error.status < 500)) {
+        remember({kind: "error", message: `回传失败：${error.message}`});
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1200 * (attempt + 1)));
+    }
+  }
   remember({kind: result.state, message: result.message || result.state, task: result.task_id});
+  return accepted;
+}
+
+/** 纯协议挂位：不弹层、不点卡片、不碰 DOM，直接用 materialId 打
+ *  mtop.taobao.seller.content.material.reference。
+ *  目的：验证「还在审核中的视频能不能提前落进主图视频位」——审核中的卡在弹层里勾不了，
+ *  但这条接口本身不检查卡片可点性，所以是有机会绕过去的。 */
+async function runReferenceMaterial(item, config, payload) {
+  const materialId = String(payload.material_id || "").trim();
+  const business = String(payload.business || "pc_sell_detailfirstvideo");
+  const steps = [];
+  const step = (name, ok, detail) => steps.push(
+    {name, ok: Boolean(ok), detail: String(detail || "").slice(0, 400)});
+  if (!/^\d{10,20}$/.test(materialId)) {
+    await report(config, item.rpa_id, {
+      state: "failed", error_type: "bad_material_id",
+      message: `material_id 不合法：${materialId || "(空)"}`,
+    });
+    return;
+  }
+  const reply = await mtopRequest("mtop.taobao.seller.content.material.reference",
+    {materialId: Number(materialId), business}, {timeout: 20000});
+  const body = JSON.stringify(reply.result || {});
+  step("调用 material.reference", reply.ok,
+    `${reply.ret || reply.error || ""}｜${body.slice(0, 300)}`);
+  await report(config, item.rpa_id, {
+    state: reply.ok ? "ok" : "failed",
+    error_type: reply.ok ? "" : "reference_failed",
+    message: reply.ok
+      ? `协议挂位已提交：materialId=${materialId}｜${reply.ret}`
+      : `协议挂位失败：${reply.ret || reply.error || "未知"}｜${body.slice(0, 200)}`,
+    facts: {material_id: materialId, business, ret: reply.ret,
+      response: body.slice(0, 1200), steps},
+  });
+}
+
+/** 从抓到的调用里取出 material.reference 带的 materialId（URL 里是 urlencode 过的）。 */
+function materialIdFromCalls(calls) {
+  for (const row of calls || []) {
+    const url = String(row.url || "");
+    if (!/material\.reference/i.test(url)) continue;
+    let decoded = url;
+    try { decoded = decodeURIComponent(url); } catch (error) { /* 保持原样 */ }
+    const match = decoded.match(/materialId"?\s*[:="]+(\d{6,20})/) || url.match(/materialId%22%3A(\d{6,20})/);
+    if (match) return match[1];
+  }
+  return "";
+}
+
+/** 从抽屉 DOM 上读「类型 X」标签，按出现顺序返回（和视频网格同序）。
+ *  平台的 itemvideo.save 要求每条视频都带 videoType（errorCode 303 实测），
+ *  而列表接口不给类型，只能从页面上拿。 */
+async function readVideoTypesFromDom(tabId) {
+  if (!tabId) return [];
+  const rows = await chrome.scripting.executeScript({
+    target: {tabId, allFrames: true},
+    func: () => {
+      const found = [];
+      for (const node of document.querySelectorAll("*")) {
+        const text = String(node.innerText || "").replace(/\s+/g, " ").trim();
+        if (!text || text.length > 24) continue;
+        const match = text.match(/^类型\s*([\u4e00-\u9fa5]{2,8})$/);
+        if (match) found.push(match[1]);
+      }
+      return found;
+    },
+  }).catch(() => []);
+  // 每个帧各返回一份，同一个弹层可能被多个帧重复渲染（曾读到 9 个类型、实际只有 5 条）。
+  // 所以按"每个帧一份列表"返回，由调用方挑长度最接近现有视频数的那份；
+  // 不能在帧内按相邻去重——两条连续同类型（如都是穿搭展示）会被误删导致错位。
+  return (rows || []).map((row) => row.result || []).filter((list) => list.length > 0);
+}
+
+/** 从多帧候选里挑一份和现有视频条数最贴切的类型列表。 */
+function pickTypeSequence(lists, expected) {
+  if (!lists || !lists.length) return [];
+  let best = lists[0];
+  let bestScore = Infinity;
+  for (const list of lists) {
+    const score = Math.abs(list.length - expected);
+    if (score < bestScore) { bestScore = score; best = list; }
+  }
+  return best;
+}
+
+/** 点「完成」之后平台才真正建立视频记录：拦 video.upload.complete 之类的响应，
+ *  从里面抓**数字 videoId / materialId**（reference 和 itemvideo.save 用的就是它）。
+ *  注意别抓成 `quick.video.cover.gen` 返回的任务 id —— 那是封面任务号（踩过）。 */
+async function captureCompleteVideoId(tabId, waitMs = 30000) {
+  if (!tabId) return {id: "", bodies: []};
+  let attached = false;
+  const hits = [];
+  const onEvent = (source, method, params) => {
+    if (source.tabId !== tabId) return;
+    if (method !== "Network.responseReceived") return;
+    const url = String((params.response || {}).url || "");
+    // 「完成」之后平台会发 seller.content.video.publish（真正建视频记录），
+    // 数字 videoId 就在它的响应里；顺带也看 upload.complete / material 类接口。
+    if (!/seller\.content\.video\.publish|video\.upload\.complete|seller\.content\.material/i.test(url)) return;
+    if (hits.length < 20) hits.push({requestId: params.requestId, url: url.slice(0, 200)});
+  };
+  try {
+    await chrome.debugger.attach({tabId}, "1.3");
+    attached = true;
+    chrome.debugger.onEvent.addListener(onEvent);
+    await chrome.debugger.sendCommand({tabId}, "Network.enable");
+  } catch (error) {
+    attached = false;
+  }
+  const deadline = Date.now() + waitMs;
+  let found = "";
+  const bodies = [];
+  while (Date.now() < deadline && !found) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    for (const hit of hits.splice(0)) {
+      try {
+        const body = await chrome.debugger.sendCommand({tabId}, "Network.getResponseBody",
+          {requestId: hit.requestId});
+        const text = String((body && body.body) || "");
+        if (!text) continue;
+        // 原样留一段，字段名一次看清，不再靠猜
+        if (bodies.length < 6) bodies.push({url: hit.url, body: text.slice(0, 700)});
+        const match = text.match(/"(?:videoId|materialId|contentId|workId|mediaId|itemVideoId)"\s*:\s*"?(\d{10,20})"?/);
+        if (match) { found = match[1]; break; }
+      } catch (error) { /* 响应体可能已丢 */ }
+    }
+  }
+  try { chrome.debugger.onEvent.removeListener(onEvent); } catch (error) { /* 忽略 */ }
+  if (attached) {
+    try { await chrome.debugger.detach({tabId}); } catch (error) { /* 已断开 */ }
+  }
+  return {id: found, bodies};
+}
+
+/** 从「视频选择」弹层里那张卡片的 React 数据上挖素材 ID。
+ *
+ *  审核中的卡勾不动、也没有 reference 请求可抓，但卡片本身在 DOM 里（流程已能识别
+ *  「我的成片 审核中」），React props/fiber 里通常带着 videoId / materialId。
+ *  拿到它就能直接走协议 save 挂位 —— 审核中也不影响落位。 */
+async function videoIdFromCardDom(tabId, wantStem) {
+  if (!tabId) return "";
+  const rows = await chrome.scripting.executeScript({
+    target: {tabId, allFrames: true}, args: [String(wantStem || "")],
+    func: (stem) => {
+      if (!/video-selector/.test(location.href)) return "";
+      const textOf = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ").trim();
+      const wanted = String(stem || "").toLowerCase().replace(/\s+/g, "").slice(0, 10);
+      if (!wanted) return "";
+      const cards = [...document.querySelectorAll("div, li")].filter((node) => {
+        const text = textOf(node);
+        if (!text || text.length > 200) return false;
+        return text.toLowerCase().replace(/\s+/g, "").includes(wanted);
+      });
+      const looseIds = new Set();
+      for (const card of cards.slice(0, 6)) {
+        let node = card;
+        for (let depth = 0; depth < 6 && node; depth += 1, node = node.parentElement) {
+          for (const key of Object.keys(node)) {
+            if (!/^__react(Props|Fiber)\$/.test(key)) continue;
+            let blob = "";
+            try {
+              blob = JSON.stringify(node[key], (name, value) =>
+                ((typeof value === "function" || name === "children") ? undefined : value));
+            } catch (error) { blob = ""; }
+            if (!blob) continue;
+            const named = blob.match(/"(?:videoId|materialId|vid|mediaId)"\s*:\s*"?(\d{12,20})"?/);
+            if (named) return named[1];
+            for (const item of (blob.match(/"(\d{15,17})"/g) || [])) {
+              const digits = item.replace(/\D/g, "");
+              if (digits) looseIds.add(digits);
+            }
+          }
+        }
+      }
+      // 兜底：只有一个候选时才认，避免把 shopId/itemId 当成素材ID
+      return looseIds.size === 1 ? [...looseIds][0] : "";
+    },
+  }).catch(() => []);
+  for (const row of rows || []) {
+    if (row && row.result) return String(row.result);
+  }
+  return "";
+}
+
+/** 读不到视频类型时的兜底值：平台要求每条必填（缺了报 errorCode 303），
+ *  而类型只能从页面 DOM 上读，读不全时宁可给默认值也别整条拒绝。 */
+const FALLBACK_VIDEO_TYPE = "穿搭展示";
+
+/** 协议补「发布」：页面点「确认上传」只发 reference（把视频放进【草图位】），
+ *  真正落库要 itemvideo.save。这里读现有列表 → 追加 → save，把草稿提交掉。
+ *  ⚠️ save 是全量覆盖：读不到现有列表就拒绝写入（会冲掉原有视频）。
+ *  ⚠️ 每条都必须带 videoType（errorCode 303 实测），类型只能从抽屉 DOM 上读。 */
+async function saveItemVideosProtocol(itemId, newVideoId, videoType = "宝贝讲解", tabId = 0) {
+  const steps = [];
+  const step = (name, ok, detail) => steps.push(
+    {name, ok: Boolean(ok), detail: String(detail || "").slice(0, 300)});
+  if (!/^\d{6,20}$/.test(String(itemId)) || !/^\d{6,20}$/.test(String(newVideoId))) {
+    return {ok: false, why: `参数不合法：itemId=${itemId} videoId=${newVideoId}`, steps};
+  }
+  let tbToken = "";
+  for (const host of ["https://sale.taobao.com/", "https://qn.taobao.com/", "https://taobao.com/"]) {
+    try {
+      const cookie = await chrome.cookies.get({url: host, name: "_tb_token_"});
+      if (cookie && cookie.value) { tbToken = String(cookie.value); break; }
+    } catch (error) { /* 换下一个域 */ }
+  }
+  const listUrl = "https://sale.taobao.com/dpss/yinhe/list/query.do"
+    + "?code=sellerMaterialDataListV2&useNewForm=true&sceneId=23&productionConfigId=45"
+    + `&RESERVED_SCENE_SELECT=23&itemIdOrName=${itemId}&currentPage=1`
+    + (tbToken ? `&_tb_token_=${tbToken}` : "");
+  let listText = "";
+  try {
+    const response = await fetch(listUrl, {credentials: "include"});
+    listText = await response.text();
+    step("读取现有视频列表", response.ok, `HTTP ${response.status}｜${listText.length} 字节`);
+  } catch (error) {
+    step("读取现有视频列表", false, String((error && error.message) || error));
+  }
+  const existing = [];
+  const seen = new Set();
+  const videoRe = /\{"bizId":"(\d{6,20})","picUrl":"[^"]*","status":(\d+),"type":"video"\}/g;
+  let hit;
+  while ((hit = videoRe.exec(listText)) !== null) {
+    if (seen.has(hit[1])) continue;
+    seen.add(hit[1]);
+    existing.push({videoId: hit[1], status: Number(hit[2])});
+  }
+  step("解析现有视频", existing.length > 0,
+    `${existing.length} 条：${existing.map((row) => row.videoId).join("、")}`);
+  // 商品本来就没有视频时，"0 条"是合法结果（列表接口照样返回结构空壳）。
+  // 只有连结构都读不到才拒绝写入，避免把"空商品"误判成"读失败"。
+  const listUsable = /"currentPage"|"itemVideo"|"groupName"|"formVOList"/.test(listText);
+  if (!existing.length && !listUsable) {
+    return {ok: false, why: "列表接口没返回可解析结构，拒绝 save（避免冲掉原有视频）",
+      steps, list_len: listText.length, list_head: listText.slice(0, 400)};
+  }
+  // 类型必须齐全（平台对缺类型的条目报 errorCode 303）。
+  // 读不到的就用「穿搭展示」兜底，而不是整条拒绝——拒绝会让这个商品永远挂不上。
+  const typeLists = await readVideoTypesFromDom(tabId);
+  const domTypes = pickTypeSequence(typeLists, existing.length);
+  step("读取视频类型（DOM）", domTypes.length >= existing.length,
+    `${domTypes.length} 个：${domTypes.join("、") || "无"}`);
+  existing.forEach((row, index) => { row.videoType = domTypes[index] || ""; });
+  const missing = existing.filter((row) => !row.videoType);
+  if (missing.length) {
+    missing.forEach((row) => { row.videoType = FALLBACK_VIDEO_TYPE; });
+    step("类型兜底", true,
+      `${missing.length} 条读不到类型，按「${FALLBACK_VIDEO_TYPE}」写入：`
+      + missing.map((row) => row.videoId).join("、"));
+  }
+  const merged = existing.filter((row) => row.videoId !== String(newVideoId))
+    .map((row) => ({videoId: row.videoId, videoType: row.videoType}))
+    .concat([{videoId: String(newVideoId), videoType}]);
+  const videosText = JSON.stringify(merged);
+  const reply = await mtopRequest("mtop.com.alibaba.yinhe.itemvideo.save",
+    {itemId: Number(itemId), videos: videosText}, {timeout: 20000});
+  const replyText = JSON.stringify(reply.result || {});
+  // 这条接口的成败看 data.errorCode，不能只看 mtopRequest 的 ok（它只判断有没有 data，
+  // 平台报 UNKNOWN_FAIL_CODE 时也算 true，会把失败报成已挂载）。
+  const payloadData = (reply.result && reply.result.data) || {};
+  const saved = Number(payloadData.errorCode) === 0;
+  step("调用 itemvideo.save", saved,
+    `${merged.length} 条｜errorCode=${payloadData.errorCode ?? "-"}`
+    + `${payloadData.errorMessage ? `｜${payloadData.errorMessage}` : ""}`
+    + `｜${reply.ret || ""}`);
+  return {ok: saved, saved, ret: reply.ret, steps, existing_count: existing.length,
+    merged_count: merged.length, videos_sent: videosText.slice(0, 1500),
+    response: replyText.slice(0, 800), error_code: payloadData.errorCode,
+    error_message: payloadData.errorMessage};
+}
+
+/** 协议挂商品视频位：读当前视频列表 → 追加一条 → 调 itemvideo.save 落库。
+ *
+ *  关键事实（2026-12-12 实抓）：
+ *    - 弹层点「确认上传」只发 material.reference（把视频放进【草图位】），返回 SUCCESS 但不落库；
+ *    - 点「发布」才发 mtop.com.alibaba.yinhe.itemvideo.save，参数 itemId + videos 全量列表，这一步才落库。
+ *    - videoId 就是 materialId。
+ *  ⚠️ save 是**全量覆盖**：列表读不全就会把原有视频冲掉，所以 dry_run 先把读到的列表摊开看清楚。 */
+async function runItemVideoSync(item, config, payload) {
+  const itemId = String(payload.item_id || "").trim();
+  const addVideoId = String(payload.video_id || "").trim();
+  const videoType = String(payload.video_type || "宝贝讲解");
+  const dryRun = Boolean(payload.dry_run);
+  const steps = [];
+  const step = (name, ok, detail) => steps.push(
+    {name, ok: Boolean(ok), detail: String(detail || "").slice(0, 500)});
+
+  if (!/^\d{6,20}$/.test(itemId)) {
+    await report(config, item.rpa_id, {
+      state: "failed", error_type: "bad_item_id",
+      message: `item_id 不合法：${itemId || "(空)"}`,
+    });
+    return;
+  }
+
+  let tbToken = "";
+  for (const host of ["https://sale.taobao.com/", "https://qn.taobao.com/", "https://taobao.com/"]) {
+    try {
+      const cookie = await chrome.cookies.get({url: host, name: "_tb_token_"});
+      if (cookie && cookie.value) { tbToken = String(cookie.value); break; }
+    } catch (error) { /* 换下一个域 */ }
+  }
+
+  const listUrl = "https://sale.taobao.com/dpss/yinhe/list/query.do"
+    + "?code=sellerMaterialDataListV2&useNewForm=true&sceneId=23&productionConfigId=45"
+    + `&RESERVED_SCENE_SELECT=23&itemIdOrName=${itemId}&currentPage=1`
+    + (tbToken ? `&_tb_token_=${tbToken}` : "");
+  let listText = "";
+  try {
+    const response = await fetch(listUrl, {credentials: "include"});
+    listText = await response.text();
+    step("读取素材列表", response.ok,
+      `HTTP ${response.status}｜${listText.length} 字节｜_tb_token_ ${tbToken ? "有" : "无"}`);
+  } catch (error) {
+    step("读取素材列表", false, String((error && error.message) || error).slice(0, 200));
+  }
+
+  // 视频在 list 返回里长这样：{"bizId":"539243859284","picUrl":"...","status":3,"type":"video"}
+  // 字段名是 bizId 不是 videoId（踩过），按 "type":"video" 过滤出视频项。
+  const existing = [];
+  const seenIds = new Set();
+  const videoRe = /\{"bizId":"(\d{6,20})","picUrl":"([^"]{0,400})","status":(\d+),"type":"video"\}/g;
+  let hit;
+  while ((hit = videoRe.exec(listText)) !== null) {
+    if (seenIds.has(hit[1])) continue;
+    seenIds.add(hit[1]);
+    existing.push({videoId: hit[1], status: Number(hit[3]), cover: hit[2]});
+  }
+  step("解析已有视频", existing.length > 0,
+    `抠到 ${existing.length} 条：${existing.map((row) => `${row.videoId}(${row.status})`).join("、").slice(0, 400)}`);
+
+  // videoType（宝贝讲解/穿搭展示）不在列表接口里，只在抽屉 DOM 上有：
+  // 按「类型 X」标签的先后顺序配对（两边都是同一网格顺序）。
+  const typesFromDom = [];
+  if (payload.with_types) {
+    try {
+      const rows = await chrome.scripting.executeScript({
+        target: {tabId: Number(payload.tab_id || 0) || undefined, allFrames: true},
+        func: () => {
+          const text = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ");
+          const found = [];
+          for (const node of document.querySelectorAll("*")) {
+            const value = text(node);
+            if (!value || value.length > 40) continue;
+            const match = value.match(/类型\s*([\u4e00-\u9fa5]{2,8})/);
+            if (match) found.push(match[1]);
+          }
+          return [...new Set(found)];
+        },
+      }).catch(() => []);
+      for (const row of rows || []) {
+        for (const item of row.result || []) typesFromDom.push(item);
+      }
+      step("读取视频类型（DOM）", typesFromDom.length > 0, typesFromDom.join("、").slice(0, 200));
+    } catch (error) {
+      step("读取视频类型（DOM）", false, String((error && error.message) || error).slice(0, 120));
+    }
+  }
+  for (let index = 0; index < existing.length; index += 1) {
+    existing[index].videoType = typesFromDom[index] || "";
+  }
+
+  if (dryRun) {
+    // 视频列表的结构还没摸清：把原始报文和 video 关键词上下文一起带回去
+    const windows = [];
+    const lower = listText.toLowerCase();
+    let at = lower.indexOf("video");
+    while (at >= 0 && windows.length < 10) {
+      windows.push(listText.slice(Math.max(0, at - 120), at + 220));
+      at = lower.indexOf("video", at + 5);
+    }
+    await report(config, item.rpa_id, {
+      state: "ok",
+      message: `只读模式：商品 ${itemId} 现有视频 ${existing.length} 条｜报文 ${listText.length} 字节`
+        + `｜video 关键词出现 ${(lower.match(/video/g) || []).length} 次`,
+      facts: {item_id: itemId, dry_run: true, existing_count: existing.length, existing,
+        list_len: listText.length, list_head: listText.slice(0, 2500),
+        video_windows: windows.slice(0, 3), steps},
+    });
+    return;
+  }
+
+  if (!/^\d{6,20}$/.test(addVideoId)) {
+    await report(config, item.rpa_id, {
+      state: "failed", error_type: "bad_video_id",
+      message: `video_id 不合法：${addVideoId || "(空)"}`,
+    });
+    return;
+  }
+  // 安全闸：列表没读出来就绝不 save，否则全量覆盖会把原有视频冲掉。
+  // 但「商品本来没有视频」是合法的 0 条，只要接口结构正常就允许写。
+  const listUsable = /"currentPage"|"itemVideo"|"groupName"|"formVOList"/.test(listText);
+  if (!existing.length && !listUsable) {
+    await report(config, item.rpa_id, {
+      state: "failed", error_type: "list_unreadable",
+      message: `读不到商品 ${itemId} 的现有视频列表，拒绝保存（save 是全量覆盖，会冲掉原有视频）`,
+      facts: {item_id: itemId, list_len: listText.length, list_head: listText.slice(0, 2000), steps},
+    });
+    return;
+  }
+
+  // 类型读不到就不带 videoType 字段（带空串等于把类型改成空，属于脏写）
+  const packVideo = (row) => (row.videoType
+    ? {videoId: row.videoId, videoType: row.videoType} : {videoId: row.videoId});
+  const merged = existing.filter((row) => row.videoId !== addVideoId).map(packVideo)
+    .concat([{videoId: addVideoId, videoType}]);
+  const videosText = JSON.stringify(merged);
+  const body = {itemId: Number(itemId), videos: videosText};
+  const reply = await mtopRequest("mtop.com.alibaba.yinhe.itemvideo.save", body, {timeout: 20000});
+  const replyText = JSON.stringify(reply.result || {});
+  step("调用 itemvideo.save", reply.ok,
+    `写入 ${merged.length} 条（新增 ${addVideoId}/${videoType}）｜${reply.ret || reply.error || ""}｜${replyText.slice(0, 300)}`);
+
+  await report(config, item.rpa_id, {
+    state: reply.ok ? "ok" : "failed",
+    error_type: reply.ok ? "" : "itemvideo_save_failed",
+    message: reply.ok
+      ? `协议落位已提交：商品 ${itemId}｜新增 videoId=${addVideoId}（${videoType}）｜${reply.ret}`
+      : `协议落位失败：${reply.ret || reply.error || "未知"}｜${replyText.slice(0, 200)}`,
+    facts: {item_id: itemId, video_id: addVideoId, video_type: videoType,
+      existing_count: existing.length, merged_count: merged.length,
+      videos_sent: videosText.slice(0, 2000), ret: reply.ret,
+      response: replyText.slice(0, 1000), steps},
+  });
 }
 
 async function runItem(item) {
@@ -297,6 +780,14 @@ async function runItem(item) {
   }
   if (item.action === "attach_basic_video") {
     await runAttachBasicVideo(item, config, payload);
+    return;
+  }
+  if (item.action === "reference_material") {
+    await runReferenceMaterial(item, config, payload);
+    return;
+  }
+  if (item.action === "itemvideo_sync") {
+    await runItemVideoSync(item, config, payload);
     return;
   }
   if (item.action === "buyershow_page_diag") {
@@ -5148,6 +5639,102 @@ function soutuiTextProbe(list, wantExact, longest) {
 }
 
 
+// 注入到发布抽屉。只认添加图片区域的缩略图，角标按中心点归属，不能读整组父节点文字。
+function readSoutuiQuality(prefix, pickerImages, expected) {
+  const text = node => String(node.innerText || "").replace(/\s+/g, " ").trim();
+  const bad = /疑似\s*劣质\s*AI|劣质\s*AI|疑似\s*AI|疑似劣质|劣质图像|质量待优化|待优化/i;
+  const nodes = [...document.querySelectorAll("div,span,label,p,strong,b,em,i,section,h3,h4,img,a")];
+  const visible = nodes.filter(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.width && rect.height && getComputedStyle(node).visibility !== "hidden";
+  });
+  const heading = pattern => visible.find(node => pattern.test(text(node))
+    || [...node.childNodes].some(child => child.nodeType === 3 && pattern.test(child.textContent.trim()))
+  )?.getBoundingClientRect();
+  const start = heading(/^\*?\s*添加图片\s*\*?$/);
+  const end = heading(/^\*?\s*添加标题\s*\*?$/);
+  const tiles = [];
+  const baseName = src => String(src || "").split(/[?#]/)[0].split("/").pop()
+    .replace(/(\.(?:jpe?g|png|webp))_.+$/i, "$1");
+  if (start && end) {
+    for (const node of visible) {
+      const rect = node.getBoundingClientRect();
+      if (rect.width < 40 || rect.height < 40 || rect.left < start.left - 12
+          || rect.top < start.top || rect.bottom > end.top + 2) continue;
+      const bg = getComputedStyle(node).backgroundImage || "";
+      const src = node.currentSrc || node.src || bg.match(/url\(["']?([^"')]+)/)?.[1];
+      if (!src) continue;
+      if (tiles.some(t => Math.abs(t.rect.left - rect.left) < 6 && Math.abs(t.rect.top - rect.top) < 6)) continue;
+      tiles.push({rect, src: baseName(src), name: [node.alt, node.title, baseName(src)].join(" ")});
+    }
+  }
+  tiles.sort((a, b) => Math.abs(a.rect.top - b.rect.top) < 10
+    ? a.rect.left - b.rect.left : a.rect.top - b.rect.top);
+  const flagged = [];
+  const textHits = [];
+  for (const node of visible) {
+    const value = text(node);
+    if (!value || value.length > 80) continue;
+    const hit = value.match(bad);
+    if (!hit || [...node.children].some(child => bad.test(text(child)))) continue;
+    const box = node.getBoundingClientRect();
+    const x = box.left + box.width / 2, y = box.top + box.height / 2;
+    const matches = tiles.filter(({rect}) => box.width <= rect.width + 8
+      && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom);
+    if (matches.length !== 1 && !/疑似|劣质/.test(hit[0])) continue;
+    if (!textHits.includes(hit[0])) textHits.push(hit[0]);
+    if (matches.length !== 1 || /请删除|请修改|再提交/.test(value)) continue;
+    const index = tiles.indexOf(matches[0]) + 1;
+    if (!flagged.some(f => f.index === index)) flagged.push({index, text: hit[0]});
+  }
+  // 有些提示是抽屉外的短时浮层，未能确定图片时只返回篇级原因。
+  const general = text(document.body).match(/疑似\s*劣质\s*AI|劣质\s*AI|疑似\s*AI|劣质图像/i);
+  if (general && !textHits.includes(general[0])) textHits.push(general[0]);
+  // 图片空间可能倒序。通过同一张 CDN 图片及其文件名前缀还原上传序号。
+  const indices = tiles.map(tile => {
+    if (!prefix) return 0;
+    const names = [tile.name, ...pickerImages.filter(p => tile.src && baseName(p.src) === tile.src)
+      .map(p => p.name)];
+    const numbers = new Set();
+    for (const name of names) {
+      for (const tail of String(name).split(prefix + "-").slice(1)) {
+        const number = Number(tail.match(/^(\d+)\b/)?.[1]);
+        if (number > 0 && number <= expected) numbers.add(number);
+      }
+    }
+    return numbers.size === 1 ? [...numbers][0] : 0;
+  });
+  const mapped = tiles.length === expected && !indices.includes(0) && new Set(indices).size === expected;
+  if (mapped) for (const flag of flagged) flag.index = indices[flag.index - 1];
+  return {total: tiles.length, flagged, textHits, indexBasis: mapped ? "upload" : "drawer"};
+}
+
+async function scanQualityBadges(tabId, frameId, prefix, pickerImages, expected) {
+  const target = Number.isFinite(frameId) ? {tabId, frameIds: [frameId]} : {tabId};
+  const rows = await chrome.scripting.executeScript({
+    target, func: readSoutuiQuality, args: [prefix, pickerImages, expected],
+  }).catch(() => []);
+  return rows?.[0]?.result || {total: 0, flagged: [], textHits: []};
+}
+
+/** 质量预检有没有问题：逐张命中，或者抽屉正文里就出现了「疑似劣质 AI」字样（没对上具体哪张）。 */
+function hasQualityProblem(quality) {
+  const value = quality || {};
+  return Boolean((value.flagged || []).length || (value.textHits || []).length);
+}
+
+/** 质量预检的一句话结论：回执、日志、任务提示都用它，免得各处各写一份还漏掉 textHits。 */
+function qualityProblemText(quality) {
+  const value = quality || {};
+  const flagged = value.flagged || [];
+  if (flagged.length) {
+    return `${flagged.length}/${value.total || 0} 张图被平台标「${flagged[0].text}」`;
+  }
+  const hits = value.textHits || [];
+  if (hits.length) return `抽屉里出现 ${hits.length} 处质量提示（${hits[0].slice(0, 24)}）`;
+  return "";
+}
+
 async function runSoutuiVideo(item, config, payload) {
   /** 搜推素材 → 发视频 / 发图文：发布素材 ▾ → 发视频|发图文 → 抽屉里上传素材 + 标题 + 内容描述 → 确认。
    *
@@ -5172,6 +5759,9 @@ async function runSoutuiVideo(item, config, payload) {
   const confirm = Boolean(payload.confirm);
   const skipLink = Boolean(payload.skip_link);
   const forceConfirm = Boolean(payload.force_confirm);
+  let qualityPrefix = String(payload.space_keyword || payload.local_keyword || "");
+  const pickerImages = [];
+  const inspectQuality = () => scanQualityBadges(tabId, drawerFrameId, qualityPrefix, pickerImages, uploadFiles.length);
   const fileName = uploadFiles.length ? String(uploadFiles[0]).split("\\").pop() : "";
   const menuLabels = form === "image"
     ? ["发图文", "上传图片素材"] : ["发视频", "上传视频素材"];
@@ -5855,7 +6445,17 @@ async function runSoutuiVideo(item, config, payload) {
           const pos = point(node);
           if (!pos) return;
           if (thumbs.some((row) => Math.abs(row.x - pos.x) < 8 && Math.abs(row.y - pos.y) < 8)) return;
-          thumbs.push({...pos, kind, alt: String(node.alt || "").slice(0, 20)});
+          // 文件名可能在图片旁边。保留最小卡片内的文件名，不把相邻图片的名字算进来。
+          const src = node.currentSrc || node.src || getComputedStyle(node).backgroundImage.match(/url\(["']?([^"')]+)/)?.[1] || "";
+          const names = [node.alt, node.title];
+          let card = node;
+          for (let depth = 0; card && depth < 5; depth++, card = card.parentElement) {
+            if (card.getBoundingClientRect().width > rect.width * 1.8) break;
+            names.push(card.title, textOf(card).slice(0, 120));
+            for (const child of card.querySelectorAll("[title]")) names.push(child.title);
+          }
+          thumbs.push({...pos, kind, alt: String(node.alt || "").slice(0, 20),
+            src, name: names.filter(Boolean).join(" ").slice(0, 400)});
         };
         // 图片空间里的图为两种渲染：<img> 或 div + background-image，两种都要认
         for (const node of box.querySelectorAll("img")) addThumb(node, "img");
@@ -6325,6 +6925,30 @@ async function runSoutuiVideo(item, config, payload) {
       target: {tabId},
       func: () => ({state: document.visibilityState, focus: document.hasFocus()}),
     }).then((rows) => (rows || [])[0]?.result || null), 4000, null);
+    /**
+     * 2026-12-15：等素材中心真的渲染出来（「素材管理列表」或「发布素材」按钮出现），最多 maxMs。
+     * 以前刷新后固定 sleep(4000) 就去找：网速慢时列表还在加载，就被当成「没有」→ 再刷新一次 →
+     * 这篇失败 → 下一篇又刷新，22:07 那批 8 篇 3 分钟全挂、标签页刷了十几次就是这么来的。
+     * 返回实际等了多少毫秒（没等到返回 -1）。
+     */
+    const waitMaterialReady = async (maxMs = 30000) => {
+      const started = Date.now();
+      await sleep(1500);
+      while (Date.now() - started < maxMs) {
+        const ready = await chrome.scripting.executeScript({
+          target: {tabId},
+          func: () => {
+            const text = (document.body && document.body.innerText) || "";
+            if (/素材管理列表/.test(text)) return true;
+            return Boolean(document.querySelector('[class*="publishButton"]'))
+              || /发布素材/.test(text);
+          },
+        }).then((rows) => Boolean(rows?.[0]?.result)).catch(() => false);
+        if (ready) return Date.now() - started;
+        await sleep(1500);
+      }
+      return -1;
+    };
     const ensureVisible = async (label) => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const now = await visibilityNow();
@@ -6402,8 +7026,9 @@ async function runSoutuiVideo(item, config, payload) {
       }).then((rows) => (rows || []).length).catch(() => 0);
       await chrome.tabs.reload(tabId).catch(() => {});
       await waitForTab(tabId, 60000).catch(() => {});
-      await sleep(4000);
-      record("刷新页面", true, `reload_first=true，已重新加载素材中心（清 beforeunload：${stripped} 帧）`);
+      const readyIn = await waitMaterialReady(30000);
+      record("刷新页面", true, `reload_first=true，已重新加载素材中心（清 beforeunload：${stripped} 帧）`
+        + (readyIn >= 0 ? `｜列表 ${Math.round(readyIn / 1000)}s 后出来` : "｜等了 30s 列表还没出来（网速慢？）"));
     }
 
     await refreshFrames();
@@ -6456,6 +7081,7 @@ async function runSoutuiVideo(item, config, payload) {
       //   ③ 偶发引导层/遮罩压在按钮上，真鼠标打不到 → 合成事件兜底；还不行就整页刷新重来一轮。
       let videoItem = await findVideoMenu();
       const tries = [];
+      let lateWaits = 0;       // 「页面晚出来、不刷新再试」的次数，最多 2 次
       let publishPoint = null;
       for (let round = 0; round < 2 && !videoItem; round += 1) {
         // 每轮都确认页面是「可见」的：hidden 时浮层不渲染，点了也白点
@@ -6463,7 +7089,7 @@ async function runSoutuiVideo(item, config, payload) {
         if (round) {
           await chrome.tabs.reload(tabId).catch(() => {});
           await waitForTab(tabId, 60000).catch(() => {});
-          await sleep(4000);
+          await waitMaterialReady(30000);
           await refreshFrames();
           await chrome.scripting.executeScript({
             target: {tabId},
@@ -6492,7 +7118,17 @@ async function runSoutuiVideo(item, config, payload) {
             + `${row.reachable ? "可点" : `被挡:${row.blocker}`}`).join(" / ")
             || `没找到「发布素材」按钮（帧：${frameLine()}）`));
         if (!cands.length) {
-          if (round) throw new Error(`没找到「发布素材」按钮（帧：${frameLine()}）`);
+          if (round) {
+            throw new Error(`没找到「发布素材」按钮（帧：${frameLine()}）`
+              + "｜素材中心等了 30s 还没加载出来，多半是网速慢，稍后重发即可");
+          }
+          // 第 1 轮没找到：先再等页面加载（最多 20s），真加载出来了就不用整页刷新
+          const lateIn = await waitMaterialReady(20000);
+          if (lateIn >= 0 && lateWaits < 2) {
+            lateWaits += 1;
+            record("等素材中心加载", true, `又等了 ${Math.round(lateIn / 1000)}s 列表出来了，不刷新直接重试`);
+            round -= 1;          // 这一轮不算：下一轮仍是「第 1 轮」（不会触发刷新）
+          }
           continue;
         }
         for (const cand of cands) {
@@ -6911,6 +7547,47 @@ async function runSoutuiVideo(item, config, payload) {
       } else {
         how = "弹层已经开着";
       }
+      // 2026-12-15：弹层「开了」≠「加载完」。批次 bs-1797213388 开头连续 5 篇：弹层标题已出来，
+      // 但图片空间列表还是 0 张、「本地上传」按钮没渲染（或渲染了、点了却不弹选文件框），
+      // 扩展立刻往下走 → 「抽屉出来了但图片没上传成功」。同批成功的篇此时都是「本地上传 + 缩略图 24」。
+      // 所以这里等到「本地上传」和缩略图都出来（每轮最多约 14 秒）；还不行就 Esc 关掉重开一次。
+      // 图片空间真的是空的店铺缩略图永远是 0：等满后只要有「本地上传」照常往下走。
+      if (form === "image" && picker.open) {
+        const pickerReady = (row) => Boolean(row && row.open)
+          && (row.actions || []).some((action) => /本地上传/.test(action.text))
+          && (row.thumbs || []).length > 0;
+        if (!pickerReady(picker)) {
+          const started = Date.now();
+          let reopened = false;
+          for (let round = 0; round < 2 && !pickerReady(picker); round += 1) {
+            for (let poll = 0; poll < 12 && !pickerReady(picker); poll += 1) {
+              await sleep(1200);
+              const fresh = await pickerInfo();
+              if (fresh.open) picker = fresh;
+            }
+            if (pickerReady(picker) || round === 1) break;
+            reopened = true;
+            for (const type of ["keyDown", "keyUp"]) {
+              await chrome.debugger.sendCommand({tabId}, "Input.dispatchKeyEvent",
+                {type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27}).catch(() => {});
+            }
+            await sleep(1500);
+            const spot = await findTextIn(drawerFrameId, uploadHint, {maxLen: 14});
+            if (spot) {
+              await press(drawerFrameId, spot, `点上传区「${spot.text}」（弹层没加载完，重开）`);
+            }
+            for (let poll = 0; poll < 10; poll += 1) {
+              await sleep(1200);
+              const fresh = await pickerInfo();
+              if (fresh.open) { picker = fresh; break; }
+            }
+          }
+          record("弹层加载", pickerReady(picker),
+            `等了 ${Math.round((Date.now() - started) / 1000)}s${reopened ? "（中途 Esc 重开过一次）" : ""}`
+            + `｜按钮 ${(picker.actions || []).map((row) => row.text).join("/") || "无"}`
+            + `｜缩略图 ${(picker.thumbs || []).length}`);
+        }
+      }
       record("选择图片弹层", picker.open, picker.open
         ? `帧 ${picker.frameId}｜按钮 ${(picker.actions || []).map((row) => row.text).join("/")}`
           + `｜缩略图 ${(picker.thumbs || []).length}｜已选 ${picker.selected || 0}`
@@ -6945,6 +7622,7 @@ async function runSoutuiVideo(item, config, payload) {
         // 没有 space_keyword（这批图没走过光合，图片空间里根本没有）→ 只能本地上传；
         // local_upload=true 时强制走本地上传（就算图片空间里已经有一份也重传，图个可控）
         const forceLocal = (Boolean(payload.local_upload) || !spaceKeyword) && !reuseCount;
+        qualityPrefix = forceLocal ? localKeyword : spaceKeyword;
         /** 在弹层里按关键词搜图（图片空间按文件名搜），返回是否搜到。 */
         const searchInPicker = async (keyword, tag) => {
           const fresh = await pickerInfo();
@@ -7091,23 +7769,49 @@ async function runSoutuiVideo(item, config, payload) {
               // 上传结果面板：右下角「完成」不点，素材库拿不到这几张。
               // 面板可能落在任何一帧（顶层的图片空间上传弹窗 / 弹层帧里），所以用全帧 findText 找，
               // 不要用 pickerInfo（它只认「选择图片」那棵树）。
+              // 2026-12-15：「完成」按钮在上传结果面板一出来就有，**不代表传完了**。
+              // 以前看到「完成」就点：网速慢时 4 张只传完 1 张就被关掉，回搜只剩 1 张 →
+              // 「抽屉出来了但图片没上传成功」（批次 bs-1797213388 22:46 实测，回执「上传回执 未读到」）。
+              // 现在等到「N 个文件上传成功」里的 N ≥ 塞进去的张数再点；出现「失败」且没在传了也点；
+              // 最多等 150 秒，等满也点（让后面的回搜/勾选去判断够不够 3 张）。
               let doneClicked = false;
               let lastSeen = "";
-              for (let attempt = 0; attempt < 30 && !doneClicked; attempt += 1) {
+              let okCount = 0;
+              const wantCount = uploadFiles.length;
+              const waitStart = Date.now();
+              let doneWhy = "";
+              for (let attempt = 0; attempt < 200 && !doneClicked && Date.now() - waitStart < 180000; attempt += 1) {
                 await sleep(2000);
                 const done = await findText(["完成"], {exact: true, maxLen: 4});
                 const uploadedText = await findText(["个文件上传成功"], {maxLen: 20});
                 if (uploadedText) {
                   lastSeen = `「${uploadedText.text}」（帧 ${uploadedText.frameId}）`;
+                  const hit = String(uploadedText.text || "").match(/(\d+)\s*个文件上传成功/);
+                  if (hit) okCount = Math.max(okCount, Number(hit[1]) || 0);
                 }
-                if (done) {
+                const uploading = await findText(["上传中", "正在上传"], {maxLen: 12});
+                const failed = await findText(["上传失败", "个文件上传失败"], {maxLen: 20});
+                const waited = Math.round((Date.now() - waitStart) / 1000);
+                let ready = false;
+                if (okCount >= wantCount) {
+                  ready = true;
+                  doneWhy = `${okCount}/${wantCount} 张传完（等了 ${waited}s）`;
+                } else if (failed && !uploading) {
+                  ready = true;
+                  doneWhy = `有失败：「${failed.text}」，成功 ${okCount}/${wantCount}（等了 ${waited}s）`;
+                } else if (waited >= 150) {
+                  ready = true;
+                  doneWhy = `等满 ${waited}s 还没传完，成功 ${okCount}/${wantCount}（网速慢？）`;
+                }
+                if (done && ready) {
                   await press(done.frameId, done, "点上传结果面板「完成」");
                   doneClicked = true;
                   break;
                 }
               }
-              record("本地上传-完成", doneClicked,
-                doneClicked ? `已点「完成」｜上传回执 ${lastSeen || "未读到"}` : "60 秒内没出现「完成」按钮");
+              record("本地上传-完成", doneClicked && okCount >= wantCount,
+                doneClicked ? `已点「完成」｜${doneWhy}｜上传回执 ${lastSeen || "未读到"}`
+                  : "180 秒内没出现「完成」按钮");
               await sleep(3000);
               picker = await pickerInfo();
               const fields = await chrome.scripting.executeScript({
@@ -7126,7 +7830,14 @@ async function runSoutuiVideo(item, config, payload) {
                   .join(" / ") || "无"}`);
               // 按文件名关键词把这 4 张搜回来：只有这样才确实勾的是刚传的图，不会勾到别人的
               if (localKeyword) {
-                await searchInPicker(localKeyword, "本地上传回搜");
+                // 刚传完的图进图片空间索引可能慢半拍：不够张数就隔几秒再搜，最多 3 次
+                let foundCount = 0;
+                for (let round = 0; round < 3; round += 1) {
+                  if (round) await sleep(4000);
+                  await searchInPicker(localKeyword, round ? `本地上传回搜（第 ${round + 1} 次）` : "本地上传回搜");
+                  foundCount = (picker.thumbs || []).length;
+                  if (foundCount >= Math.min(need, uploadFiles.length || need)) break;
+                }
               } else {
                 record("本地上传回搜", false, "没有 local_keyword，只能按顺序勾选前几张");
               }
@@ -7144,6 +7855,9 @@ async function runSoutuiVideo(item, config, payload) {
           (picker.thumbs || []).length)));
         // 记住最近一次「探到过的」弹层帧 id：探针偶尔会返回 open 但没有 frameId，
         // 直接拿来用会报 frameIds invalid，所以只接受整数帧 id
+        for (const {src, name} of cards) {
+          if (src && name) pickerImages.push({src, name});
+        }
         let goodFrame = Number.isInteger(picker.frameId) ? picker.frameId : undefined;
         for (const [index, card] of cards.entries()) {
           if (picked >= need) break;
@@ -7254,10 +7968,41 @@ async function runSoutuiVideo(item, config, payload) {
       }
     }
 
+    // 平台角标异步出现。图片进抽屉后先短等，已命中就结束本篇并原样回传图位。
+    const stopOnImageQuality = async (stage, rechecks = 0) => {
+      if (form !== "image" || !confirm || captureApi || forceConfirm) return false;
+      let quality = await inspectQuality();
+      for (let attempt = 0; uploaded && attempt < rechecks && !hasQualityProblem(quality); attempt += 1) {
+        await sleep(700);
+        quality = await inspectQuality();
+      }
+      if (!hasQualityProblem(quality)) return false;
+
+      const reason = qualityProblemText(quality);
+      record("质量预检", false, `${stage}拦截：${reason}`);
+      const shot = await snapShot(config, {tabId}, "soutui-image-quality");
+      try {
+        const cancel = await findTextIn(drawerFrameId, ["取消"], {exact: true, maxLen: 4});
+        if (cancel) await press(drawerFrameId, cancel, "质量预检命中：取消本篇");
+      } catch (error) {
+        record("清理现场", false, String(error.message || error));
+      }
+      await report(config, item.rpa_id, {
+        state: "needs_review",
+        message: `搜推素材：${reason}，已在${stage}停止本篇`,
+        facts: {steps, frames: frameList.map(row => ({frameId: row.frameId,
+          href: String(row.href || "").slice(0, 120)})), drawerFrameId, uploaded, linked: false,
+          submitted: false, quality, payload_title: title, calls: calls.slice(0, 60), shot},
+      });
+      return true;
+    };
+    if (await stopOnImageQuality("填写文案前", 2)) return;
+
     // ③ 标题 + 内容描述
     const titleOk = await fillField(drawerFrameId, 'input[maxlength="20"]', title, "标题");
     if (!titleOk) await fillField(drawerFrameId, 'input[type="text"]:not([type="hidden"])', title, "标题（兜底）");
     await fillField(drawerFrameId, "textarea", caption, "内容描述");
+    if (productId && !skipLink && await stopOnImageQuality("关联商品前")) return;
 
     // ④ 关联商品（必填：抽屉里写着「请关联1个商品」）；skip_link=true 时不动它
     let linked = false;
@@ -7509,6 +8254,24 @@ async function runSoutuiVideo(item, config, payload) {
     }
     let submitted = false;
     let closed = false;
+    let quality = {total: 0, flagged: []};
+    let qualityBlocked = false;
+    // 质量预检（2026-12-14 用户要求）：平台会把个别图标成「疑似劣质 AI」，
+    // 提交时才弹「请删除或修改疑似劣质AI图片后再提交」。角标在提交前就在缩略图上。
+    // 2026-12-15 挪到 confirm 分支外面：**自检（confirm=false）也要报角标**，
+    // 这样「这套图会不会被拦」不用真发就能看出来（点「搜推图文自检」看回执里的这一步）。
+    if (form === "image" && !captureApi) {
+      quality = await inspectQuality();
+      const flaggedNote = quality.flagged.length
+        ? `${quality.flagged.length}/${quality.total} 张命中「${quality.flagged[0].text}」：`
+          + quality.flagged.map((row) => `第${row.index}张`).join("、")
+          + (confirm ? "｜未点确认（请删除或换图后再提交）" : "｜本次只填不发")
+        : ((quality.textHits || []).length
+          ? `抽屉正文里出现 ${(quality.textHits || []).length} 处「${quality.textHits[0].slice(0, 24)}」`
+            + `（共 ${quality.total} 个 img，没对上具体哪张）`
+          : `共 ${quality.total} 张，未发现质量角标`);
+      record("质量预检", !hasQualityProblem(quality), flaggedNote);
+    }
     if (confirm) {
       // 先看还有没有必填没配好（商品没关联就点确认只会被平台拦下来）
       const blocker = await chrome.scripting.executeScript({
@@ -7528,22 +8291,44 @@ async function runSoutuiVideo(item, config, payload) {
         record("提交前检查", true, `抽屉还提示「${(blocker.need || []).join("/")}」，`
           + `但任务带了 ${captureApi ? "capture_api" : "force_confirm"}，照样点确认`);
       }
+      // 质量预检结果已经在上面的 confirm 分支外扫好了：命中就**不点确认**（不自动重出图）
+      qualityBlocked = hasQualityProblem(quality) && !forceConfirm && !captureApi;
+      if (qualityBlocked) {
+        record("提交", false,
+          `质量预检命中（${qualityProblemText(quality)}），没点确认`);
+      }
       for (let attempt = 0; attempt < 4 && !hit
-        && !(blocked && !forceConfirm && !captureApi); attempt += 1) {
+        && !(blocked && !forceConfirm && !captureApi) && !qualityBlocked; attempt += 1) {
         hit = await findTextIn(drawerFrameId, ["确认", "确定"], {exact: true, maxLen: 8})
           || await findText(["确认", "确定"], {exact: true, maxLen: 8});
         if (!hit) await sleep(1500);
       }
-      if (!hit) {
+      if (!hit && !qualityBlocked) {
         record("提交", false, `没点确认（提示：${(blocker.need || []).join("/") || "无"}`
           + `｜候选：${(await shortTexts()).join("/")}）`);
-      } else {
+      } else if (hit) {
         await press(hit.frameId, hit, `点「${hit.text}」`);
-        await sleep(3500);
-        for (let attempt = 0; attempt < 10 && !closed; attempt += 1) {
+        // 有些角标在点击后才出现。趁提示还在读取，已被拦截时不再补点。
+        const checkRejection = async (checkOuter = false) => {
+          if (form !== "image" || captureApi) return false;
+          const latest = await inspectQuality();
+          if (checkOuter && !hasQualityProblem(latest)) {
+            const warning = await findTextIn(0, ["疑似劣质AI", "疑似劣质 AI"], {maxLen: 60}).catch(() => null);
+            if (warning) latest.textHits.push("疑似劣质 AI");
+          }
+          if (!hasQualityProblem(latest)) return false;
+          quality = latest;
+          qualityBlocked = true;
+          record("提交后质量提示", false, qualityProblemText(quality));
+          return true;
+        };
+        await sleep(700);
+        if (!await checkRejection(true)) await sleep(2800);
+        for (let attempt = 0; attempt < 10 && !closed && !qualityBlocked; attempt += 1) {
           await sleep(1500);
           const still = await findOpenDrawer();
           closed = !still;
+          if (!closed && await checkRejection()) break;
           if (!closed && attempt === 4) {
             // 还开着：可能真鼠标/合成点击没生效，再补一刀合成点击
             const retry = await syntheticClickAt(hit.frameId, hit.x, hit.y);
@@ -7552,9 +8337,9 @@ async function runSoutuiVideo(item, config, payload) {
         }
         const toast = await findText(["发布成功", "提交成功", "上传成功", "已提交", "审核中"],
           {maxLen: 14});
-        record("提交结果", closed || Boolean(toast), closed ? "抽屉已关闭"
+        submitted = !qualityBlocked && (closed || Boolean(toast));
+        record("提交结果", submitted, qualityBlocked ? qualityProblemText(quality) : closed ? "抽屉已关闭"
           : (toast ? `页面提示「${toast.text}」` : "抽屉还在（可能校验没通过）"));
-        submitted = closed || Boolean(toast);
       }
     } else {
       record("提交", false, "confirm=false：只填不提交（自检）");
@@ -7597,17 +8382,22 @@ async function runSoutuiVideo(item, config, payload) {
         : (slotFull
           ? `搜推素材：商品 ${productId} 搜推坑位已满（平台卡片标注「坑位已满」），${thing}已上传但挂不上商品，没有提交`
           : (confirm
-            ? (submitted ? `搜推素材：${thing}已上传并点「确认」` : `搜推素材：${thing}已上传，但「确认」没点成`)
-            : "搜推素材：抽屉已填好（confirm=false，未提交）")),
+            ? (qualityBlocked
+              ? `搜推素材：${qualityProblemText(quality)}，已停止提交（请删除或换图后重发）`
+              : (submitted ? `搜推素材：${thing}已上传并点「确认」` : `搜推素材：${thing}已上传，但「确认」没点成`))
+            : `搜推素材：抽屉已填好（confirm=false，未提交）`
+              + (hasQualityProblem(quality)
+                ? `｜质量预检：${qualityProblemText(quality)}`
+                : ""))),
       facts: {steps, frames: frameList.map((row) => ({frameId: row.frameId,
         href: String(row.href || "").slice(0, 120)})), drawerFrameId, uploaded, linked,
-        submitted, payload_title: title, calls: calls.slice(0, 60), traces, shot},
+        submitted, quality, payload_title: title, calls: calls.slice(0, 60), traces, shot},
     });
   } catch (error) {
     try {
       await report(config, item.rpa_id, {
         state: "failed", error_type: "soutui_video_error",
-        message: `搜推素材发视频出错：${String(error.message || error).slice(0, 220)}`,
+        message: `搜推素材发${form === "image" ? "图文" : "视频"}出错：${String(error.message || error).slice(0, 220)}`,
         facts: {steps, frames: frameList.map((row) => ({frameId: row.frameId,
           href: String(row.href || "").slice(0, 120)})), drawerFrameId, calls: calls.slice(0, 60)},
       });
@@ -9160,14 +9950,20 @@ async function runAttachBasicVideo(item, config, payload) {
   const productId = String(payload.product_id || "");
   const videoPath = String(payload.video_path || "");
   const url = "https://qn.taobao.com/home.htm/material-center/material-management?tab=basic";
+  const resumeUploaded = Boolean(payload.resume_uploaded);
+  const reportResult = result => report(config, item.rpa_id, {
+    ...result, review_poll_attempt: payload.review_poll_attempt ?? 0,
+  }, 2);
   if (!/^[0-9]{6,20}$/.test(productId)) {
-    await report(config, item.rpa_id, {
+    await reportResult({
       state: "failed", error_type: "attach_bad_id",
       message: `商品 ID 不合法：${productId || "空"}`,
     });
     return;
   }
   let tabId = 0;
+  let closeTabAfterRun = resumeUploaded;
+  const uploadReceiptKey = `mainVideoUploadReceipt:${item.rpa_id}`;
   // 视频位里已有素材的探测结果（幂等判断 + 失败取证都要用，所以在函数顶部声明）
   let slotInfo = null;
   // 进度上报：只写进队列的 progress，不覆盖最终回执（服务端有「没有 message 才写」的条件）。
@@ -9183,16 +9979,19 @@ async function runAttachBasicVideo(item, config, payload) {
     }).catch(() => {});
   };
   try {
-    // 每次开干净标签页：素材中心被弹层污染过（探针留下的「视频选择」）就找不到表格了
-    await closeStaleEditorTabs().catch(() => {});
-    // 屏幕上多个「视频选择」弹层会让人工点错地方：先关掉旧的素材中心标签页
-    const stale = await chrome.tabs.query({}).catch(() => []);
-    for (const item of stale || []) {
-      if (item.id && /material-management|mine-material/.test(String(item.url || ""))) {
-        await chrome.tabs.remove(item.id).catch(() => {});
+    const stored = await chrome.storage.local.get(uploadReceiptKey).catch(() => ({}));
+    if (stored[uploadReceiptKey]) {
+      if (resumeUploaded || await reportResult(stored[uploadReceiptKey])) {
+        await chrome.storage.local.remove(uploadReceiptKey).catch(() => {});
       }
+      if (!resumeUploaded) return;
     }
-    const tab = await chrome.tabs.create({url, active: true});
+    // 每次开干净标签页：素材中心被弹层污染过（探针留下的「视频选择」）就找不到表格了
+    // 复用常驻标签（A2，2026-12-12）：不再每条任务新开页。
+    // 原来这里会把所有 material-management 标签全关掉再新建一个，
+    // 结果是每条任务都闪一个新页；现在改为导航同一个标签回素材中心（等于刷新），跑完不关。
+    await closeStaleEditorTabs().catch(() => {});
+    const tab = await ensureMaterialTab(url);
     tabId = tab.id;
     await waitForTab(tabId, 45000).catch(() => {});
     await new Promise((resolve) => setTimeout(resolve, 3600));
@@ -9293,7 +10092,7 @@ async function runAttachBasicVideo(item, config, payload) {
         + (searchLogTable.length ? `（重搜 ${searchLogTable.length} 次后找到）` : "")
         : `${cellInfo.why || "未知"}｜重搜 ${searchLogTable.length} 次仍未出现`);
     if (!cellInfo.found) {
-      await report(config, item.rpa_id, {
+      await reportResult({
         state: "failed", error_type: "attach_no_row",
         message: `素材中心里没找到商品 ${productId}：${cellInfo.why || "未知"}`
           + (searched ? "（已按 ID 搜索）" : ""),
@@ -9303,79 +10102,34 @@ async function runAttachBasicVideo(item, config, payload) {
     }
     await new Promise((resolve) => setTimeout(resolve, 1600));
 
-    // 3. 幂等：这一行「视频」格里已经有视频了，菜单根本不会弹（重复跑同一商品的老坑）
-    const [slotProbe] = await chrome.scripting.executeScript({
-      target: {tabId}, args: [productId],
-      func: (pid) => {
-        const textOf = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ").trim();
-        const visible = (node) => Boolean(node && node.getBoundingClientRect().width > 2);
-        const rows = [...document.querySelectorAll(".next-table-row, tr")].filter(visible);
-        const head = rows.find((row) => /卖点介绍/.test(textOf(row)) && /视频/.test(textOf(row)));
-        if (!head) return {ok: false, why: "表头丢了"};
-        const column = [...head.querySelectorAll(".next-table-cell, td, th")]
-          .findIndex((item) => textOf(item).startsWith("视频"));
-        const row = rows.find((item) => item !== head && textOf(item).includes(pid));
-        if (!row) return {ok: false, why: "行丢了"};
-        const cell = [...row.querySelectorAll(".next-table-cell, td, th")][column];
-        if (!cell) return {ok: false, why: "这一行没有视频格"};
-        const media = [...cell.querySelectorAll("img, video")].filter((node) => {
-          const box = node.getBoundingClientRect();
-          return box.width >= 40 && box.height >= 40;
-        }).map((node) => ({tag: node.tagName.toLowerCase(),
-          src: String(node.getAttribute("src") || "").slice(0, 90),
-          w: Math.round(node.getBoundingClientRect().width)}));
-        // 千牛有时把视频缩略图渲染成 ImageItem 背景图，没有 <img>，光看 img 会漏判
-        const boxes = [...cell.querySelectorAll("[class*='ImageItem'], [class*='imageItem'], [class*='multiMedia']")]
-          .filter((node) => {
-            const box = node.getBoundingClientRect();
-            return box.width >= 40 && box.height >= 40;
-          })
-          // 空坑位的占位图（placeholder-src）不是视频；清零后的商品不能被判成「已有视频」
-          .filter((node) => !/placeholder-src/.test(String(node.className || "")))
-          .map((node) => ({tag: node.tagName.toLowerCase(),
-            cls: String(node.className || "").slice(0, 40),
-            bg: /background-image/.test(String(node.getAttribute("style") || "")
-              + String((node.firstElementChild && node.firstElementChild.getAttribute
-                && node.firstElementChild.getAttribute("style")) || ""))}));
-        const controls = [...cell.querySelectorAll("i, span, button, div, a")]
-          .map((node) => {
-            const box = node.getBoundingClientRect();
-            return {tag: node.tagName.toLowerCase(),
-              cls: String(node.className || "").slice(0, 42),
-              title: String(node.getAttribute("title") || node.getAttribute("aria-label") || "").slice(0, 20),
-              text: textOf(node).slice(0, 14),
-              w: Math.round(box.width), h: Math.round(box.height),
-              x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2)};
-          })
-          .filter((row) => row.w > 4 && row.h > 4)
-          .filter((row) => /delete|remove|del\b|trash|edit|replace|change|icon/i.test(row.cls)
-            || /删除|替换|修改|更换|编辑/.test(row.title + row.text))
-          .slice(0, 12);
-        // 只认 img/video：ImageItem 容器在空坑位也会出现（带遮罩图标），按它会误判成「已有视频」
-        const hasVideo = media.length > 0;
-        return {ok: hasVideo, has_video: hasVideo, media, boxes, controls,
-          cell_text: textOf(cell).slice(0, 40),
-          cell_html: String(cell.innerHTML || "").replace(/\s+/g, " ").slice(0, 1200)};
-      },
-    }).catch(() => [{result: {ok: false, why: "探针执行失败"}}]);
-    slotInfo = (slotProbe || {}).result || {};
-    progress("视频位幂等检查", true,
-      slotInfo.has_video ? "视频格里已有视频，跳过" : `视频格里还没有视频（${slotInfo.cell_text || slotInfo.why || "空"}）`);
-    if (slotInfo.has_video && payload.force) {
-      progress("视频位幂等检查", true,
-        `已有 ${(slotInfo.media || []).length + (slotInfo.boxes || []).length} 个视频，按 force 继续再挂一条`);
-    } else if (slotInfo.has_video) {
-      await report(config, item.rpa_id, {
-        state: "ok", error_type: "",
-        message: `商品 ${productId} 的视频位已经有视频了（${slotInfo.cell_text || "有素材"}），本次跳过上传`,
-        facts: {product_id: productId, video_path: videoPath, already_attached: true, slot: slotInfo},
+    const readSlot = async () => chrome.scripting.executeScript({
+      target: {tabId}, args: [productId], func: readMainVideoSlot,
+    }).then(([row]) => row?.result || {count: null, why: "视频位读数为空"})
+      .catch(() => ({count: null, why: "读取视频位失败"}));
+    slotInfo = await readSlot();
+    const previousCount = slotInfo.count;
+    progress("检查主图视频位", previousCount !== null,
+      previousCount === null ? slotInfo.why : `已用 ${previousCount}/${MAIN_VIDEO_CAPACITY}`);
+    if (previousCount === null) {
+      await reportResult({
+        state: "failed", error_type: "attach_slot_unknown",
+        message: `无法确认商品 ${productId} 的主图视频位数量，请刷新后重试`,
+        facts: {product_id: productId, slot: slotInfo},
+      });
+      return;
+    }
+    if (previousCount >= MAIN_VIDEO_CAPACITY && !payload.inspect_only) {
+      await reportResult({
+        state: "ok",
+        message: `商品 ${productId} 的主图视频位已满（${previousCount}/${MAIN_VIDEO_CAPACITY}）`,
+        facts: {product_id: productId, video_path: videoPath, slot_full: true, slot: slotInfo},
       });
       return;
     }
 
     // 4. 点小菜单里的「视频上传」
     let menu = null;
-    for (let tryIndex = 0; tryIndex < 3; tryIndex += 1) {
+    for (let tryIndex = 0; (previousCount === 0 || payload.inspect_only) && tryIndex < 3; tryIndex += 1) {
       if (tryIndex > 0) {
         // 菜单没弹就再点一次「视频」格里的图标
         await chrome.scripting.executeScript({
@@ -9546,7 +10300,7 @@ async function runAttachBasicVideo(item, config, payload) {
       }
     }
     if (!menuOpened) {
-      await report(config, item.rpa_id, {
+      await reportResult({
         state: "failed", error_type: "attach_no_menu",
         message: `商品 ${productId} 的视频格没弹出「视频上传」菜单，空坑位也没打开弹层`,
         facts: {product_id: productId, slot_open: slotOpen, slot: slotInfo},
@@ -9555,61 +10309,265 @@ async function runAttachBasicVideo(item, config, payload) {
     }
     await new Promise((resolve) => setTimeout(resolve, 5000));
 
-    // 4. 让扩展后台把成片读成 base64（后台不受 PNA/混合内容限制），再在弹层 iframe 里
-    //    造 File 塞进 input.files —— 不用点「本地上传」，也就不需要真实用户手势。
+    // 4. 传文件：真鼠标点弹层里的「本地上传」→ 拦 Page.fileChooserOpened → DOM.setFileInputFiles
+    //    把本地成片路径直接交给平台。
+    //    ⚠️ 3.78.1 之前是「在弹层里找现成的 input[type=file]，造 File 塞进去」，但现在的
+    //    「视频选择」弹层根本没这个 input（点「本地上传」平台才创建），于是一次都没传上去过：
+    //    2026-12-04 实测回执固定为「这一帧没有 file input」。图片那条链路早就是拦选文件框的做法。
     const fileName = videoPath.split(/[\\/]/).pop() || "video.mp4";
-    const localUrl = `${String(config.serverUrl || "http://127.0.0.1:18765").replace(/\/$/, "")}`
-      + `/api/materials/raw?path=${encodeURIComponent(videoPath)}`;
-    let injected = {ok: false, skipped: Boolean(payload.skip_upload)};
-    for (let attempt = 0; !payload.skip_upload && attempt < 4 && !injected.ok; attempt += 1) {
-      const framesResult = await chrome.scripting.executeScript({
-        target: {tabId, allFrames: true},
-        args: [localUrl, fileName],
-        func: (url, name) => new Promise((resolve) => {
-          const input = document.querySelector('input[type="file"]');
-          if (!input) {
-            resolve({ok: false, why: "这一帧没有 file input", at: location.href.slice(0, 60)});
-            return;
-          }
-          chrome.runtime.sendMessage({type: "dsh:read-file", url}, (reply) => {
-            const error = chrome.runtime.lastError;
-            if (error || !reply?.base64) {
-              resolve({ok: false, why: `后台没取到文件：${error?.message || reply?.error || "空"}`,
-                at: location.href.slice(0, 60)});
+    /** 兜底：把成片从后台读成 base64，在 frame 里造 File 塞进 input[type=file]。 */
+    const stuffFileViaDom = async (filePath, name) => {
+      const localUrl = `${String(config.serverUrl || "http://127.0.0.1:18765").replace(/\/$/, "")}`
+        + `/api/materials/raw?path=${encodeURIComponent(filePath)}`;
+      let hit = {ok: false, why: "未塞入"};
+      for (let attempt = 0; attempt < 3 && !hit.ok; attempt += 1) {
+        const framesResult = await chrome.scripting.executeScript({
+          target: {tabId, allFrames: true},
+          args: [localUrl, name],
+          func: (url, fileNameArg) => new Promise((resolve) => {
+            const input = document.querySelector('input[type="file"]');
+            if (!input) {
+              resolve({ok: false, why: "这一帧没有 file input", at: location.href.slice(0, 60)});
               return;
             }
-            try {
-              const binary = atob(reply.base64);
-              const bytes = new Uint8Array(binary.length);
-              for (let index = 0; index < binary.length; index += 1) {
-                bytes[index] = binary.charCodeAt(index);
+            chrome.runtime.sendMessage({type: "dsh:read-file", url}, (reply) => {
+              const error = chrome.runtime.lastError;
+              if (error || !reply?.base64) {
+                resolve({ok: false, why: `后台没取到文件：${error?.message || reply?.error || "空"}`,
+                  at: location.href.slice(0, 60)});
+                return;
               }
-              const file = new File([bytes], name, {type: "video/mp4"});
-              const transfer = new DataTransfer();
-              transfer.items.add(file);
-              input.files = transfer.files;
-              input.dispatchEvent(new Event("input", {bubbles: true}));
-              input.dispatchEvent(new Event("change", {bubbles: true}));
-              resolve({ok: true, size: bytes.length, name, at: location.href.slice(0, 60)});
-            } catch (err) {
-              resolve({ok: false, why: String(err.message || err).slice(0, 90)});
+              try {
+                const binary = atob(reply.base64);
+                const bytes = new Uint8Array(binary.length);
+                for (let index = 0; index < binary.length; index += 1) {
+                  bytes[index] = binary.charCodeAt(index);
+                }
+                const file = new File([bytes], fileNameArg, {type: "video/mp4"});
+                const transfer = new DataTransfer();
+                transfer.items.add(file);
+                input.files = transfer.files;
+                input.dispatchEvent(new Event("input", {bubbles: true}));
+                input.dispatchEvent(new Event("change", {bubbles: true}));
+                resolve({ok: true, size: bytes.length, name: fileNameArg, at: location.href.slice(0, 60)});
+              } catch (err) {
+                resolve({ok: false, why: String(err.message || err).slice(0, 90)});
+              }
+            });
+          }),
+        }).catch((error) => [{result: {ok: false, why: String(error.message || error)}}]);
+        const rows = (framesResult || []).map((row) => ({frameId: row.frameId, ...(row.result || {})}));
+        hit = rows.find((row) => row.ok) || rows[0] || {ok: false, why: "没有返回"};
+        if (!hit.ok) await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+      return hit.ok
+        ? {ok: true, size: hit.size, how: `DOM 造 File 塞进 input（${hit.at || ""}）`}
+        : {ok: false, why: String(hit.why || "未塞入").slice(0, 140)};
+    };
+    /** 主链路：点「本地上传」+ 拦选文件框 + DOM.setFileInputFiles（塞真实路径，不读 base64）。 */
+    const uploadLocalFile = async (filePath, name) => {
+      const frameRect = await chrome.scripting.executeScript({
+        target: {tabId},
+        func: () => {
+          const frame = [...document.querySelectorAll("iframe")]
+            .filter((node) => /video-selector/.test(node.src || ""))
+            .sort((left, right) => right.getBoundingClientRect().width - left.getBoundingClientRect().width)[0];
+          if (!frame) return null;
+          const box = frame.getBoundingClientRect();
+          return {left: box.left, top: box.top,
+            scale: Number((box.width / (frame.offsetWidth || box.width || 1)).toFixed(3)) || 1};
+        },
+      }).then((rows) => (rows || [])[0]?.result || null).catch(() => null);
+      if (!frameRect) return {ok: false, why: "主帧里没找到「视频选择」iframe"};
+      const located = await chrome.scripting.executeScript({
+        target: {tabId, allFrames: true},
+        func: () => {
+          if (!/video-selector/.test(location.href)) return null;
+          const textOf = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ").trim();
+          const visible = (node) => Boolean(node && node.getBoundingClientRect().width > 2);
+          const hits = [...document.querySelectorAll("button, [role='button'], label, div, span, a")]
+            .filter(visible)
+            .filter((node) => textOf(node) === "本地上传")
+            .map((node) => ({node, box: node.getBoundingClientRect()}))
+            .filter((row) => row.box.width > 10 && row.box.height > 10)
+            .sort((left, right) => left.box.width * left.box.height - right.box.width * right.box.height);
+          if (!hits.length) {
+            return {ok: false, why: "弹层里没有「本地上传」",
+              texts: [...document.querySelectorAll("button, [role='button'], [class*='btn']")]
+                .filter(visible).map((node) => textOf(node))
+                .filter((text) => text && text.length <= 12).slice(0, 12)};
+          }
+          const box = hits[0].box;
+          return {ok: true, x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2),
+            cls: String(hits[0].node.className || "").slice(0, 50)};
+        },
+      }).then((rows) => (rows || []).map((row) => ({frameId: row.frameId, ...(row.result || {})}))
+        .find((row) => row.ok) || {ok: false, why: "没有帧返回「本地上传」定位"}).catch(() => ({ok: false, why: "定位脚本失败"}));
+      if (!located.ok) return {ok: false, why: located.why};
+      const scale = Number(frameRect.scale || 1);
+      const x = Math.round(frameRect.left + located.x * scale);
+      const y = Math.round(frameRect.top + located.y * scale);
+      // 不拦选文件框的话平台会弹系统对话框，自动化点不了（图片链路同款做法）
+      let chooser = null;
+      const uploadUrls = [];
+      const allUrls = [];
+      let netEnabled = false;
+      const onChooser = (source, method, params) => {
+        if (source.tabId !== tabId) return;
+        if (method === "Page.fileChooserOpened") { chooser = params; return; }
+        if (method === "Network.requestWillBeSent") {
+          const url = String((params.request || {}).url || "");
+          if (/gm\.mmstat|\.png|\.jpg|\.jpeg|\.webp|\.css|\.js$/i.test(url)) return;
+          if (allUrls.length < 40) allUrls.push(url.slice(0, 140));
+          if (!/upload|material|video|sucai|vod|media|create|object|aliyun/i.test(url)) return;
+          const req = params.request || {};
+          const headers = req.headers || {};
+          const keepHeaders = {};
+          for (const key of Object.keys(headers)) {
+            if (/^(content-type|content-length|authorization|x-oss|x-.*sign.*|referer|origin)$/i.test(key)) {
+              keepHeaders[key] = String(headers[key]).slice(0, 200);
             }
-          });
-        }),
-      }).catch((error) => [{result: {ok: false, why: String(error.message || error)}}]);
-      const rows = (framesResult || []).map((row) => ({frameId: row.frameId, ...(row.result || {})}));
-      injected = rows.find((row) => row.ok) || rows[0] || {ok: false, why: "没有返回"};
-      if (!injected.ok) await new Promise((resolve) => setTimeout(resolve, 2000));
+          }
+          if (uploadUrls.length < 30) {
+            uploadUrls.push({
+              requestId: params.requestId,
+              url: url.slice(0, 300),
+              method: req.method || "GET",
+              // 上传参数：纯协议复现要靠它（init/second/complete 的 body、OSS 的 PUT 头）
+              post_data: String(req.postData || "").slice(0, 3000),
+              has_post_data: Boolean(req.postData),
+              post_len: String(req.postData || "").length,
+              headers: keepHeaders,
+              body: "",
+            });
+          }
+        }
+      };
+      const cdp = async (method, params) => chrome.debugger.sendCommand({tabId}, method, params)
+        .then((value) => ({value})).catch((error) => ({error: String(error.message || error).slice(0, 90)}));
+      try {
+        await chrome.debugger.attach({tabId}, "1.3");
+      } catch (error) {
+        return {ok: false, why: `调试器没挂上：${String(error.message || error).slice(0, 70)}`};
+      }
+      try {
+        await cdp("Page.enable");
+        await cdp("DOM.enable");
+        await cdp("Page.bringToFront");
+        await cdp("Page.setInterceptFileChooserDialog", {enabled: true});
+        chrome.debugger.onEvent.addListener(onChooser);
+        netEnabled = !(await cdp("Network.enable")).error;
+        await cdp("Input.dispatchMouseEvent", {type: "mouseMoved", x, y});
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        await cdp("Input.dispatchMouseEvent",
+          {type: "mousePressed", x, y, button: "left", clickCount: 1, buttons: 1});
+        await new Promise((resolve) => setTimeout(resolve, 90));
+        await cdp("Input.dispatchMouseEvent",
+          {type: "mouseReleased", x, y, button: "left", clickCount: 1, buttons: 1});
+        for (let beat = 0; beat < 40 && !chooser; beat += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        if (chooser && chooser.backendNodeId) {
+          const set = await cdp("DOM.setFileInputFiles",
+            {files: [filePath], backendNodeId: chooser.backendNodeId});
+          if (!set.error) {
+            // 上传已经开跑：从上传/素材接口的响应里刨这次新素材的 materialId。
+            // 拿到它就能直接按协议 save 挂位，不用等审核通过后卡片可选。
+            let materialId = "";
+            const tried = new Set();
+            const idRe = /"(?:videoId|materialId)"\s*:\s*"?(\d{10,20})"?/;
+            for (let beat = 0; beat < 18 && !materialId && netEnabled; beat += 1) {
+              await new Promise((resolve) => setTimeout(resolve, 2000));
+              for (const row of uploadUrls.slice(-10)) {
+                if (materialId) break;
+                const body = await cdp("Network.getResponseBody", {requestId: row.requestId});
+                const text = String((body.value && body.value.body) || "");
+                if (!text) continue;
+                row.body = text.slice(0, 300);
+                // 只认明确的 videoId/materialId 字段：之前放宽到 id/objectId，
+                // 结果抓成了「封面生成任务 id」（192761962618），review/save 全被平台拒。
+                const match = text.match(idRe);
+                if (match) materialId = match[1];
+                tried.add(row.requestId);
+              }
+            }
+            return {ok: true, how: `点「本地上传」→ 拦到选文件框 → 塞 ${name}`,
+              chooser: true, material_id: materialId, net: netEnabled,
+              upload_urls: uploadUrls.map((row) => `${row.method || "GET"} ${row.url}`).slice(0, 10),
+              // 纯协议复现的素材：每个上传接口的请求体 + 关键头
+              requests: uploadUrls.slice(0, 10).map((row) => ({
+                method: row.method, url: row.url,
+                post_len: row.post_len, post_data: row.post_data, headers: row.headers,
+              })),
+              all_urls: allUrls.slice(0, 40),
+              bodies: uploadUrls.filter((row) => row.body).map((row) => `${row.url.slice(0, 60)} → ${row.body}`).slice(0, 6),
+              tried: tried.size};
+          }
+        }
+        const fallback = await stuffFileViaDom(filePath, name);
+        return fallback.ok
+          ? {...fallback, how: `没拦到选文件框 → ${fallback.how}`}
+          : {ok: false, why: `点了「本地上传」但没拦到选文件框（${chooser ? "无 backendNodeId" : "无事件"}）`};
+      } finally {
+        try { chrome.debugger.onEvent.removeListener(onChooser); } catch { /* 忽略 */ }
+        try {
+          await chrome.debugger.sendCommand({tabId}, "Page.setInterceptFileChooserDialog", {enabled: false});
+        } catch { /* 忽略 */ }
+        try { await chrome.debugger.detach({tabId}); } catch { /* 已断开 */ }
+      }
+    };
+    const readUploadedCard = async (evidence = {}) => chrome.scripting.executeScript({
+      target: {tabId, allFrames: true}, args: [fileName, evidence], func: selectUploadedMainVideo,
+    }).then(rows => rows.map(row => row.result).find(result => result?.found) || null).catch(() => null);
+    let beforeUpload = null;
+    let injected = {ok: false, skipped: Boolean(payload.skip_upload || resumeUploaded), how: "skip_upload"};
+    if (!injected.skipped) {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        beforeUpload = await readUploadedCard();
+        if (beforeUpload && !beforeUpload.loading) break;
+        await new Promise(resolve => setTimeout(resolve, 900));
+      }
+      injected = await uploadLocalFile(videoPath, fileName);
+      if (!injected.ok) {
+        await reportResult({
+          state: "failed", error_type: "attach_file_input",
+          message: `没能把文件交给千牛上传：${fileName}（${injected.why || "未打开本地上传"}）`,
+          facts: {product_id: productId, injected, slot: slotInfo},
+        });
+        return;
+      }
     }
     progress("弹层本地上传", injected.ok,
-      injected.ok ? `已塞入 ${fileName}（${Math.round((injected.size || 0) / 1024)}KB）`
-        : String(injected.why || "未塞入").slice(0, 150));
+      injected.skipped ? "查找已上传的素材" : `已选择 ${fileName}`);
+    // 协议直挂：不等审核通过、不选卡片，上传拿到 videoId 就直接 save 落位。
+    if (payload.protocol_direct) {
+      if (injected.material_id) {
+        progress("协议直挂（不等审核）", true,
+          `上传得到 videoId=${injected.material_id} → 直接 save`);
+        const direct = await saveItemVideosProtocol(productId, injected.material_id,
+          payload.video_type || "宝贝讲解", tabId);
+        await reportResult({
+          state: direct.ok ? "ok" : "failed",
+          error_type: direct.ok ? "" : "protocol_direct_failed",
+          message: direct.ok
+            ? `协议直挂已提交：商品 ${productId}｜videoId=${injected.material_id}｜${direct.ret || ""}`
+            : `协议直挂失败：${direct.why || direct.ret || "未知"}`,
+          facts: {product_id: productId, protocol_direct: true, video_id: injected.material_id,
+            save: direct, injected, slot: slotInfo, steps: stepLog},
+        });
+        return;
+      }
+      progress("协议直挂（不等审核）", false,
+        `没从上传响应里拿到 videoId（net=${injected.net}｜候选 ${(injected.upload_urls || []).length} 个）`);
+    }
+    const uploadMode = Boolean(injected.ok);
+    const exactFile = uploadMode || resumeUploaded;
 
-    // 5. 塞完文件就进入等待上传完成
-    // 6. 等视频传完：「确认上传(N)」变成可点（这个按钮也在弹层 iframe 里）
-    //    如果等了半天 N 还是 0（说明这次没走本地上传，只是要在已有视频里挑），
-    //    就按文件名把那张卡片点一下选中，再继续等。
-    const wantName = String(payload.video_name || "") || fileName;
+    // 本地文件先等素材库确认上传。下次领取原任务时再选择视频并挂到商品位。
+    // 千牛素材用实际文件名识别，payload.video_name 仅用于旧的免上传任务。
+    const wantName = uploadMode
+      ? fileName
+      : (String(payload.video_name || "") || fileName);
   // 搜索框里填什么、以及要不要按文件名匹配卡片：按视频ID找素材时用 search_key + pick_any
   // 备用搜索词（视频ID）：弹层里商品ID搜不到时再用它
   const searchAlt = String(payload.search_key || "");
@@ -9621,6 +10579,17 @@ async function runAttachBasicVideo(item, config, payload) {
     let cardClickedOnce = false;
     let stagedBeat = -1;
     let ready = null;
+    let uploadCompleted = false;
+    let uploadPanelClosed = false;
+    let completeVideoId = "";
+    let completeCapture = {id: "", bodies: []};
+    let pickerReadyBeat = resumeUploaded ? 0 : -1;
+    let uploadCovers = Array.isArray(payload.upload_covers) ? payload.upload_covers : [];
+    let uploadCardKey = String(payload.upload_card_key || "");
+    let uploadTitle = String(payload.upload_title || "");
+    let selectedAll = false;
+    let searchedFilename = false;
+    let foundUploadTitleSearch = false;
     /** 用 CDP 真鼠标点弹层里那张卡片的勾选框：跨域 iframe 里合成点击不进 React state，
      *  坐标 = 主帧里 iframe 的左上角 + 帧内勾选框中心（都是 CSS px，不含缩放）。 */
     const pickByTrustedMouse = async () => {
@@ -9958,7 +10927,7 @@ async function runAttachBasicVideo(item, config, payload) {
           const push = (entry) => {
             try {
               window.__dshRecorder.push(entry);
-              if (window.__dshRecorder.length > 60) window.__dshRecorder.shift();
+              if (window.__dshRecorder.length > 300) window.__dshRecorder.shift();
             } catch (error) { /* 忽略 */ }
           };
           window.__dshPush = push;
@@ -9973,9 +10942,25 @@ async function runAttachBasicVideo(item, config, payload) {
                 const url = typeof target === "string" ? target : (target && target.url) || "";
                 const init = args[1] || {};
                 push({kind: "fetch", url: String(url).slice(0, 240), method: init.method || "GET",
-                  body: String(init.body || "").slice(0, 600), at: Date.now()});
+                  body: String(init.body || "").slice(0, 6000), at: Date.now()});
               } catch (error) { /* 忽略 */ }
-              return boundFetch(...args);
+              const pending = boundFetch(...args);
+              // publish 类请求要连响应一起留：只抓请求体只知道"发了什么"，
+              // 抓不到 ret 就永远不知道平台为什么不让落位。
+              try {
+                // url 在上面那个 try 块里是块级作用域，这里必须重新取
+                const watchUrl = typeof args[0] === "string" ? args[0] : (args[0] && args[0].url) || "";
+                if (/publish|material|attach/i.test(String(watchUrl))) {
+                  pending.then((response) => {
+                    try {
+                      response.clone().text().then((text) => push({kind: "fetch-resp",
+                        url: String(watchUrl).slice(0, 240), resp: String(text).slice(0, 1500),
+                        at: Date.now()})).catch(() => {});
+                    } catch (error) { /* 忽略 */ }
+                  }).catch(() => {});
+                }
+              } catch (error) { /* 忽略 */ }
+              return pending;
             };
           }
           const proto = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
@@ -9989,7 +10974,15 @@ async function runAttachBasicVideo(item, config, payload) {
             };
             proto.send = function (body) {
               try {
-                if (this.__dsh) push({...this.__dsh, body: String(body || "").slice(0, 600), at: Date.now()});
+                if (this.__dsh) push({...this.__dsh, body: String(body || "").slice(0, 6000), at: Date.now()});
+                if (this.__dsh && /publish|material|attach/i.test(String(this.__dsh.url))) {
+                  this.addEventListener("load", () => {
+                    try {
+                      push({kind: "xhr-resp", url: String(this.__dsh.url).slice(0, 240),
+                        resp: String(this.responseText || "").slice(0, 1500), at: Date.now()});
+                    } catch (error) { /* 忽略 */ }
+                  });
+                }
               } catch (error) { /* 忽略 */ }
               return originalSend.call(this, body);
             };
@@ -10046,10 +11039,11 @@ async function runAttachBasicVideo(item, config, payload) {
       return list.find((row) => row.dialog) || (list.length ? list[0] : {dialog: false});
     };
     /** 点弹层左侧分组（默认可能停在「官方-客服视频」这种公域组，自己素材库的视频不在里面）。 */
-    const clickGroup = async (label) => {
+    const clickGroup = async (label, selectorOnly = false) => {
       const rows = await chrome.scripting.executeScript({
-        target: {tabId, allFrames: true}, args: [String(label)],
-        func: (name) => {
+        target: {tabId, allFrames: true}, args: [String(label), selectorOnly],
+        func: (name, selectorFrameOnly) => {
+          if (selectorFrameOnly && !/video-selector/.test(location.href)) return {clicked: false};
           const textOf = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ").trim();
           const visible = (node) => Boolean(node && node.getBoundingClientRect().width > 2);
           const hits = [...document.querySelectorAll("li, div, span, [role='tab'], [class*='menu'], [class*='item']")]
@@ -10071,10 +11065,11 @@ async function runAttachBasicVideo(item, config, payload) {
       return (rows || []).map((row) => row.result || {}).find((row) => row.clicked) || {clicked: false};
     };
     /** 在弹层搜索框里填关键词，并把「填完后的实际 value」记下来（React 受控组件常见填不进去）。 */
-    const searchDialog = async (word, why) => {
+    const searchDialog = async (word, why, selectorOnly = false) => {
       const rows = await chrome.scripting.executeScript({
-        target: {tabId, allFrames: true}, args: [String(word)],
-        func: (text) => {
+        target: {tabId, allFrames: true}, args: [String(word), selectorOnly],
+        func: (text, selectorFrameOnly) => {
+          if (selectorFrameOnly && !/video-selector/.test(location.href)) return {ok: false};
           const visible = (node) => Boolean(node && node.getBoundingClientRect().width > 2);
           const inputs = [...document.querySelectorAll("input")].filter(visible)
             .filter((node) => !/^(hidden|checkbox|radio|file|submit)$/i.test(String(node.type || "")));
@@ -10120,21 +11115,130 @@ async function runAttachBasicVideo(item, config, payload) {
       await recorderMark(`search#${searchTries}:${String(word).slice(0, 20)}`);
       return hit;
     };
-    for (let waited = 0; waited < 80; waited += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 3000));
-      const framesResult = await chrome.scripting.executeScript({
+    const enterVideoSpace = async () => {
+      const enter = await chrome.scripting.executeScript({
         target: {tabId, allFrames: true},
-        args: [wantStem, cardClickedOnce, pickAny],
-        func: (stem, alreadyClicked, pickAnyFlag) => {
+        func: () => {
+          if (!/video-selector/.test(location.href)) return null;
           const textOf = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ").trim();
           const visible = (node) => Boolean(node && node.getBoundingClientRect().width > 2);
+          const hit = [...document.querySelectorAll("div, span, label, li")]
+            .filter(visible).filter((node) => textOf(node) === "进入视频空间")[0];
+          if (!hit) {
+            return {clicked: false, cards: document.querySelectorAll("[class*='videoItem']").length,
+              at: location.href.slice(0, 40)};
+          }
+          const checkbox = hit.closest("label")?.querySelector('input[type="checkbox"]');
+          if (checkbox?.checked) return {clicked: true, already_checked: true};
+          const box = (hit.closest("label") || hit).getBoundingClientRect();
+          const base = {bubbles: true, cancelable: true, composed: true,
+            clientX: box.left + box.width / 2, clientY: box.top + box.height / 2, view: window};
+          for (const type of ["pointerover", "mouseover", "pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+            const EventType = type.startsWith("pointer") ? PointerEvent : MouseEvent;
+            hit.dispatchEvent(new EventType(type, base));
+          }
+          if (typeof hit.click === "function") hit.click();
+          if (checkbox && !checkbox.checked) checkbox.click();
+          return {clicked: true,
+            cards: document.querySelectorAll("[class*='videoItem']").length,
+            at: location.href.slice(0, 40)};
+        },
+      }).catch(() => []);
+      const enterRows = (enter || []).map((row) => row?.result || {});
+      progress("切到视频空间", enterRows.some((row) => row.clicked),
+        JSON.stringify(enterRows.slice(0, 2)).slice(0, 150));
+      return enterRows;
+    };
+    for (let waited = 0; waited < 80; waited += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      if (exactFile) {
+        if (uploadMode && !uploadPanelClosed) {
+          const finishRows = await chrome.scripting.executeScript({
+            target: {tabId, allFrames: true}, func: finishMainVideoFileUpload,
+          }).catch(() => []);
+          const upload = finishRows.map(row => row.result).find(result => result?.uploaded);
+          if (upload) {
+            if (upload.clicked || !uploadCompleted) {
+              progress("完成本地上传", upload.clicked, upload.clicked ? "已点击「完成」" : "等待「完成」按钮可用");
+            }
+            uploadCompleted = true;
+            uploadCovers = upload.covers;
+            if (upload.clicked) {
+              uploadPanelClosed = true;
+              pickerReadyBeat = waited;
+              // 「完成」之后平台才建立视频记录 → 紧接着抓 publish 接口拿数字 videoId
+              completeCapture = await captureCompleteVideoId(tabId)
+                .catch(() => ({id: "", bodies: []}));
+              completeVideoId = completeCapture.id || "";
+              progress("读到视频ID", Boolean(completeVideoId),
+                completeVideoId
+                  ? `videoId=${completeVideoId}`
+                  : `没取到｜抓到 ${completeCapture.bodies.length} 个相关响应`);
+            }
+            continue;
+          }
+        }
+        ready = await readUploadedCard({pick: resumeUploaded, covers: uploadCovers, freshUpload: uploadMode,
+          cardKey: uploadCardKey, uploadTitle: foundUploadTitleSearch ? uploadTitle : "",
+          previousCovers: beforeUpload && !beforeUpload.loading ? beforeUpload.keys : null});
+        if (uploadMode && !uploadCompleted && ready?.newly_visible_exact) uploadCompleted = true;
+        if (!resumeUploaded && !uploadCompleted) continue;
+        if (pickerReadyBeat < 0) pickerReadyBeat = waited;
+        if (ready?.has_target) {
+          uploadCardKey = ready.key || uploadCardKey;
+          uploadTitle = ready.title || uploadTitle;
+        }
+        if (ready?.selected || ready?.reviewing || ready?.rejected
+          || (uploadMode && ready?.has_target && !ready.loading)) break;
+        // 新上传时先检查当前列表。审核中的文件可能还无法通过搜索找到。
+        const pickerWait = waited - pickerReadyBeat;
+        if (!resumeUploaded && pickerWait >= 4) break;
+        if (resumeUploaded && pickerWait >= 9) break;
+        if (resumeUploaded && ready?.found && !ready.loading && !ready.has_target && pickerWait >= 2) {
+          if (!selectedAll) {
+            selectedAll = true;
+            await clickGroup("全部", true);
+            continue;
+          }
+          if (searchedFilename) continue;
+          searchedFilename = true;
+          const searchName = uploadTitle || fileName.replace(/\.[A-Za-z0-9]{2,5}$/, "");
+          const result = await searchDialog(searchName, "按原文件名查找", true);
+          foundUploadTitleSearch = Boolean(uploadTitle && result.ok);
+          progress("按原文件名查找", result.ok, searchName);
+        }
+        continue;
+      }
+      const framesResult = await chrome.scripting.executeScript({
+        target: {tabId, allFrames: true},
+        args: [wantStem, cardClickedOnce, pickAny, uploadMode],
+        func: (stem, alreadyClicked, pickAnyFlag, uploadModeFlag) => {
+          const textOf = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ").trim();
+          const visible = (node) => Boolean(node && node.getBoundingClientRect().width > 2);
+          // 本地上传面板里的卡片比素材库列表小（约 100px 宽），uploadMode 下把门槛降到 60 才认得出
+          const minWidth = uploadModeFlag ? 60 : 120;
           const cards = [...document.querySelectorAll(
-            "[class*='card'], [class*='Card'], [class*='item'], [class*='Item']")]
-            .filter(visible).filter((node) => node.getBoundingClientRect().width >= 120);
+            "[class*='card'], [class*='Card'], [class*='item'], [class*='Item'], [class*='videoItem'], [class*='Video']")]
+            .filter(visible).filter((node) => node.getBoundingClientRect().width >= minWidth);
           const hasTarget = pickAnyFlag
             ? cards.some((node) => (node.querySelector("img") || node.querySelector('input[type="checkbox"]'))
               && !node.querySelector('input[type="file"]'))
             : (stem ? cards.some((node) => textOf(node).includes(stem)) : false);
+          // 自己刚传的那张卡片：还在「审核中」时平台不给勾，必须等它过审
+          const mineNode = stem
+            ? cards.filter((node) => textOf(node).includes(stem))
+              .sort((left, right) => {
+                const a = left.getBoundingClientRect();
+                const b = right.getBoundingClientRect();
+                return a.width * a.height - b.width * b.height;
+              })[0]
+            : null;
+          const mine = mineNode ? {
+            text: textOf(mineNode).slice(0, 60),
+            reviewing: /审核中|转码中|处理中/.test(textOf(mineNode)),
+            has_checkbox: Boolean(mineNode.querySelector('input[type="checkbox"]')),
+            w: Math.round(mineNode.getBoundingClientRect().width),
+          } : null;
           // 和判定同一瞬间就把卡片点掉：先按文字挑最小的一层卡片，点它中心偏上（缩略图）
           let clickedCard = false;
           let cardCls = "";
@@ -10175,7 +11279,7 @@ async function runAttachBasicVideo(item, config, payload) {
             .filter((node) => /确认上传\s*[（(]?\s*\d+/.test(textOf(node)))
             .sort((left, right) => textOf(left).length - textOf(right).length)[0];
           if (!button) {
-            return {found: false, has_target: hasTarget, reviewing, clicked_card: clickedCard, card_cls: cardCls, card_snap: cardSnap,
+            return {found: false, has_target: hasTarget, mine, reviewing, clicked_card: clickedCard, card_cls: cardCls, card_snap: cardSnap,
               at: location.href.slice(0, 70), card_count: cards.length,
               loading: /数据加载中|加载中/.test(document.body.innerText || ""),
               dialog: /视频选择|全部/.test(document.body.innerText || "")};
@@ -10185,7 +11289,7 @@ async function runAttachBasicVideo(item, config, payload) {
           const disabled = /disabled/i.test(String(button.className || ""))
             || button.disabled === true || button.getAttribute("aria-disabled") === "true";
           const box = button.getBoundingClientRect();
-          return {found: true, count, disabled, has_target: hasTarget, reviewing, clicked_card: clickedCard, card_cls: cardCls, card_snap: cardSnap, dialog: true,
+          return {found: true, count, disabled, has_target: hasTarget, mine, reviewing, clicked_card: clickedCard, card_cls: cardCls, card_snap: cardSnap, dialog: true,
             at: location.href.slice(0, 70), card_count: cards.length,
             loading: /数据加载中|加载中/.test(document.body.innerText || ""),
             empty: /暂无数据|暂无视频|没有找到/.test(document.body.innerText || ""),
@@ -10207,7 +11311,7 @@ async function runAttachBasicVideo(item, config, payload) {
       if (ready.clicked_card) cardClickedOnce = true;
       if (ready.found && ready.count > 0 && !ready.disabled) break;
       // 硬门槛：列表里还没有目标卡片时绝不进选片分支（点空的卡片只会白烧时间）
-      if (!ready.has_target && waited % 5 === 4 && waited > 2) {
+      if (!uploadMode && !ready.has_target && waited % 5 === 4 && waited > 2) {
         progress("等目标卡片出现", false,
           `列表里还没出现名字含「${wantStem}」的卡片：卡片 ${ready.card_count || 0} 张`
           + `${ready.loading ? "｜仍在加载" : ""}${ready.empty ? "｜列表空" : ""}`
@@ -10237,8 +11341,8 @@ async function runAttachBasicVideo(item, config, payload) {
       }
       // 目标卡片没出现就隔 10 拍重搜一次（最多 4 次）：一次没搜到就放弃是 3.66 的老毛病
       // 第一搜无条件做：pick_any 下 has_target 一开始就为真，靠它判断就永远不会去填搜索框
-      const needSearch = (searchTries === 0 && waited >= 2)
-        || (!ready.has_target && searchTries < 4 && waited > 2 && waited % 10 === 2);
+      const needSearch = !uploadMode && ((searchTries === 0 && waited >= 2)
+        || (!ready.has_target && searchTries < 4 && waited > 2 && waited % 10 === 2));
       if (needSearch) {
         searchTries += 1;
         const group = await clickGroup("全部");
@@ -10281,7 +11385,7 @@ async function runAttachBasicVideo(item, config, payload) {
             },
           }).then((rows) => (rows || []).map((row) => row.result).find(Boolean) || {})
             .catch(() => ({}));
-          await report(config, item.rpa_id, {
+          await reportResult({
             state: "ok",
             message: `只查不挂：按「${lastSearchWord}」搜到 ${(dumped.cards || []).length} 张卡片`,
             facts: {inspect_only: true, search_word: lastSearchWord, dumped},
@@ -10294,38 +11398,7 @@ async function runAttachBasicVideo(item, config, payload) {
           value: searched.value, icon_clicked: searched.icon_clicked});
       }
       if (waited === 1) {
-        // 弹层默认列的是推荐/公域视频，要勾上「进入视频空间」才是自己素材库的视频。
-        // 这一下会重载列表，所以必须排在搜索之前（3.66 里排在搜索之后，等于把搜索结果冲掉）。
-        const enter = await chrome.scripting.executeScript({
-          target: {tabId, allFrames: true},
-          func: () => {
-            const textOf = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ").trim();
-            const visible = (node) => Boolean(node && node.getBoundingClientRect().width > 2);
-            const hit = [...document.querySelectorAll("div, span, label, li")]
-              .filter(visible).filter((node) => textOf(node) === "进入视频空间")[0];
-            if (!hit) {
-              return {clicked: false, cards: document.querySelectorAll("[class*='videoItem']").length,
-                at: location.href.slice(0, 40)};
-            }
-            const checkbox = hit.closest("label")?.querySelector('input[type="checkbox"]');
-            const already = Boolean(checkbox && checkbox.checked);
-            const box = (hit.closest("label") || hit).getBoundingClientRect();
-            const base = {bubbles: true, cancelable: true, composed: true,
-              clientX: box.left + box.width / 2, clientY: box.top + box.height / 2, view: window};
-            for (const type of ["pointerover", "mouseover", "pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
-              const EventType = type.startsWith("pointer") ? PointerEvent : MouseEvent;
-              hit.dispatchEvent(new EventType(type, base));
-            }
-            if (typeof hit.click === "function") hit.click();
-            if (checkbox && !checkbox.checked) checkbox.click();
-            return {clicked: true, already_checked: already,
-              cards: document.querySelectorAll("[class*='videoItem']").length,
-              at: location.href.slice(0, 40)};
-          },
-        }).catch(() => []);
-        const enterRows = (enter || []).map((row) => row?.result || {});
-        progress("切到视频空间", enterRows.some((row) => row.clicked),
-          JSON.stringify(enterRows.slice(0, 2)).slice(0, 150));
+        const enterRows = await enterVideoSpace();
         logList({beat: waited, phase: "enter_space", rows: enterRows.slice(0, 2)});
       }
       // 选片：分步试（input.click → CDP 真鼠标 → label → 合成覆盖层 → React props），
@@ -10337,7 +11410,9 @@ async function runAttachBasicVideo(item, config, payload) {
         break;
       }
       // pick_any 时必须先让搜索跑完再选，否则选中的是弹层默认列表第一条
-      if (listReady && !cardClickedOnce && (!pickAny || searchTries > 0)) {
+      // uploadMode 下：自己刚传的成片还在「审核中」时平台不给勾，点了也白点，等它过审
+      if (listReady && !cardClickedOnce && (!pickAny || searchTries > 0)
+        && !(uploadMode && ready.mine && ready.mine.reviewing)) {
         cardClickedOnce = true;
         stagedBeat = waited;
         const staged = await pickCardStaged();
@@ -10350,7 +11425,88 @@ async function runAttachBasicVideo(item, config, payload) {
       if (cardClickedOnce && stagedBeat >= 0 && waited > stagedBeat + 2 && !(ready && ready.count > 0)) {
         break;
       }
-      if (!ready.found && waited > 12) break;
+      // uploadMode 下不能因为「这一拍没读到确认上传按钮」就收工：上传/转码期间弹层会短暂换样子
+      if (!ready.found && waited > (uploadMode ? 55 : 12)) break;
+      if (uploadMode && waited % 4 === 3) {
+        progress("等上传完成", false,
+          `确认上传(${ready.count || 0})｜uploading=${Boolean(ready.uploading)}`
+          + `｜卡片 ${ready.card_count || 0} 张`
+          + (ready.mine
+            ? `｜我的成片「${String(ready.mine.text || "").slice(0, 30)}」${ready.mine.reviewing ? "审核中" : "可勾选"}`
+            : "｜列表里还没出现我的成片"));
+      }
+    }
+    const uploadEvidence = {
+      upload_ui_confirmed: resumeUploaded || uploadCompleted,
+      upload_title: uploadTitle,
+      upload_covers: uploadCovers,
+      upload_card_key: uploadCardKey,
+    };
+    if (exactFile && uploadEvidence.upload_ui_confirmed && (uploadMode || !ready?.selected)) {
+      const waitingForReview = uploadMode || (!ready?.ambiguous && (ready?.reviewing || !ready?.selectable));
+      if (ready?.rejected || waitingForReview) {
+        closeTabAfterRun = true;
+        // 审核中不等于不能挂：平台对 itemvideo.save 不校验素材审核状态（2026-12-12 实测
+        // 素材还在审核中，save 依然 errorCode 0、坑位 4→5）。所以这里先试协议直挂，
+        // 拿不到 videoId 才退回「等审核」。
+        let reviewVideoId = completeVideoId || (injected && injected.material_id) || "";
+        if (!reviewVideoId) {
+          // 续传轮不会上传，也就没有上传响应可抓 → 直接从那张「审核中」的卡片上取 ID
+          reviewVideoId = await videoIdFromCardDom(tabId, wantStem);
+          progress("从卡片读素材ID", Boolean(reviewVideoId),
+            reviewVideoId ? `videoId=${reviewVideoId}` : "卡片 DOM 里没找到素材ID");
+        }
+        if (!ready?.rejected && reviewVideoId) {
+          progress("协议直挂（审核中）", true,
+            `素材审核中，直接用 videoId=${reviewVideoId} 走 reference + save`);
+          // 顺序很重要：先 reference 把视频放进该商品的【草稿位】，再 save 落库。
+          // 之前只发 save 被平台拒（UNKNOWN_FAIL_CODE），因为视频还没进这条商品的草稿集。
+          const refReply = await mtopRequest("mtop.taobao.seller.content.material.reference",
+            {materialId: Number(reviewVideoId), business: "pc_sell_detailfirstvideo"},
+            {timeout: 20000});
+          const refOk = /SUCCESS/i.test(String(refReply.ret || ""));
+          progress("协议 reference（草稿位）", refOk, refReply.ret || refReply.error || "未知");
+          const saveNow = await saveItemVideosProtocol(productId, reviewVideoId,
+            payload.video_type || "宝贝讲解", tabId);
+          const okNow = Boolean(saveNow.ok);
+          await reportResult({
+            state: okNow ? "ok" : "awaiting_review",
+            error_type: okNow ? "" : "attach_review_waiting",
+            message: okNow
+              ? `商品 ${productId} 的主图视频已挂载（素材审核中，协议 reference+save 完成）｜videoId=${reviewVideoId}`
+              : `素材审核中，协议挂位未完成：save errorCode=${saveNow.error_code ?? "-"}`
+                + `${saveNow.error_message ? `｜${saveNow.error_message}` : ""}`
+                + `｜reference ${refOk ? "成功" : "失败： " + (refReply.ret || "")}`,
+            ...uploadEvidence,
+            facts: {product_id: productId, state: ready, save: saveNow,
+              reference: {ok: refOk, ret: refReply.ret, response: JSON.stringify(refReply.result || {}).slice(0, 500)},
+              video_id: reviewVideoId, slot: slotInfo, steps: stepLog,
+              complete_capture: completeCapture,
+              injected: {ok: injected.ok, material_id: injected.material_id, net: injected.net,
+                upload_urls: injected.upload_urls, all_urls: injected.all_urls,
+                bodies: injected.bodies, requests: injected.requests}},
+          });
+          return;
+        }
+        const receipt = {
+          state: ready?.rejected ? "review_rejected" : "awaiting_review",
+          error_type: ready?.rejected ? "attach_review_rejected" : "attach_review_waiting",
+          message: ready?.rejected ? "千牛显示该视频审核未通过"
+            : ready?.reviewing ? "千牛仍在审核或转码，等待素材可选"
+            : "视频已上传，稍后检查素材并挂载",
+          ...uploadEvidence,
+          facts: {product_id: productId, state: ready, slot: slotInfo, steps: stepLog,
+            injected: {ok: injected.ok, material_id: injected.material_id, net: injected.net,
+              upload_urls: injected.upload_urls, all_urls: injected.all_urls,
+              bodies: injected.bodies, tried: injected.tried}},
+        };
+        // 素材已进千牛。即使本机回执暂时发不出去，重领原任务时也先补回执。
+        if (uploadMode) await chrome.storage.local.set({[uploadReceiptKey]: receipt}).catch(() => {});
+        if (await reportResult(receipt) && uploadMode) {
+          await chrome.storage.local.remove(uploadReceiptKey).catch(() => {});
+        }
+        return;
+      }
     }
     if (!(ready && ready.count)) {
       let shotAttached = false;
@@ -10373,6 +11529,21 @@ async function runAttachBasicVideo(item, config, payload) {
       .filter((row) => (row.calls || []).length)).catch(() => []);
     progress("勾选成片", Boolean(ready && ready.count),
       `确认上传(${(ready && ready.count) || 0})｜${String(ready && ready.grid ? ready.grid.join(" / ") : "")}`.slice(0, 180));
+    if (exactFile && (!uploadEvidence.upload_ui_confirmed || !ready?.selected)) {
+      const reason = ready?.reviewing ? "素材仍在审核或转码"
+        : ready?.collisions > 1 ? "找到多条相似素材，无法确认本次文件"
+        : ready?.has_target ? "找到对应素材，千牛尚未确认勾选"
+        : uploadMode && !uploadCompleted ? "未取得千牛的上传完成确认"
+        : "视频选择列表中未找到能确认身份的素材";
+      await reportResult({
+        state: "pending_attach", error_type: "attach_upload_pending",
+        message: `${reason}（${fileName}），可以再次按原文件补挂`,
+        ...uploadEvidence,
+        facts: {product_id: productId, video_path: videoPath, upload_completed: uploadCompleted,
+          upload_covers: uploadCovers, injected, slot: slotInfo, state: ready, shot: cardPick?.shot, steps: stepLog},
+      });
+      return;
+    }
     if (!ready || !ready.found || !ready.count || ready.disabled) {
       const structure = await chrome.scripting.executeScript({
         target: {tabId, allFrames: true},
@@ -10392,13 +11563,16 @@ async function runAttachBasicVideo(item, config, payload) {
         },
       }).catch(() => []);
       const human = Boolean(ready && ready.has_target);
-      await report(config, item.rpa_id, {
+      await reportResult({
         state: human ? "needs_human_pick" : "failed",
         error_type: human ? "waiting_human_pick" : "attach_upload_pending",
         message: human
           ? `视频已在「视频选择」列表里（商品 ${productId}，已按商品ID/视频ID搜索），但自动选中没成功：`
             + `请在弹层里点一下卡片缩略图，扩展会自动完成确认上传与回查。`
-          : `视频没传完或没选中（弹层状态：${JSON.stringify(ready || {})}）`,
+          : (uploadMode
+            ? `本地上传已塞入，但弹层没出现可确认的视频（确认上传(${(ready && ready.count) || 0})`
+              + `｜uploading=${Boolean(ready && ready.uploading)}｜弹层状态：${JSON.stringify(ready || {})}）`
+            : `视频没传完或没选中（弹层状态：${JSON.stringify(ready || {})}）`),
         facts: {product_id: productId, video_path: videoPath, state: ready,
           injected, card_pick: cardPick, recorded, slot: slotInfo, steps: stepLog,
           want_stem: wantStem, search_tries: searchTries, list_loaded_once: listLoadedOnce,
@@ -10600,6 +11774,98 @@ async function runAttachBasicVideo(item, config, payload) {
     let submitDone = false;
     let confirmTries = 0;
     let skipTries = 0;
+    // 用 CDP 的 Network 域抓 publish 整包：页面（mtop SDK）可能缓存了原生 fetch 引用，
+    // MAIN world 包一层 window.fetch 不一定拦得住，所以两条路都留，CDP 优先。
+    const netTraces = [];
+    let netAttached = false;
+    let netAttachError = "";
+    let netTotal = 0;
+    const netSeen = [];
+    const onNetEvent = (source, method, params) => {
+      if (source.tabId !== tabId) return;
+      if (method === "Network.requestWillBeSent") {
+        const req = params.request || {};
+        const reqUrl = String(req.url || "");
+        netTotal += 1;
+        if (netSeen.length < 12) netSeen.push(reqUrl.slice(0, 120));
+        if (/gm\.mmstat\.com|\.png|\.jpg|\.jpeg|\.webp|\.css|\.js$/.test(reqUrl)) return;
+        if (!/mtop\.taobao\.seller|h5api\.m\.taobao\.com|seller_rapid|sucai|material|publish|attach|video|sale\.taobao\.com|qn\.taobao\.com|yinhe/i
+          .test(reqUrl)) return;
+        netTraces.push({requestId: params.requestId, method: req.method || "GET",
+          url: reqUrl.slice(0, 3000), postData: String(req.postData || "").slice(0, 9000)});
+      } else if (method === "Network.responseReceived") {
+        const hit = netTraces.find((row) => row.requestId === params.requestId);
+        if (hit) hit.status = (params.response || {}).status;
+      } else if (method === "Network.loadingFailed") {
+        const hit = netTraces.find((row) => row.requestId === params.requestId);
+        if (hit) hit.status = `failed:${params.errorText || ""}`.slice(0, 60);
+      }
+    };
+    const startNetCapture = async () => {
+      // attach 经常被「上一步刚用完调试器、detach 还没落地」挡住 → 重试几次再放弃。
+      for (let attempt = 0; attempt < 5 && !netAttached; attempt += 1) {
+        try {
+          await chrome.debugger.attach({tabId}, "1.3");
+          netAttached = true;
+          chrome.debugger.onEvent.addListener(onNetEvent);
+          await chrome.debugger.sendCommand({tabId}, "Network.enable");
+        } catch (error) {
+          netAttached = false;
+          netAttachError = `第${attempt + 1}次：${String((error && error.message) || error).slice(0, 120)}`;
+          await new Promise((resolve) => setTimeout(resolve, 600));
+        }
+      }
+    };
+    const stopNetCapture = async () => {
+      const out = [];
+      // 过滤器放宽后会抓到很多接口，而真正要看的（itemvideo.save / reference / 视频列表）
+      // 往往排在后面 → 按重要度排序再取前 20 条，并压缩字段避免撑爆回执上限。
+      const rank = (url) => (/itemvideo\.save/i.test(url) ? 0
+        : /material\.reference/i.test(url) ? 1
+          : /video/i.test(url) ? 2 : 3);
+      const ordered = netTraces.slice().sort((left, right) => rank(left.url) - rank(right.url));
+      for (const row of ordered.slice(0, 20)) {
+        let response = "";
+        try {
+          const body = await chrome.debugger.sendCommand({tabId}, "Network.getResponseBody",
+            {requestId: row.requestId});
+          response = String((body && body.body) || "").slice(0, 900);
+        } catch (error) { /* 响应体可能已丢 */ }
+        out.push({method: row.method, url: row.url.slice(0, 800), status: row.status,
+          postData: String(row.postData || "").slice(0, 2500), response});
+      }
+      try { chrome.debugger.onEvent.removeListener(onNetEvent); } catch (error) { /* 忽略 */ }
+      if (netAttached) {
+        try { await chrome.debugger.detach({tabId}); } catch (error) { /* 已断开 */ }
+      }
+      return out;
+    };
+    await startNetCapture();
+    if (payload.manual_capture) {
+      // 人工确认抓包：弹层已开、卡已勾好，等人点一下「确认上传」，这一步能拿到
+      // 真正会落位的请求（自动合成点击发出的是同一接口但平台不认）。
+      progress("等待人工确认", true,
+        "请依次点「确认上传」→「发布」，两步都抓到就结束（最多等 240 秒）");
+      const manualDeadline = Date.now() + 240000;
+      while (Date.now() < manualDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        // 等到「发布」那一下真发出 itemvideo.save 才收工；只看到 reference 不算完。
+        if (netTraces.some((row) => /itemvideo\.save/i.test(String(row.url || "")))) {
+          await new Promise((resolve) => setTimeout(resolve, 4000));
+          break;
+        }
+      }
+      const manualCalls = await stopNetCapture();
+      await reportResult({
+        state: "ok", message: `人工确认抓包：抓到 ${manualCalls.length} 条相关请求`,
+        facts: {product_id: productId, video_path: videoPath, manual_capture: true,
+          publish_calls: manualCalls, slot: slotInfo,
+          seen_urls: netSeen.slice(0, 12),
+          net_diag: {attached: netAttached, error: netAttachError, total_seen: netTotal}},
+      });
+      return;
+    }
+    await installRecorder();
     for (let beat = 0; beat < 14 && !submitDone; beat += 1) {
       const frames = await dumpSubmitTargets();
       submitTrace.push({beat, scenario: scenario.needs_optimize ? "need_optimize" : "direct",
@@ -10630,6 +11896,35 @@ async function runAttachBasicVideo(item, config, payload) {
         : confirmClick.clicked ? `确认上传(${confirmClick.tag})` : "没点到"}"`
       + `｜弹层${submitDone ? "已关" : "还开着"}`.slice(0, 200));
 
+    // 必须在「回查刷新页面」之前抓 publish 整包：一刷新，MAIN world 录制器就被清空。
+    const grabPublishCalls = async () => chrome.scripting.executeScript({
+      target: {tabId, allFrames: true}, world: "MAIN",
+      func: () => (window.__dshRecorder || [])
+        .filter((row) => /publish|material|attach/i.test(String(row.url || "")))
+        .slice(-10)
+        .map((row) => ({kind: row.kind, url: String(row.url || "").slice(0, 300),
+          method: row.method, body: String(row.body || "").slice(0, 4500),
+          resp: String(row.resp || "").slice(0, 1200)})),
+    }).then((rows) => (rows || []).flatMap((row) => row.result || [])).catch(() => []);
+    const publishCallsFromPage = await grabPublishCalls();
+    // CDP 抓包不停在这里：reference 之后可能还有后续调用，延到回查结束再收
+    let publishCallsAfterSubmit = publishCallsFromPage;
+    // 页面点「确认上传」只发 reference（把视频放进草图位），不点「发布」就不落库。
+    // 从 reference 请求里取出 materialId，按协议补一次 itemvideo.save，把草稿提交掉。
+    const protocolMaterialId = materialIdFromCalls(publishCallsAfterSubmit)
+      || materialIdFromCalls(netTraces);
+    let protocolSave = {skipped: true};
+    if (protocolMaterialId) {
+      protocolSave = await saveItemVideosProtocol(productId, protocolMaterialId,
+        payload.video_type || "宝贝讲解", tabId);
+      progress("补发布（协议 save）", Boolean(protocolSave.ok),
+        protocolSave.ok
+          ? `已 save ${protocolSave.merged_count} 条（新增 ${protocolMaterialId}）｜${protocolSave.ret || ""}`
+          : `save 未成功：${protocolSave.why || protocolSave.ret || "未知"}`);
+    } else {
+      progress("补发布（协议 save）", false, "没从 reference 请求里取到 materialId，跳过");
+    }
+
     // 8. 回查：先关弹层 + 刷新页面，再按商品 ID 找回那一行读「视频」格
     const closeDialog = async () => {
       await chrome.scripting.executeScript({
@@ -10654,33 +11949,6 @@ async function runAttachBasicVideo(item, config, payload) {
         },
       }).catch(() => []);
     };
-    /** 只读：按商品 ID 找行 → 读「视频」格里的素材（不点任何东西）。 */
-    const readSlot = async () => {
-      const rows = await chrome.scripting.executeScript({
-        target: {tabId}, args: [productId],
-        func: (pid) => {
-          const textOf = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ").trim();
-          const visible = (node) => Boolean(node && node.getBoundingClientRect().width > 2);
-          const list = [...document.querySelectorAll(".next-table-row, tr")].filter(visible);
-          const head = list.find((row) => /卖点介绍/.test(textOf(row)) && /视频/.test(textOf(row)));
-          if (!head) return {ok: false, why: "表头丢了", need_search: false};
-          const column = [...head.querySelectorAll(".next-table-cell, td, th")]
-            .findIndex((cell) => textOf(cell).startsWith("视频"));
-          const row = list.find((item) => item !== head && textOf(item).includes(pid));
-          if (!row) return {ok: false, why: `表格里没有商品 ${pid}`, need_search: true};
-          const cell = [...row.querySelectorAll(".next-table-cell, td, th")][column];
-          if (!cell) return {ok: false, why: "这一行没有视频格"};
-          const media = [...cell.querySelectorAll("img, video")].filter((node) => {
-            const box = node.getBoundingClientRect();
-            return box.width >= 24 && box.height >= 24;
-          }).map((node) => ({tag: node.tagName.toLowerCase(),
-            src: String(node.getAttribute("src") || "").slice(0, 80)}));
-          return {ok: media.length > 0, media, cell_text: textOf(cell).slice(0, 60),
-            cell_html: String(cell.innerHTML || "").replace(/\s+/g, " ").slice(0, 260)};
-        },
-      }).catch(() => []);
-      return (rows || [])[0]?.result || {ok: false, why: "回查执行失败"};
-    };
     const searchTable = async () => {
       await chrome.scripting.executeScript({
         target: {tabId}, args: [productId],
@@ -10700,11 +11968,11 @@ async function runAttachBasicVideo(item, config, payload) {
       }).catch(() => []);
       await new Promise((resolve) => setTimeout(resolve, 4200));
     };
-    let checked = {ok: false};
-    for (let attempt = 0; attempt < 8 && !checked.ok; attempt += 1) {
+    const expectedCount = previousCount + 1;
+    let checked = {count: null};
+    for (let attempt = 0; attempt < 8 && checked.count !== expectedCount; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 3000 : 5000));
       if (attempt === 1) {
-        // 弹层还开着时素材中心那张表是旧的，先关掉再刷新页面（刷新最稳，SPA 不会自己重排）
         await closeDialog();
         await new Promise((resolve) => setTimeout(resolve, 1200));
         await chrome.tabs.reload(tabId).catch(() => {});
@@ -10712,36 +11980,53 @@ async function runAttachBasicVideo(item, config, payload) {
         await new Promise((resolve) => setTimeout(resolve, 3600));
       }
       checked = await readSlot();
-      if (!checked.ok && checked.need_search) {
+      if (checked.need_search) {
         await searchTable();
         checked = await readSlot();
       }
-      progress("回查商品视频位", checked.ok,
-        `${attempt + 1} 次：${checked.ok ? (checked.cell_text || "有素材") : (checked.why || "格子还是空的")}`.slice(0, 160));
+      progress("回查商品视频位", checked.count === expectedCount,
+        `${attempt + 1} 次：${previousCount} → ${checked.count ?? checked.why ?? "未知"}（预期 ${expectedCount}）`);
     }
-    let verify = checked;
-    if (checked.ok) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      verify = await readSlot();
-    }
-    const checkedFinal = verify.ok ? verify : checked;
-    await report(config, item.rpa_id, {
-      state: checkedFinal.ok ? "ok" : "needs_review",
-      error_type: checkedFinal.ok ? "" : "attach_unverified",
-      message: checkedFinal.ok
-        ? `商品 ${productId} 的主图视频已提交（视频格：${verify.cell_text || "有素材"}）`
-        : `已点确认上传，但视频格回查没读到素材（${verify.why || verify.cell_text || "未知"}）`,
+    // publish 整包优先用「提交后立刻抓」的那份（刷新前的），拿不到再补一次
+    // 先收 CDP 抓包再算 publishCalls（顺序反了会导致抓到的东西永远进不了回执）
+    const netCallsAfterVerify = await stopNetCapture();
+    if (netCallsAfterVerify.length) publishCallsAfterSubmit = netCallsAfterVerify;
+    const publishCalls = publishCallsAfterSubmit.length
+      ? publishCallsAfterSubmit : await grabPublishCalls();
+    const submitted = confirmClick.clicked || skipOptimize.clicked;
+    const verify = {...checked, ok: submitted && checked.count === expectedCount,
+      previous_count: previousCount, expected_count: expectedCount};
+    await reportResult({
+      state: verify.ok ? "ok" : "needs_review",
+      error_type: verify.ok ? "" : "attach_unverified",
+      message: verify.ok
+        ? `商品 ${productId} 的主图视频已挂载（${previousCount} → ${expectedCount}/${MAIN_VIDEO_CAPACITY}）`
+        : `挂载待核对：原有 ${previousCount} 个，回查 ${verify.count ?? "未知"} 个`,
       facts: {product_id: productId, video_path: videoPath, verify: verify, confirm_click: confirmClick,
+        publish_calls: publishCalls,
+        protocol_save: protocolSave,
+        protocol_material_id: protocolMaterialId,
+        net_diag: {attached: netAttached, error: netAttachError, total_seen: netTotal,
+          sample: netSeen.slice(0, 12)},
         after_confirm: afterConfirm, confirm_text: ready.text, upload_count: ready.count,
         skip_optimize: skipOptimize, submit_trace: submitTrace, scenario,
         pick: (cardPick || {}).staged ? {winner: cardPick.staged.winner, attempts: cardPick.staged.attempts} : cardPick,
         slot: slotInfo, steps: stepLog},
     });
   } catch (error) {
-    await report(config, item.rpa_id, {
+    await reportResult({
       state: "failed", error_type: "attach_basic_video_failed",
       message: `主图视频直传失败：${String(error.message || error).slice(0, 160)}`,
     });
+  } finally {
+    // A2：素材中心标签**保留复用**，跑完不关（下一条任务会把它导航回干净页）。
+    // 只在明确标记要关、且不是常驻标签时才关，避免把复用的标签删掉。
+    if (tabId && closeTabAfterRun) {
+      const store = await chrome.storage.local.get(MATERIAL_TAB_KEY).catch(() => ({}));
+      if (Number(store[MATERIAL_TAB_KEY] || 0) !== tabId) {
+        await chrome.tabs.remove(tabId).catch(() => {});
+      }
+    }
   }
 }
 
@@ -12373,13 +13658,14 @@ async function runSubmission(item, config, payload) {
   }
 }
 
-async function pollQueue(force = false) {
+async function pollLane(lane, force = false) {
+  const state = LANES[lane];
+  if (!state) return {busy: false, lane, error: "未知通道"};
   // 看门狗：上一次执行卡住（页面级对话框阻塞、导航打断消息）时不能让 running 一直挂着，
-  // 否则既不再领任务、也不会触发自动重载，只能人工刷新扩展。
-  if (running && runningSince && Date.now() - runningSince > 5 * 60 * 1000) {
-    remember({kind: "error", message: "上一轮执行超时，已强制解锁队列"});
-    running = false;
-    // 顺手把可能残留的页面级对话框关掉，否则下一轮仍会被它阻塞
+  // 否则这条通道既不再领任务、也不会触发自动重载，只能人工刷新扩展。
+  if (state.running && state.since && Date.now() - state.since > 5 * 60 * 1000) {
+    remember({kind: "error", message: `${lane} 通道上一轮执行超时，已强制解锁`});
+    state.running = false;
     chrome.tabs.query({}).then((tabs) => {
       for (const tab of tabs) {
         if (!tab.id || !/guanghe|huodong/.test(String(tab.url || ""))) continue;
@@ -12391,35 +13677,54 @@ async function pollQueue(force = false) {
       }
     }).catch(() => {});
   }
-  if (running) return {busy: true};
-  if (!force && Date.now() - lastPoll < 5000) return {busy: false, skipped: true};
-  running = true;
-  runningSince = Date.now();
-  lastPoll = Date.now();
+  if (state.running) return {busy: true, lane};
+  if (!force && Date.now() - state.lastPoll < 5000) return {busy: false, lane, skipped: true};
+  state.running = true;
+  state.since = Date.now();
+  state.lastPoll = Date.now();
   let claimed = null;
   try {
     const config = await settings();
-    if (!config.autoRun && !force) return {busy: false, disabled: true};
-    const payload = await request(config, `/api/rpa/next?shop_id=${encodeURIComponent(config.shopId)}&client=extension`);
-    if (!payload.item) return {busy: false, item: null};
+    if (!config.autoRun && !force) return {busy: false, lane, disabled: true};
+    const others = otherProducts(lane);
+    const payload = await request(config,
+      `/api/rpa/next?shop_id=${encodeURIComponent(config.shopId)}&client=extension&lane=${lane}`
+      + (others.length ? `&exclude_products=${encodeURIComponent(others.join(","))}` : ""));
+    if (!payload.item) return {busy: false, lane, item: null};
     claimed = payload.item;
-    remember({kind: "claim", message: `领取任务 ${payload.item.payload.product_id || payload.item.task_id}`});
+    IN_FLIGHT_PRODUCTS.set(lane, String(payload.item.payload?.product_id || ""));
+    remember({kind: "claim",
+      message: `[${lane}] 领取任务 ${payload.item.payload.product_id || payload.item.task_id}`});
     await runItem(payload.item);
-    return {busy: false, item: payload.item};
+    return {busy: false, lane, item: payload.item};
   } catch (error) {
-    remember({kind: "error", message: String(error.message)});
+    remember({kind: "error", message: `[${lane}] ${String(error.message)}`});
     // 领了就抛异常的任务不能留在 claimed：直接把异常回传成失败，后台才看得见
     if (claimed?.rpa_id) {
       await report(await settings(), claimed.rpa_id, {
         state: "failed", error_type: "extension_exception",
         message: `执行端异常：${String(error.message || error).slice(0, 300)}`,
+        review_poll_attempt: claimed.payload?.review_poll_attempt,
       }).catch(() => {});
     }
-    return {busy: false, error: String(error.message)};
+    return {busy: false, lane, error: String(error.message)};
   } finally {
-    running = false;
-    runningSince = 0;
+    state.running = false;
+    state.since = 0;
+    IN_FLIGHT_PRODUCTS.delete(lane);
   }
+}
+
+async function pollQueue(force = false) {
+  // 所有通道同时领：谁有任务谁跑，互相不等待（同商品跨通道互斥由 exclude_products 保证）
+  const lanes = Object.keys(LANES);
+  const outcomes = await Promise.allSettled(
+    lanes.map((lane) => pollLane(lane, force)));
+  for (const outcome of outcomes) {
+    if (outcome.status === "fulfilled" && outcome.value?.item) return outcome.value;
+  }
+  const first = outcomes.find((outcome) => outcome.status === "fulfilled");
+  return first ? first.value : {busy: false};
 }
 
 async function collectActiveTab() {

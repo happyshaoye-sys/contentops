@@ -1,0 +1,123 @@
+"""出图 prompt 的组成断言：模特款 / 静物款各自「必须包含哪几块」，少一块就红。
+
+为什么要有它：2026-12-08 那次改 prompt 是整段替换，模特款的 9 条质感词（`Look: …`）就这么没了，
+814 篇受影响、直到 2026-12-15 用户问起才发现。**改 prompt 必须能被机械检查**，不能靠眼睛看。
+
+跑法（普通终端，别加管道）：
+    D:\\python\\python.exe tools\\verify_prompt.py
+"""
+import io
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+
+from contentops import buyershow  # noqa: E402
+
+SCENE = {"en": "Beside a bedroom window under soft overcast daylight, a Chinese woman with "
+               "long hair and an easygoing vibe stretches her arms. A over-the-shoulder "
+               "angle captures the knit sweater she is wearing.",
+         "zh": "窗边，模特伸懒腰，过肩视角。"}
+STYLE_EXTRA = "胶片颗粒感，柔光"
+
+LOOKS = ("手机随手拍，轻微噪点，不是棚拍", "胶片质感，颗粒感明显，轻微漏光",
+         "生活抓拍，抓拍感强，允许轻微手抖", "干净的数码直出，锐度高，色彩克制",
+         "前置摄像头自拍的轻微广角畸变", "旧手机拍的，肤色略暖，暗部有噪点",
+         "长焦压缩感，主体边缘干净", "对焦略浅，前景轻微失焦", "高快门定格，布料褶皱清晰")
+
+# 通用块：两个款式都必须有
+COMMON = [
+    ("场景句原文在里面", SCENE["en"]),
+    ("英文否定句", "Not a studio render, no text overlay, no watermark."),
+    ("中文否定清单（去文字/水印/促销贴纸）", "画面中不要出现任何文字、字母、品牌字样"),
+    # 2026-12-15 加：商品锁定段（颜色/图案位置/版型/细节与参考图一致）
+    ("商品锁定段（中文）", "商品锁定：衣服必须就是参考图里这一件"),
+    ("商品锁定段（英文）", "The garment must be exactly the reference item"),
+]
+# 只有模特款必须有的块（12-08 之后新增的中文摄影说明）
+MODEL_ONLY = [
+    ("参考图只还原商品、不沿用人物/背景/灯光",
+     "参考图只用于还原商品的版型、颜色、面料和工艺，不沿用参考图的人物、背景或灯光"),
+    ("用场景里已有的光源打光", "用场景里已有的光源照亮人物和衣服"),
+    ("避免摄影棚式正面补光", "避免摄影棚式的正面补光"),
+    ("场景：后缀", "\n\n场景："),
+]
+# 只有静物款必须有的块
+PRODUCT_ONLY = [
+    ("静物款说明", "只拍商品本身，不出人，静物摆放"),
+    ("只拍商品本身的英文句", "Realistic casual snapshot of this exact product."),
+]
+
+results = []
+
+
+def check(ok, label, detail=""):
+    results.append((bool(ok), label, detail))
+    print(f"  {'✅' if ok else '❌'} {label}{f'｜{detail}' if detail and not ok else ''}")
+
+
+for style in ("model", "product"):
+    print(f"\n=========== style={style} ===========")
+    prompt = buyershow.build_prompt("bs-verify", "1097022831204", 1, style, SCENE, STYLE_EXTRA)
+    for label, needle in COMMON:
+        check(needle in prompt, label)
+    for label, needle in (MODEL_ONLY if style == "model" else PRODUCT_ONLY):
+        check(needle in prompt, label, f"prompt 里找不到「{needle[:24]}」")
+    # 质感词：两个款式都要有（改动前就是两个款式都有）
+    hit = [look for look in LOOKS if look in prompt]
+    check(len(hit) == 1, "质感词 Look: <9 条之一>（改动前的基线）",
+          "prompt 里一条质感词都没有 —— 这就是 12-08 那次删掉的东西")
+    check("Look: " in prompt, "Look: 前缀存在")
+    # style_extra 必须追加在最后
+    check(prompt.rstrip().endswith(STYLE_EXTRA), "style_extra 追加在结尾")
+    # 不给 style_extra 时不能多出一个空行
+    plain = buyershow.build_prompt("bs-verify", "1097022831204", 1, style, SCENE, "")
+    check(not plain.endswith("\n"), "style_extra 为空时结尾没有多余换行")
+
+print("\n=========== 商品特征写进锁定段 ===========")
+for style in ("model", "product"):
+    locked = buyershow.build_prompt("bs-verify", "1097022831204", 1, style, SCENE, STYLE_EXTRA,
+                                    features_en="waist-defining cut hooded down jacket",
+                                    features_zh="收腰连帽羽绒服")
+    check("（收腰连帽羽绒服）" in locked, f"{style}：中文特征在锁定段里")
+    check("(waist-defining cut hooded down jacket)" in locked, f"{style}：英文特征在锁定段里")
+    check(locked.rstrip().endswith(STYLE_EXTRA), f"{style}：带特征时 style_extra 仍在结尾")
+    check(len(locked) < 2000, f"{style}：总长 < 2000（即梦 CLI 会截断）", f"{len(locked)} 字")
+    if style == "model":
+        check(locked.index("商品锁定") < locked.index("\n\n场景："), "model：锁定段在「场景：」之前")
+
+print("\n=========== 穿搭约束（2026-12-17：毛衣外面被套大衣+围巾、撞色）===========")
+top = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, STYLE_EXTRA,
+                             features_en="blue sweater", features_zh="圆领毛衣",
+                             wardrobe=buyershow.wardrobe_rule("百家好简约圆领毛衣女"))
+check("这件就是最外层" in top and "no coat, jacket" in top, "非外套：要求商品是最外层、不加外套围巾")
+check(top.index("穿搭：") < top.index("\n\n场景："), "穿搭段在「场景：」之前")
+check(top.rstrip().endswith(STYLE_EXTRA), "加了穿搭段 style_extra 仍在结尾")
+check(len(top) < 2000, "加了穿搭段总长 < 2000", f"{len(top)} 字")
+outer = buyershow.wardrobe_rule("复古仿羊羔毛大翻领短外套女")
+check("不要再叠穿另一件外套" in outer, "外套：不许再叠一件外套")
+check(not buyershow.allows_outerwear("百家好简约高领毛衣女装") and buyershow.allows_outerwear("针织开衫"),
+      "外套判定：毛衣不是外套、开衫算外套")
+
+print("\n=========== 空场景 ===========")
+try:
+    buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", {}, "")
+    check(False, "空场景必须抛「场景为空」")
+except RuntimeError as error:
+    check("场景为空" in str(error), "空场景抛「场景为空，无法出图」", str(error))
+
+print("\n=========== 质感词可复现（同一篇重启前后一致）===========")
+first = buyershow.build_prompt("bs-verify|1097022831204", "1097022831204", 1, "product", SCENE, "")
+second = buyershow.build_prompt("bs-verify|1097022831204", "1097022831204", 1, "product", SCENE, "")
+check(first == second, "同参数两次渲染完全一致")
+picked = {look for look in LOOKS if look in first}
+check(len(picked) == 1, "静物款选出且只选出 1 条质感词", str(picked))
+
+failed = [label for ok, label, _ in results if not ok]
+print()
+print(f"结果：{len(results) - len(failed)} 项通过，{len(failed)} 项失败")
+for label in failed:
+    print(f"  ❌ {label}")
+sys.exit(1 if failed else 0)

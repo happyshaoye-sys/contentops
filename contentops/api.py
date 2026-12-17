@@ -14,6 +14,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from flask import Blueprint, Response, abort, jsonify, request, send_file, send_from_directory
@@ -22,7 +23,7 @@ import workflow as flow
 
 from . import buyershow_client
 from . import (auth, bootstrap, buyershow, channels, const, copywriting, db, dedupe, engine, media,
-               specs, submissions, variants)
+               specs, submissions, variants, videos)
 
 LOGGER = logging.getLogger("contentops.api")
 bp = Blueprint("contentops", __name__)
@@ -243,6 +244,346 @@ def _buyershow_today(connection, start, end=None):
             "blocked": int(blocked), "videos": int(videos)}
 
 
+def _buyershow_funnel(connection):
+    """买家秀产出分层：按出口拆开（2026-12-08 运营要求）。
+
+    页面原来的「位置分层产出」只查 `tasks` 表（视频老链路），而买家秀/搜推根本不写
+    `tasks`，所以那块对买家秀永远是 0。这里直接看 `buyershow_posts` 的三个出口。
+
+    注意：光合与搜推**各自独立计数**，同一篇两边都发过会各记一次；
+    「待发布」只算已出图、且两边都没发过的。
+    """
+    total = guanghe = soutui = ready = generating = attention = 0
+    try:
+        rows = connection.execute(
+            "SELECT status, publish, soutui_status, COUNT(*) AS total FROM buyershow_posts"
+            " GROUP BY status, publish, soutui_status").fetchall()
+    except sqlite3.OperationalError:          # 全新安装还没建表
+        rows = []
+    for row in rows:
+        status = str(row["status"] or "")
+        publish = str(row["publish"] or "")
+        soutui_status = str(row["soutui_status"] or "")
+        count = int(row["total"] or 0)
+        total += count
+        if publish == "published":
+            guanghe += count
+        if soutui_status == "published":
+            soutui += count
+        if soutui_status == "slot_full" or status == "failed" or publish == "upload_failed":
+            attention += count
+        elif status == "generated" and publish != "published" and soutui_status != "published":
+            ready += count
+        elif status in ("new", "submitted", "generating"):
+            generating += count
+    return {"total": total, "guanghe": guanghe, "soutui": soutui,
+            "ready": ready, "generating": generating, "attention": attention}
+
+def _content_funnel(connection):
+    """内容产出分层：把「生图中心（图文）」和「视频仓库（视频）」两个源合起来统计。
+
+    这两个源各自独立：
+      图文 → buyershow_posts（publish = 光合，soutui_status = 搜推）
+      视频 → video_targets（target = main / soutui / guanghe）
+    同一篇/同一条视频可能发到多个出口，所以各桶**独立计数**，相加不等于总数。
+    """
+    stats = {"total": 0, "guanghe": 0, "soutui": 0, "video_main": 0,
+             "video_guanghe": 0, "video_soutui": 0,
+             "ready": 0, "generating": 0, "attention": 0}
+
+    # ---- 图文（生图中心 / 买家秀批次）
+    try:
+        posts = connection.execute(
+            "SELECT status, publish, soutui_status, COUNT(*) AS total FROM buyershow_posts"
+            " GROUP BY status, publish, soutui_status").fetchall()
+    except sqlite3.OperationalError:          # 表还没建
+        posts = []
+    for row in posts:
+        status = str(row["status"] or "")
+        publish = str(row["publish"] or "")
+        soutui_status = str(row["soutui_status"] or "")
+        count = int(row["total"] or 0)
+        stats["total"] += count
+        if publish == "published":
+            stats["guanghe"] += count
+        if soutui_status == "published":
+            stats["soutui"] += count
+        if soutui_status == "slot_full" or status == "failed" or publish == "upload_failed":
+            stats["attention"] += count
+        elif status == "generated" and publish != "published" and soutui_status != "published":
+            stats["ready"] += count
+        elif status in ("new", "submitted", "generating"):
+            stats["generating"] += count
+
+    # ---- 视频（视频仓库）
+    try:
+        videos = connection.execute(
+            "SELECT target, status, COUNT(*) AS total FROM video_targets"
+            " GROUP BY target, status").fetchall()
+    except sqlite3.OperationalError:
+        videos = []
+    published_states = ("submitted", "done", "occupied")
+    for row in videos:
+        target = str(row["target"] or "")
+        status = str(row["status"] or "")
+        count = int(row["total"] or 0)
+        if status in published_states:
+            if target == "main":
+                stats["video_main"] += count
+            elif target == "guanghe":
+                stats["video_guanghe"] += count
+            elif target == "soutui":
+                stats["video_soutui"] += count
+        elif status in ("idle", "checked"):
+            stats["ready"] += count
+        elif status in ("queued", "running"):
+            stats["generating"] += count
+        elif status in ("review", "failed"):
+            stats["attention"] += count
+    return stats
+
+def _content_funnel_v2(connection):
+    """内容产出分层（修正版）：图文按篇、视频按条去重。
+
+    修正要点（2026-12-08 运营反馈「532 待发布找不到素材」）：
+      · 视频登记时每条会建 3 个坑位（main/soutui/guanghe），初始都是 idle；
+        旧口径把 idle 当成「待发布」，导致 1 条视频被数 3 次、数字虚高。
+      · 现在视频一律按 video_id 去重：某出口真发成功了才计一条；
+        「一条都没发出去」的视频才计入 video_backlog。
+      · 出图中只算图文（视频坑位的 queued/running 多为历史残留，不统计）。
+    """
+    stats = {"total": 0, "guanghe": 0, "soutui": 0, "video_main": 0,
+             "video_guanghe": 0, "video_soutui": 0,
+             "ready": 0, "generating": 0, "attention": 0, "video_backlog": 0}
+
+    posts_total = 0
+    try:
+        posts = connection.execute(
+            "SELECT status, publish, soutui_status, COUNT(*) AS total FROM buyershow_posts"
+            " GROUP BY status, publish, soutui_status").fetchall()
+    except sqlite3.OperationalError:          # 表还没建
+        posts = []
+    for row in posts:
+        status = str(row["status"] or "")
+        publish = str(row["publish"] or "")
+        soutui_status = str(row["soutui_status"] or "")
+        count = int(row["total"] or 0)
+        posts_total += count
+        if publish == "published":
+            stats["guanghe"] += count
+        if soutui_status == "published":
+            stats["soutui"] += count
+        if soutui_status == "slot_full" or status == "failed" or publish == "upload_failed":
+            stats["attention"] += count
+        elif status == "generated" and publish != "published" and soutui_status != "published":
+            stats["ready"] += count
+        elif status in ("new", "submitted", "generating"):
+            stats["generating"] += count
+
+    # 视频：按 video_id 聚合，一条视频只算一次
+    try:
+        targets = connection.execute(
+            "SELECT video_id, target, status FROM video_targets").fetchall()
+    except sqlite3.OperationalError:
+        targets = []
+    per_video = {}
+    for row in targets:
+        per_video.setdefault(str(row["video_id"] or ""), []).append(
+            (str(row["target"] or ""), str(row["status"] or "")))
+    published_states = ("submitted", "done", "occupied")
+    for items in per_video.values():
+        done_targets = {target for target, status in items if status in published_states}
+        if "main" in done_targets:
+            stats["video_main"] += 1
+        if "guanghe" in done_targets:
+            stats["video_guanghe"] += 1
+        if "soutui" in done_targets:
+            stats["video_soutui"] += 1
+        if any(status in ("review", "failed") for _target, status in items):
+            stats["attention"] += 1
+        elif not done_targets:
+            stats["video_backlog"] += 1
+    stats["total"] = posts_total + len(per_video)
+    return stats
+
+
+
+
+def _content_funnel_v3(connection):
+    """内容产出分层（第三版，2026-12-08 按体检结果改口径）。
+
+    体检发现（tools/publish_stats.py 实测）：
+      · publishes 台账只有 7 行、最后一次 11-26 → 早已不写，不能用
+      · buyershow_posts.publish='published' 只有 57，而 rpa_queue 里
+        content_publish done 有 228 → 这一列回写不全
+      · 所以「发了多少」一律以 **rpa_queue 的 done 记录**为准（执行端真实干过什么）
+      · 视频坑位大量卡在 queued / idle，单独作为「视频排队中」「视频未发布」暴露
+    """
+    def queue_done(action):
+        try:
+            return int(connection.execute(
+                "SELECT COUNT(*) FROM rpa_queue WHERE action=? AND status='done'",
+                (action,)).fetchone()[0])
+        except sqlite3.OperationalError:
+            return 0
+
+    def queue_failed(action):
+        try:
+            return int(connection.execute(
+                "SELECT COUNT(*) FROM rpa_queue WHERE action=? AND status='failed'",
+                (action,)).fetchone()[0])
+        except sqlite3.OperationalError:
+            return 0
+
+    stats = {
+        "guanghe": queue_done("content_publish"),          # 光合（图文+视频）累计成功
+        "soutui": queue_done("soutui_image"),              # 搜推图文
+        "video_main": queue_done("attach_basic_video"),     # 主图视频位
+        "video_soutui": queue_done("soutui_video"),         # 搜推视频
+        "video_guanghe": 0,                                 # 已并入 guanghe，仅占位
+        "attention": (queue_failed("content_publish") + queue_failed("soutui_image")
+                      + queue_failed("soutui_video") + queue_failed("attach_basic_video")),
+        "ready": 0, "generating": 0, "video_backlog": 0, "video_queued": 0, "total": 0,
+    }
+
+    # 图文待发布：已出图、且两侧都没回写成 published（注意：回写不全，只能作参考）
+    try:
+        stats["ready"] = int(connection.execute(
+            "SELECT COUNT(*) FROM buyershow_posts WHERE status='generated'"
+            " AND COALESCE(publish,'')<>'published'"
+            " AND COALESCE(soutui_status,'')<>'published'").fetchone()[0])
+        stats["total"] += int(connection.execute(
+            "SELECT COUNT(*) FROM buyershow_posts").fetchone()[0])
+    except sqlite3.OperationalError:
+        pass
+
+    # 视频：按 video_id 去重
+    try:
+        targets = connection.execute("SELECT video_id, status FROM video_targets").fetchall()
+    except sqlite3.OperationalError:
+        targets = []
+    per_video = {}
+    for row in targets:
+        per_video.setdefault(str(row["video_id"] or ""), []).append(str(row["status"] or ""))
+    published_states = ("submitted", "done", "occupied")
+    for states in per_video.values():
+        if any(state in published_states for state in states):
+            continue
+        if any(state in ("queued", "running") for state in states):
+            stats["video_queued"] += 1
+        else:
+            stats["video_backlog"] += 1
+    stats["total"] += len(per_video)
+
+    # 需人工：执行失败 + 搜推坑位已满（篇）
+    try:
+        stats["attention"] += int(connection.execute(
+            "SELECT COUNT(*) FROM buyershow_posts WHERE soutui_status='slot_full'").fetchone()[0])
+    except sqlite3.OperationalError:
+        pass
+    return stats
+
+
+@bp.post("/api/videos/sync-guanghe")
+def videos_sync_guanghe_start():
+    """把待确认的「光合视频」作品 ID 交给执行端回采（异步，立刻返回 rpa_id）。"""
+    payload = json_payload() or {}
+    shop = str(payload.get("shop") or "")
+    raw_ids = payload.get("video_ids")
+    video_ids = [str(item) for item in raw_ids] if isinstance(raw_ids, list) else []
+    if not video_ids:
+        return jsonify(ok=False, error="先勾选要回采的视频"), 400
+    with db.connect() as connection:
+        try:
+            result = videos.guanghe_sync_enqueue(connection, shop, video_ids)
+        except Exception as error:  # noqa: BLE001
+            return jsonify(ok=False, error=f"排队失败：{str(error)[:160]}"), 500
+    if not result.get("rpa_id"):
+        return jsonify(ok=True, queued=False, message="没有待回采的光合视频（都没作品 ID 或都已确认）")
+    engine.wake()
+    return jsonify(ok=True, queued=True, **result,
+                   message=f"已排队回采 {result['works']} 个作品")
+
+
+@bp.get("/api/videos/sync-guanghe/state")
+def videos_sync_guanghe_state():
+    """查回采进度；执行端完成时顺便把结果写回 video_targets。"""
+    rpa_id = str(request.args.get("rpa_id") or "").strip()
+    if not rpa_id:
+        return jsonify(ok=False, error="缺少 rpa_id"), 400
+    raw_ids = str(request.args.get("video_ids") or "")
+    video_ids = [item for item in (part.strip() for part in raw_ids.split(",")) if item]
+    with db.connect() as connection:
+        try:
+            state = videos.guanghe_sync_state(connection, rpa_id, video_ids)
+        except Exception as error:  # noqa: BLE001
+            return jsonify(ok=False, error=f"回采失败：{str(error)[:160]}"), 500
+    return jsonify(ok=True, **state)
+
+
+_FUNNEL_POST_SQL = {
+    "guanghe": "publish='published'",
+    "soutui": "soutui_status='published'",
+    "ready": ("status='generated' AND COALESCE(publish,'')<>'published'"
+              " AND COALESCE(soutui_status,'')<>'published'"),
+    "generating": "status IN ('new','submitted','generating')",
+    "attention": ("soutui_status='slot_full' OR status='failed' OR publish='upload_failed'"),
+}
+
+
+@bp.get("/api/funnel/detail")
+def funnel_detail():
+    """内容产出分层 → 明细。给总览看板上每个数字提供「能点进去看到具体记录」的出口。
+
+    用法：/api/funnel/detail?bucket=ready&limit=200
+    bucket：guanghe / soutui / ready / generating / attention / video / video_main /
+            video_soutui / video_guanghe / video_backlog
+    """
+    bucket = str(request.args.get("bucket") or "ready").strip()
+    try:
+        limit = max(1, min(int(request.args.get("limit") or 300), 2000))
+    except (TypeError, ValueError):
+        limit = 300
+    with db.connect() as connection:
+        if bucket in _FUNNEL_POST_SQL:
+            condition = _FUNNEL_POST_SQL[bucket]
+            records = rows(connection.execute(
+                "SELECT run_id, product_id, idx, status, publish, soutui_status,"
+                f" error, updated_at FROM buyershow_posts WHERE {condition}"
+                " ORDER BY updated_at DESC LIMIT ?", (limit,)))
+            total = connection.execute(
+                f"SELECT COUNT(*) FROM buyershow_posts WHERE {condition}").fetchone()[0]
+            return jsonify(ok=True, bucket=bucket, kind="post", total=int(total),
+                           count=len(records), rows=records)
+
+        if bucket in ("video", "video_main", "video_soutui", "video_guanghe", "video_backlog"):
+            published_states = "('submitted','done','occupied')"
+            if bucket == "video_backlog":
+                sql = ("SELECT a.video_id, a.product_id, a.path, a.created_at FROM video_assets a"
+                       " WHERE NOT EXISTS (SELECT 1 FROM video_targets t WHERE t.video_id=a.video_id"
+                       f" AND t.status IN {published_states})"
+                       " ORDER BY a.created_at DESC LIMIT ?")
+            elif bucket == "video":
+                sql = ("SELECT DISTINCT a.video_id, a.product_id, a.path, a.created_at"
+                       " FROM video_assets a JOIN video_targets t ON t.video_id=a.video_id"
+                       f" WHERE t.status IN {published_states}"
+                       " ORDER BY a.created_at DESC LIMIT ?")
+            else:
+                target = bucket.split("_", 1)[1]
+                sql = ("SELECT DISTINCT a.video_id, a.product_id, a.path, a.created_at"
+                       " FROM video_assets a JOIN video_targets t ON t.video_id=a.video_id"
+                       f" WHERE t.target='{target}' AND t.status IN {published_states}"
+                       " ORDER BY a.created_at DESC LIMIT ?")
+            records = rows(connection.execute(sql, (limit,)))
+            return jsonify(ok=True, bucket=bucket, kind="video", total=len(records),
+                           count=len(records), rows=records)
+
+        return jsonify(ok=False, error="未知 bucket",
+                       buckets=sorted(_FUNNEL_POST_SQL) + ["video", "video_main",
+                                                           "video_soutui", "video_guanghe",
+                                                           "video_backlog"]), 400
+
+
 @bp.get("/api/overview")
 def overview():
     today, since = db.today(), day_starts()
@@ -269,6 +610,7 @@ def overview():
             "SELECT check_result, COUNT(*) AS total FROM checks WHERE created_at>=? GROUP BY check_result", (since,)))
         # 买家秀/搜推不走 tasks，单独汇总再并进去（否则看板永远是 0）
         buyershow_counts = _buyershow_counts(connection)
+        buyershow_funnel = _content_funnel_v2(connection)
         task_attention = sum(counts.get(code, 0) for code in
                              ("failed", "needs_attention", "circuit_open", "unknown"))
         for state_key, state_total in buyershow_counts.items():
@@ -371,6 +713,7 @@ def overview():
             "rpa_online": engine.rpa_online(),
         },
         positions=position_rows,
+        buyershow_funnel=buyershow_funnel,
         queue=queue,
         channels=channels_view,
         alerts=alerts,
@@ -768,7 +1111,9 @@ def content_attach_video():
                 search_key=str(payload.get("search_key") or ""),
                 pick_any=bool(payload.get("pick_any")),
                 force=bool(payload.get("force")),
-                inspect_only=bool(payload.get("inspect_only")))
+                inspect_only=bool(payload.get("inspect_only")),
+                manual_capture=bool(payload.get("manual_capture")),
+                protocol_direct=bool(payload.get("protocol_direct")))
             message = f"已排队主图视频直传：商品 {product_id} ← {os.path.basename(video_path)}"
     engine.wake()
     return jsonify(ok=True, rpa_id=rpa_id, message=message)
@@ -1009,9 +1354,72 @@ def videos_list():
          "supported": videos_module.TARGET_SUPPORTED[key]} for key in videos_module.TARGETS])
 
 
+@bp.post("/api/videos/local/match")
+def videos_local_match():
+    """按文件名里的**款号**匹配商品 ID（读 style_mappings）。
+
+    body: {names: ["B1476F58242FlowAI12月10日.mp4", ...]}
+    返回: {results: [{name, style_code, product_ids: [...]}]}
+
+    ⚠️ 一个款号可能对多个商品（库里 304 个款号里 28 个是一对多）——
+    这里只把候选全给出去，**唯一命中才由前端自动填**，多候选交给人工挑。
+    """
+    payload = json_payload()
+    names = [str(item or "") for item in (payload.get("names") or [])][:500]
+    if not names:
+        return jsonify(error="names 至少要给一个文件名。"), 400
+
+    with db.connect() as connection:
+        rows = connection.execute(
+            "SELECT product_id, style_code FROM style_mappings").fetchall()
+
+    by_code = {}
+    for row in rows:
+        code = str(row["style_code"] or "").strip().upper()
+        product_id = str(row["product_id"] or "").strip()
+        if code and product_id:
+            by_code.setdefault(code, set()).add(product_id)
+    # 长款号优先，避免 "B1476F5824" 抢了 "B1476F58242" 的命中
+    codes = sorted(by_code, key=len, reverse=True)
+
+    results = []
+    for name in names:
+        stem = str(name or "").upper()
+        # 去掉扩展名，再按包含关系找款号（文件名形如 <款号>FlowAI12月4日.mp4）
+        for suffix in (".MP4", ".MOV", ".WEBM", ".MKV", ".AVI", ".M4V"):
+            if stem.endswith(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        hit = next((code for code in codes if code in stem), "")
+        results.append({"name": name, "style_code": hit,
+                        "product_ids": sorted(by_code.get(hit, []))})
+    engine.wake()
+    return jsonify(ok=True, results=results)
+
+
+@bp.post("/api/videos/local/import")
+def videos_local_import():
+    """把本地一批视频登记进视频仓库。body: {items:[{path, product_id?}], shop?, title?, caption?}
+
+    product_id 由前端从文件名解析（解析不到必须手填）；没有商品 ID 的会被跳过并给出原因。
+    """
+    from . import videos as videos_module
+
+    payload = json_payload()
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        return jsonify(error="items 至少要有一条 {path, product_id}。"), 400
+    with db.connect() as connection:
+        result = videos_module.import_local(
+            connection, items, shop_id=str(payload.get("shop") or ""),
+            default_title=str(payload.get("title") or ""),
+            default_caption=str(payload.get("caption") or ""))
+    return jsonify(ok=True, **result)
+
+
 @bp.post("/api/videos/publish")
 def videos_publish():
-    """一键发布：body = {video_id, targets: ["main","guanghe"], link_product_id, dry_run}"""
+    """一键发布：body = {video_id, targets: ["main","soutui","guanghe"], link_product_id, dry_run}"""
     from . import videos as videos_module
     payload = json_payload()
     video_id = str(payload.get("video_id") or "")
@@ -1028,6 +1436,154 @@ def videos_publish():
             return jsonify(error=str(error)), 400
     engine.wake()
     return jsonify(ok=True, **result)
+
+
+# --------------------------------------------------------------- 生图实验台（新「买家秀」）
+@bp.get("/api/image-lab/refs")
+def image_lab_refs():
+    """这个商品有哪些主图可以当参考图，以及「白底/平铺/正面全身」的推荐排序。"""
+    from . import image_clean
+    from . import image_lab
+    product_id = request.args.get("product_id", "").strip()
+    shop = request.args.get("shop", "")
+    if not product_id.isdigit():
+        return jsonify(error="product_id 必须是数字商品 ID。"), 400
+    refs = image_lab.refs_for_product(product_id, shop)
+    for row in refs:
+        row["thumb"] = ("/api/materials/local/thumb?path=" + quote(row["path"])
+                        if row.get("path") else "")
+        row["full"] = ("/api/materials/local/file?path=" + quote(row["path"])
+                       if row.get("path") else "")
+    ranked = image_clean.rank_references([row["path"] for row in refs if row.get("path")])
+    by_path = {str(item["path"]): item for item in ranked}
+    # 推荐 = 评分最高且可用的那张（不是「第一张能用的」：白底图经常排在最后）
+    usable = [item for item in ranked if (item.get("score") or -1) > 0]
+    suggested = str(usable[0]["path"]) if usable else ""
+    for row in refs:
+        info = by_path.get(str(row.get("path") or "")) or {}
+        row["score"] = info.get("score")
+        row["why"] = info.get("why")
+        row["usable"] = bool((info.get("score") or -1) > 0)
+        row["suggested"] = bool(suggested and str(row.get("path") or "") == suggested)
+    return jsonify(ok=True, product_id=product_id, refs=refs, suggested=suggested,
+                   face_modes=[{"code": code, "label": image_lab.FACE_MODE_LABEL[code]}
+                               for code in image_lab.FACE_MODES],
+                   strategies=[{"code": code, "label": image_lab.STRATEGY_LABEL[code]}
+                               for code in image_lab.STRATEGIES])
+
+
+@bp.post("/api/image-lab/start")
+def image_lab_start():
+    """开一组（或一批）买家秀出图。
+
+    body: {product_ids:["id", ...] 或 product_id:"id1 id2 id3", strategies, count, refs,
+           title, face_mode, dry_run, auto_collect, collect_wait}
+    一个商品 × 一个策略 = 一条 run；多个商品可以用空格/逗号/换行一次粘贴。
+    auto_collect（默认开）：缺主图的商品先自动派一条采集任务再开跑。
+    """
+    from . import image_lab
+    payload = json_payload()
+    with db.connect() as connection:
+        try:
+            result = image_lab.start(
+                connection,
+                shop_id=str(payload.get("shop") or const.DEFAULT_SHOP),
+                product_id=str(payload.get("product_id") or "").strip(),
+                product_ids=payload.get("product_ids"),
+                strategies=payload.get("strategies") or ["face"],
+                count=int(payload.get("count") or 1),
+                refs=payload.get("refs") or {},
+                title=str(payload.get("title") or ""),
+                face_mode=str(payload.get("face_mode") or "face"),
+                dry_run=bool(payload.get("dry_run")),
+                auto_collect=bool(payload.get("auto_collect", True)),
+                collect_wait=float(payload.get("collect_wait") or 0))
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    return jsonify(ok=True, **result)
+
+
+@bp.post("/api/image-lab/collect")
+def image_lab_collect():
+    """给买家秀补主图：按商品 ID 派扩展采集任务（h5api，不开标签页），可等待落图。
+
+    body: {product_ids 或 product_id, shop, wait}  wait=0 表示只排队不等待。
+    """
+    from . import image_lab
+    payload = json_payload()
+    shop = str(payload.get("shop") or const.DEFAULT_SHOP)
+    targets = image_lab.parse_product_ids(payload.get("product_ids") or payload.get("product_id") or "")
+    if not targets:
+        return jsonify(error="没有可用的商品 ID。"), 400
+    wait = float(payload.get("wait") or 0)
+    with db.connect() as connection:
+        ready = image_lab._auto_collect_missing(connection, targets, shop, {}, wait)
+    return jsonify(ok=True, shop=shop, items=[
+        {"product_id": product, "state": ready.get(product, 'pending'),
+         "refs": len(image_lab._usable_refs(product, shop))}
+        for product in targets])
+
+
+@bp.get("/api/image-lab/runs")
+def image_lab_runs():
+    from . import image_lab
+    limit = int(request.args.get("limit") or 20)
+    with db.connect() as connection:
+        runs = image_lab.list_runs(connection, limit=limit)
+    return jsonify(ok=True, runs=runs, canvas=image_lab.canvas_info())
+
+
+@bp.get("/api/image-lab/run/<run_id>")
+def image_lab_run(run_id):
+    from . import image_lab
+    with db.connect() as connection:
+        run = image_lab.get_run(connection, run_id)
+    if run is None:
+        return jsonify(error="没有这条实验记录。"), 404
+    return jsonify(ok=True, run=run)
+
+
+@bp.post("/api/image-lab/stop")
+def image_lab_stop():
+    from . import image_lab
+    payload = json_payload()
+    run_id = str(payload.get("run_id") or "")
+    if not run_id:
+        return jsonify(error="需要 run_id。"), 400
+    with db.connect() as connection:
+        result = image_lab.stop_run(connection, run_id)
+    return jsonify(ok=True, **result)
+
+
+@bp.get("/api/image-lab/zip/<run_id>")
+def image_lab_zip(run_id):
+    """把一条实验记录的图打成 zip 下载（含两步走的中间产物）。"""
+    from . import image_lab
+    with db.connect() as connection:
+        run = image_lab.get_run(connection, str(run_id))
+    if run is None:
+        return jsonify(error="没有这条实验记录。"), 404
+    files, names = [], []
+    for index, item in enumerate(run.get("images") or [], 1):
+        path = Path(str(item.get("path") or ""))
+        if path.is_file():
+            files.append(path)
+            names.append(f"{run['strategy']}-p{index}-{path.name}")
+    for post in run.get("posts") or []:
+        raw = str(post.get("intermediate") or "")
+        if raw and Path(raw).is_file():
+            files.append(Path(raw))
+            names.append(f"{run['strategy']}-p{post.get('idx')}-去人留衣.jpg")
+    if not files:
+        return jsonify(error="这条记录还没有可下载的图。"), 400
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as bundle:
+        for path, name in zip(files, names):
+            bundle.write(path, arcname=name)
+    buffer.seek(0)
+    filename = f"{run['strategy']}-{run.get('product_id') or 'product'}-{run['run_id'][-6:]}.zip"
+    return send_file(buffer, mimetype="application/zip", as_attachment=True,
+                     download_name=filename)
 
 
 @bp.post("/api/buyershow/soutui-video")
@@ -1057,6 +1613,10 @@ def buyershow_soutui_video():
             caption = caption or str(row["body"] or "")[:1000]
     shop = payload.get("shop") or const.DEFAULT_SHOP
     with db.connect() as connection:
+        blocked = engine.copy_block(connection, shop, product_id, title, caption) \
+            if payload.get("confirm") else ""
+        if blocked:
+            return jsonify(error=blocked), 409
         rpa_id = engine.enqueue_soutui_video(connection, shop, product_id, str(target),
                                             title=title, caption=caption,
                                             confirm=bool(payload.get("confirm")))
@@ -1221,6 +1781,10 @@ def buyershow_soutui_image():
                                                     dry_run=dry_run,
                                                     picks=picks,
                                                     link_product_id=link_product_id)
+        if rpa_id and not dry_run:
+            # 人工点的发布：自动处理的计数从头算（之前停在「需人工」的篇，人工重发后还能再自动处理）
+            connection.execute("UPDATE buyershow_posts SET auto_fix='' WHERE run_id=? AND product_id=? AND idx=?",
+                               (run_id, product_id, idx))
     if not rpa_id:
         return jsonify(error=error or "排队失败"), 400
     engine.wake()
@@ -1242,7 +1806,7 @@ def buyershow_todo():
 def buyershow_retry():
     """把「没有主图」拦下来的篇救回来。
 
-    body: {run_id, products?: [商品ID...], collect?: true}
+    body: {run_id, products?: [商品ID...], idx?: 篇序号, collect?: true}
     collect=true 会先按商品派「采集商品素材」任务（扩展开商品页采主图），采完再点一次本接口即可。
     """
     payload = json_payload()
@@ -1252,6 +1816,9 @@ def buyershow_retry():
     products = payload.get("products")
     if products is not None and not isinstance(products, (list, tuple)):
         return jsonify(error="products 必须是商品ID数组。"), 400
+    idx = payload.get("idx")
+    if idx is not None and (type(idx) is not int or idx < 1 or not products or len(products) != 1):
+        return jsonify(error="重排单篇需要一个商品 ID 和有效的篇序号。"), 400
     queued = []
     skipped_collect = []
     with db.connect() as connection:
@@ -1294,7 +1861,7 @@ def buyershow_retry():
                 else:
                     queued.append({"product_id": product_id, "error": error})
         try:
-            result = buyershow.retry_missing(connection, run_id, picks_products=products)
+            result = buyershow.retry_missing(connection, run_id, picks_products=products, idx=idx)
         except ValueError as error:
             return jsonify(error=str(error)), 400
     engine.wake()
@@ -1323,10 +1890,7 @@ def buyershow_stop():
 
 @bp.post("/api/buyershow/regenerate")
 def buyershow_regenerate():
-    """单篇重出：成品带促销贴图/跑偏时用，会用（新的）干净主图重新生成一次。
-
-    body: {run_id, product_id, idx}
-    """
+    """原篇重出。replace_indices 表示需要替换的图位，从 0 开始。"""
     payload = json_payload()
     run_id = str(payload.get("run_id") or "")
     product_id = str(payload.get("product_id") or "")
@@ -1338,11 +1902,12 @@ def buyershow_regenerate():
         return jsonify(error="需要 run_id / product_id / idx。"), 400
     with db.connect() as connection:
         try:
-            result = buyershow.regenerate_post(connection, run_id, product_id, idx)
+            result = buyershow.regenerate_post(connection, run_id, product_id, idx,
+                                                payload.get("replace_indices"), payload.get("image_revision"))
         except ValueError as error:
             return jsonify(error=str(error)), 400
     engine.wake()
-    return jsonify(ok=True, **result, message=f"第 {idx} 篇已打回重出")
+    return jsonify(ok=True, **result, message=f"第 {idx} 篇已排队重出 {result['count']} 张")
 
 
 @bp.post("/api/buyershow/resume")
@@ -1368,7 +1933,7 @@ def buyershow_resume():
 def rpa_cancel():
     """撤掉队列里还没被扩展领走的任务。
 
-    body: {rpa_id} 撤一条；或 {action?, shop_id?, run_id?} 批量撤 queued 的（都为空=撤全部 queued）。
+    body: {rpa_id} 撤一条；或 {action?, shop_id?, run_id?} 批量撤排队和等待审核回查的任务。
     已经 claimed（扩展正在跑）的撤不掉，只能等它自己结束或超时回队后再撤。
     """
     payload = json_payload()
@@ -1380,11 +1945,11 @@ def rpa_cancel():
         if rpa_id:
             changed = connection.execute(
                 "UPDATE rpa_queue SET status='cancelled', result=?, updated_at=?"
-                " WHERE rpa_id=? AND status='queued'",
+                " WHERE rpa_id=? AND status IN ('queued','waiting_review')",
                 (json.dumps({"cancelled": "人工撤销"}, ensure_ascii=False), db.now(), rpa_id)).rowcount
             return jsonify(ok=True, cancelled=changed,
                            message="已撤销" if changed else "任务不存在或已被扩展领走")
-        sql = "SELECT rpa_id, payload FROM rpa_queue WHERE status='queued'"
+        sql = "SELECT rpa_id, payload FROM rpa_queue WHERE status IN ('queued','waiting_review')"
         args = []
         if action:
             sql += " AND action=?"
@@ -1403,12 +1968,12 @@ def rpa_cancel():
                     continue
             cancelled += connection.execute(
                 "UPDATE rpa_queue SET status='cancelled', result=?, updated_at=?"
-                " WHERE rpa_id=? AND status='queued'",
+                " WHERE rpa_id=? AND status IN ('queued','waiting_review')",
                 (json.dumps({"cancelled": "人工撤销"}, ensure_ascii=False), db.now(),
                  row["rpa_id"])).rowcount
         if cancelled:
             db.log(connection, shop or const.DEFAULT_SHOP, "local", "队列 · 人工撤销任务", "已撤销",
-                   detail=f"撤销 {cancelled} 条 queued"
+                   detail=f"撤销 {cancelled} 条待执行任务"
                           + (f"｜action={action}" if action else "")
                           + (f"｜批次 {run_id}" if run_id else ""))
     engine.wake()
@@ -1451,6 +2016,50 @@ def buyershow_mark():
             return jsonify(error=str(error)), 400
     engine.wake()
     return jsonify(**result)
+
+
+@bp.get("/api/buyershow/find")
+def buyershow_find():
+    """跨批次找篇：?kind=soutui_failed|quality|manual|auto|slot_full|gen_failed|unsent|copy&q=商品ID&days=7"""
+    try:
+        days = int(request.args.get("days") or 0)
+        limit = int(request.args.get("limit") or 300)
+    except (TypeError, ValueError):
+        days, limit = 0, 300
+    with db.connect() as connection:
+        data = buyershow.find_posts(connection, str(request.args.get("kind") or "soutui_failed"),
+                                    str(request.args.get("q") or ""), days, limit)
+    return jsonify(ok=True, **data)
+
+
+@bp.post("/api/buyershow/rewrite-copy")
+def buyershow_rewrite_copy():
+    """按商品标题重写文案（面料只用商品标题里的词）。
+
+    body: {run_id, product_id?, idx?, all?}；默认只改面料检查不过的篇，all=true 连没问题的也重写。
+    已发布的篇不动。
+    """
+    payload = json_payload()
+    run_id = str(payload.get("run_id") or "")
+    if not run_id:
+        return jsonify(error="需要 run_id。"), 400
+    product_id = str(payload.get("product_id") or "")
+    idx = payload.get("idx")
+    try:
+        idx = int(idx) if idx not in (None, "") else None
+    except (TypeError, ValueError):
+        return jsonify(error="idx 不是数字。"), 400
+    with db.connect() as connection:
+        try:
+            result = buyershow.rewrite_copy(connection, run_id, product_id, idx,
+                                            only_issues=not bool(payload.get("all")))
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    message = f"已重写 {result['rewritten']} 篇"
+    if result["skipped"]:
+        message += f"，跳过 {len(result['skipped'])} 篇：" + "；".join(
+            f"{item['product_id']} 第 {item['idx']} 篇 {item['reason']}" for item in result["skipped"][:3])
+    return jsonify(ok=True, message=message, **result)
 
 
 @bp.post("/api/buyershow/review")
@@ -1739,6 +2348,80 @@ def materials_raw():
     return response
 
 
+@bp.post("/api/materials/local/scan")
+def materials_local_scan():
+    """扫描本地文件夹里的图片/视频（只读）。body: {path, recursive?, limit?, kind?}"""
+    payload = json_payload()
+    from . import localfiles
+
+    try:
+        result = localfiles.scan(payload.get("path") or "",
+                                 recursive=bool(payload.get("recursive")),
+                                 limit=int(payload.get("limit") or localfiles.MAX_FILES),
+                                 kind=str(payload.get("kind") or ""))
+    except (TypeError, ValueError) as error:
+        return jsonify(error=str(error)), 400
+    return jsonify(ok=True, **result)
+
+
+@bp.get("/api/materials/local/thumb")
+def materials_local_thumb():
+    """本地素材缩略图（图片缩放 / 视频抽首帧），带缓存。"""
+    from . import localfiles
+
+    try:
+        target = localfiles.thumbnail(request.args.get("path") or "")
+    except localfiles.ScanError as error:
+        return jsonify(error=str(error)), 400
+    response = Response(target.read_bytes(), mimetype="image/jpeg")
+    response.headers["Cache-Control"] = "private, max-age=600"
+    return response
+
+
+@bp.get("/api/materials/local/file")
+def materials_local_file():
+    """本地素材原图/原视频（点缩略图预览用，支持 Range）。"""
+    from . import localfiles
+
+    try:
+        target = localfiles.preview(request.args.get("path") or "")
+    except localfiles.ScanError as error:
+        return jsonify(error=str(error)), 400
+    suffix = target.suffix.lower()
+    types = {".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+             ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".m4v": "video/mp4",
+             ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+             ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp"}
+    mimetype = types.get(suffix, "application/octet-stream")
+    if suffix in (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"):
+        return _range_file_response(target, mimetype)
+    response = Response(target.read_bytes(), mimetype=mimetype)
+    response.headers["Cache-Control"] = "private, max-age=600"
+    return response
+
+
+def _range_file_response(target, mimetype, chunk_size=1024 * 256):
+    """视频按 Range 返回，浏览器 <video> 才能拖进度。"""
+    total = target.stat().st_size
+    start, end = 0, total - 1
+    header = request.headers.get("Range") or ""
+    match = re.match(r"bytes=(\d*)-(\d*)", header)
+    if match:
+        if match.group(1):
+            start = int(match.group(1))
+        if match.group(2):
+            end = min(int(match.group(2)), total - 1)
+    length = max(0, end - start + 1)
+    with target.open("rb") as handle:
+        handle.seek(start)
+        chunk = handle.read(length)
+    response = Response(chunk, status=206 if header else 200, mimetype=mimetype)
+    response.headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+    response.headers["Accept-Ranges"] = "bytes"
+    response.headers["Content-Length"] = str(len(chunk))
+    return response
+
+
 @bp.get("/api/materials")
 def materials_view():
     with db.connect() as connection:
@@ -1755,21 +2438,42 @@ def materials_view():
         coverage = rows(connection.execute(
             """SELECT shop_id, COUNT(*) AS products FROM style_mappings GROUP BY shop_id"""))
         browser = []
+        browser_main = browser_detail = 0
+        latest_capture = ""
         folder = db.DATA / "browser-materials"
         if folder.is_dir():
-            for path in sorted(folder.glob("*/*/manifest.json"))[:80]:
+            for path in sorted(folder.glob("*/*/manifest.json"))[:200]:
                 try:
                     saved = json.loads(path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     continue
+                assets = saved.get("assets") or []
+                mains = [a for a in assets if a.get("asset_type") == "商品主图"]
+                details = [a for a in assets if a.get("asset_type") == "商品详情图"]
+                browser_main += len(mains)
+                browser_detail += len(details)
+                captured = str(saved.get("captured_at") or "")
+                latest_capture = max(latest_capture, captured)
                 browser.append({
                     "shop_id": saved.get("shop_id", ""), "product_id": saved.get("product_id", ""),
-                    "title": saved.get("title", ""), "captured_at": saved.get("captured_at", ""),
-                    "count": len(saved.get("assets", [])),
+                    "title": saved.get("title", ""), "captured_at": captured,
+                    "count": len(assets), "main": len(mains), "detail": len(details),
                 })
+        # L1/L2 属于淘宝开放平台接口，没有授权就是 0 条；别再显示成"占比 0%"让人以为素材都没归集
+        try:
+            official_ready = bool(all(flow.shop_credentials(const.DEFAULT_SHOP)))
+        except Exception:  # noqa: BLE001
+            official_ready = False
         shophosts = rows(connection.execute("SELECT shop_id, label FROM shops ORDER BY created_at"))
     return jsonify(assets=assets, levels=levels, missing=missing, coverage=coverage,
                    browser=browser, shops=shophosts,
+                   browser_summary={
+                       "products": len(browser),
+                       "main_images": browser_main,
+                       "detail_images": browser_detail,
+                       "latest_capture": latest_capture,
+                   },
+                   official_ready=official_ready,
                    source_levels=[{"code": code, "label": label} for code, label in const.SOURCE_LEVELS])
 
 
@@ -2326,7 +3030,8 @@ BOARD_LABELS = {
                 "review": "审核待查", "failed": "审核不通过"},
     "soutui": {"publishing": "排队发布", "submitted": "已发布", "needs_attention": "坑位已满",
                "review": "待自检", "failed": "发布失败"},
-    "main_video": {"publishing": "排队中", "submitted": "已挂载",
+    "main_video": {"publishing": "排队中", "submitted": "已挂载", "review": "等待千牛审核",
+                   "needs_attention": "待补挂",
                    "failed": "挂载失败", "cancelled": "已取消"},
     "opportunity": {"ready": "待提报", "publishing": "提报中", "submitted": "已提报",
                     "needs_attention": "需人工核对", "failed": "提报失败"},
@@ -2409,14 +3114,18 @@ def board_counts(connection, code, since):
             " AND soutui_at IS NOT NULL AND soutui_at>=?", (since,)).fetchone()[0]
     elif code == "main_video":
         action_map = {"done": "submitted", "failed": "failed", "cancelled": "cancelled",
-                      "queued": "publishing", "claimed": "publishing"}
+                      "queued": "publishing", "claimed": "publishing", "waiting_review": "review",
+                      "pending_attach": "needs_attention", "needs_human_pick": "needs_attention"}
         for row in connection.execute(
-                "SELECT status, COUNT(*) AS total FROM rpa_queue WHERE action='attach_basic_video'"
-                " GROUP BY 1"):
-            add(action_map.get(str(row["status"] or ""), "unknown"), row["total"])
-        today = connection.execute(
-            "SELECT COUNT(*) FROM rpa_queue WHERE action='attach_basic_video' AND status='done'"
-            " AND updated_at>=?", (since,)).fetchone()[0]
+                "SELECT CASE WHEN status='done' AND json_valid(result) THEN CASE"
+                " WHEN json_extract(result, '$.state') IN ('pending_attach','needs_human_pick')"
+                " THEN json_extract(result, '$.state') ELSE status END ELSE status END AS outcome,"
+                " COUNT(*) AS total, SUM(updated_at>=?) AS today FROM rpa_queue WHERE action='attach_basic_video'"
+                " GROUP BY 1", (since,)):
+            status = action_map.get(str(row["outcome"] or ""), "unknown")
+            add(status, row["total"])
+            if status == "submitted":
+                today += row["today"]
     elif code == "opportunity":
         state_map = {"candidate": "ready", "queued": "publishing", "submitting": "publishing",
                      "submitted": "submitted", "approved": "submitted", "rejected": "submitted",
@@ -2824,6 +3533,36 @@ def save_settings():
     return jsonify(ok=True, settings=auth.mask_settings(values))
 
 
+@bp.get("/api/guanghe/topic")
+def guanghe_topic_get():
+    """当前光合发布挂的话题活动名（存在 settings.guanghe_topic，空 = 跳过选话题）。"""
+    with db.connect() as connection:
+        topic = engine.guanghe_topic(connection)
+    return jsonify(ok=True, topic=topic, has_topic=bool(topic),
+                   hint="光合发布时会走：点击添加话题 → 搜索该话题 → 点结果行 → 确认提交；"
+                        "找不到只记失败，不会阻断发布")
+
+
+@bp.post("/api/guanghe/topic")
+def guanghe_topic_set():
+    """设置光合话题活动。body: {topic}；空字符串 = 跳过这一步。
+
+    平台的话题名是官方发起的，只能填平台里真实存在的话题（要去平台「话题选择」里看）。
+    """
+    payload = json_payload()
+    topic = str(payload.get("topic") or "").strip()
+    if len(topic) > 40:
+        return jsonify(error="话题名最多 40 个字。"), 400
+    if any(ord(char) < 32 for char in topic):
+        return jsonify(error="话题名不能包含控制字符。"), 400
+    with db.connect() as connection:
+        db.set_setting(connection, "guanghe_topic", topic)
+        db.log(connection, const.DEFAULT_SHOP, "local", "设置光合话题", "成功",
+               detail=(topic or "（已清空，发布时跳过选话题）"))
+    return jsonify(ok=True, topic=topic, has_topic=bool(topic),
+                   message=(f"话题已设为「{topic}」" if topic else "话题已清空：发布时跳过选话题"))
+
+
 @bp.get("/api/shops")
 def shops_view():
     with db.connect() as connection:
@@ -3063,8 +3802,12 @@ def rpa_info_view():
 def rpa_next():
     shop = request.args.get("shop_id") or None
     client = request.args.get("client") or "extension"
+    # lane=image/video/main/soutui/guanghe：执行端按业务分道领取（2026-12-12）
+    lane = (request.args.get("lane") or "").strip().lower() or None
+    # exclude_products：别的通道正在跑的商品先别派，避免两个坑位同时开同一商品页
+    exclude = [item for item in (request.args.get("exclude_products") or "").split(",") if item.strip()]
     with db.connect() as connection:
-        item = engine.claim_rpa(connection, client, shop)
+        item = engine.claim_rpa(connection, client, shop, lane=lane, exclude_products=exclude)
         if item is None:
             return jsonify(item=None, queued=0)
     base = request.host_url.rstrip("/")

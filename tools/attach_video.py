@@ -56,6 +56,10 @@ def main():
                         help="只搜不挂：把搜到的卡片名字 dump 出来就结束")
     parser.add_argument("--force", dest="force", action="store_true",
                         help="视频位已有视频也继续挂（商品有多个视频坑位时用）")
+    parser.add_argument("--manual-capture", dest="manual_capture", action="store_true",
+                        help="开弹层并勾好卡后停下，等人工点「确认上传」，把整包请求抓进回执")
+    parser.add_argument("--protocol-direct", dest="protocol_direct", action="store_true",
+                        help="上传完直接用 videoId 走协议 save 落位：不选卡片、不等审核通过")
     parser.add_argument("--wait", type=int, default=300)
     args = parser.parse_args()
 
@@ -64,7 +68,9 @@ def main():
                     "video_name": args.name, "upload_first": args.upload_first,
                     "skip_upload": args.skip_upload, "search_key": args.search_key,
                     "pick_any": args.pick_any, "force": args.force,
-                    "inspect_only": args.inspect_only})
+                    "inspect_only": args.inspect_only,
+                     "manual_capture": args.manual_capture,
+                     "protocol_direct": args.protocol_direct})
     if not started.get("ok"):
         print("enqueue failed:", json.dumps(started, ensure_ascii=False))
         return 1

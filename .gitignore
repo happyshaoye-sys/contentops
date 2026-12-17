@@ -42,3 +42,14 @@ tools/_*.txt
 tools/_*.html
 tools/_*.log
 tools/_shots/
+
+# ---------------------------------------------------------------- AI 会话 / 临时排查脚本
+# .omx/ 是 AI 会话的进度状态（ralph-progress.json 等），跟项目无关
+.omx/
+# tools/_*.py 基本都是临时排查脚本；只有 _keyboot.py 是功能性模块（tools/*.py 会 import 它）
+tools/_*.py
+!tools/_keyboot.py
+# 改 prompt / 改代码前留的备份副本
+contentops/*.bak
+# 仓库根目录的临时探测脚本（_doodle_*.py、_face_probe.py 这类）
+/_*.py

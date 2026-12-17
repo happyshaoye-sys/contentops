@@ -5,9 +5,10 @@ import * as overview from "./views/overview.js";
 import * as tasks from "./views/tasks.js";
 import * as materials from "./views/materials.js";
 import * as outputs from "./views/outputs.js";
-import * as buyershow from "./views/buyershow.js";
+import * as imagegen from "./views/buyershow.js";
+// ⚠️ 文件名不能叫 buyerShow.js：Windows 不区分大小写，会直接覆盖上面的 buyershow.js（已踩过一次）
+import * as buyerShow from "./views/imageLab.js";
 import * as videos from "./views/videos.js";
-import * as publish from "./views/publish.js";
 import * as channels from "./views/channels.js";
 import * as specs from "./views/specs.js";
 import * as readiness from "./views/readiness.js";
@@ -19,9 +20,12 @@ const ROUTES = [
   { group: "生产", code: "overview", label: "总览看板", icon: "◧", view: overview, subtitle: "共享能力层与五大业务模块的实时状态" },
   { group: "生产", code: "tasks", label: "视频成片任务", icon: "▤", view: tasks, subtitle: "内容中心/搜推视频那条老链路 · 任务状态机 · 变体轨道 · 位置规格" },
   { group: "生产", code: "outputs", label: "成片与查重", icon: "◫", view: outputs, subtitle: "帧级画面相似度与文案相似度预检" },
-  { group: "资源", code: "materials", label: "素材中心", icon: "⊞", view: materials, subtitle: "L1–L4 素材获取降级链与缺素材队列" },
-  { group: "资源", code: "publish", label: "发布中心", icon: "↗", view: publish, subtitle: "频控校验 · RPA/协议双通道 · 回执回查" },
-  { group: "资源", code: "buyershow", label: "买家秀", icon: "❁", view: buyershow, subtitle: "AI 出图 4 张套图 + 文案 · 人工审核后发布" },
+  { group: "资源", code: "materials", label: "素材中心", icon: "⊞", view: materials, subtitle: "L1–L4 素材获取降级链 · 本地文件夹扫描 · 缺素材队列" },
+  // 原来叫「买家秀」的那页其实是出图生产线（批量 4 张套图 + 文案），改名「生图中心」名副其实；
+  // 真正的买家秀（渠道用图口径不同：中模脸 / 打码 / 标签）独立到 code=buyer 的实验台，
+  // 两套表、两套 worker、两个页面，实验台怎么改都不碰生产线。
+  { group: "资源", code: "imagegen", label: "生图中心", icon: "❁", view: imagegen, subtitle: "AI 出图 4 张套图 + 文案 · 人工审核后发布（原「买家秀」生产线）" },
+  { group: "资源", code: "buyer", label: "买家秀", icon: "❀", view: buyerShow, subtitle: "参考图优先白底平铺 · 商品锁定提示词 · 中模脸验证（和生图中心分画布、分目录）" },
   { group: "资源", code: "videos", label: "视频仓库", icon: "▶", view: videos, subtitle: "生成的短视频集中管理 · 按坑位一键发布" },
   { group: "治理", code: "channels", label: "通道与风控", icon: "◈", view: channels, subtitle: "CLOSED / OPEN / HALF_OPEN 状态机与切换预算" },
   { group: "治理", code: "specs", label: "规格矩阵", icon: "▦", view: specs, subtitle: "4.9 视频规格矩阵：按内容位置定义时长与画幅" },
@@ -61,7 +65,8 @@ function renderNav() {
     ${ROUTES.filter((route) => route.group === group).map((route) => {
       let badge = "";
       if (route.code === "tasks" && badges.queued) badge = `<span class="nav-badge calm">${badges.queued}</span>`;
-      if (route.code === "publish" && badges.ready) badge = `<span class="nav-badge calm">${badges.ready}</span>`;
+      // 「视频成片任务」页现在同时承担待发布与频控（原发布中心已并入）
+    if (route.code === "tasks" && badges.ready) badge = `<span class="nav-badge calm">${badges.ready}</span>`;
       if (route.code === "channels" && badges.attention) badge = `<span class="nav-badge">${badges.attention}</span>`;
       return `<button class="nav-item ${route.code === state.route ? "active" : ""}" data-route="${route.code}" type="button">
         <span class="nav-ico">${route.icon}</span><span>${esc(route.label)}</span>${badge}
@@ -95,7 +100,7 @@ function renderEngineHealth() {
     : "调度引擎未连接";
   document.getElementById("sidebar-meta").innerHTML = online
     ? `${esc(health.version || "V2.4")} · ${fmt.n(health.shops || 0)} 个店铺<br>${esc(fmt.time(health.time))}`
-    : "请确认 python server.py 正在运行";
+    : ("请确认 python server.py 正在运行" + (state.healthError ? "｜真实错误：" + state.healthError : ""));
 }
 
 function setBanner() {
@@ -116,7 +121,7 @@ function setBanner() {
     const buyershow = Number(kpi.attention_buyershow || 0);
     const parts = [];
     if (tasks) parts.push(`视频成片任务 ${fmt.n(tasks)} 条（去「视频成片任务」页看）`);
-    if (buyershow) parts.push(`买家秀/搜推 ${fmt.n(buyershow)} 条（去「买家秀」或「内容任务」页看）`);
+    if (buyershow) parts.push(`买家秀/搜推 ${fmt.n(buyershow)} 条（去「生图中心」或「内容任务」页看）`);
     messages.push(`有 ${fmt.n(kpi.attention)} 条需要人工处理${parts.length ? `：${parts.join(" · ")}` : ""}。`);
   }
   if (messages.length) {
@@ -208,23 +213,44 @@ function openPasswordDialog() {
   });
 }
 
+// 渲染序号：每个页面的 render 都是「先 await 取数据，再往 #view 里写」。
+// 2026-12-15 实测：在「买家秀」和「生图中心」之间快速切换时，生图中心要连取 3~4 个接口、
+// 买家秀只取 1 个，先点的页面数据后到，就把刚切过去的页面整个盖掉了——左栏和标题是「生图中心」，
+// 内容却是买家秀（连点击处理也被换成了买家秀的）。所以每次渲染领一个序号，
+// 过期的渲染写完后发现自己不是最新的，而最新那次已经画完，就把当前页重画一遍纠正回来。
+let renderSeq = 0;
+let paintedSeq = 0;
+
 async function renderRoute({ scroll = true } = {}) {
+  const mySeq = ++renderSeq;
   const route = routeOf(state.route);
   document.getElementById("view-title").textContent = route.label;
   document.getElementById("view-subtitle").textContent = route.subtitle;
   const host = document.getElementById("view");
   host.innerHTML = '<div class="skeleton" style="height:220px"></div>';
   renderNav();
+  let failure = null;
   try {
     await route.view.render(host, { state, reload: () => renderRoute({ scroll: false }), refreshShell: loadShell });
   } catch (error) {
-    host.innerHTML = `<div class="notice danger">加载失败：${esc(error.message)}</div>`;
+    failure = error;
   }
+  if (mySeq !== renderSeq) {
+    // 过期渲染：最新那次已经画完的话，这次刚把它盖掉了 → 重画当前页；还没画完就等它自己画
+    if (paintedSeq === renderSeq) renderRoute({ scroll: false });
+    return;
+  }
+  paintedSeq = mySeq;
+  if (failure) host.innerHTML = `<div class="notice danger">加载失败：${esc(failure.message)}</div>`;
   if (scroll) window.scrollTo({ top: 0, behavior: "smooth" });
   history.replaceState(null, "", `#${route.code}`);
 }
 
+/** 旧链接/code 兼容：publish → tasks；buyershow（原买家秀生产线）→ imagegen */
+const ALIASES = { publish: "tasks", buyershow: "imagegen", "buyer-show": "buyer" };
+
 export function goto(code) {
+  code = ALIASES[code] || code;
   if (!ROUTES.some((route) => route.code === code)) return;
   state.route = code;
   renderRoute();
@@ -273,8 +299,10 @@ function wireShell() {
     }
   });
   window.addEventListener("hashchange", () => {
-    const code = location.hash.replace("#", "");
-    if (code && code !== state.route) {
+    let code = location.hash.replace("#", "");
+    if (!code) return;
+    code = ALIASES[code] || code;   // 旧链接兼容（publish / buyershow）
+    if (code !== state.route) {
       state.route = code;
       renderRoute({ scroll: false });
     }
@@ -294,8 +322,11 @@ function startPolling() {
       if (state.route === "overview" && typeof overview.onPoll === "function") {
         overview.onPoll(state.overview);
       }
-    } catch {
+    } catch (error) {
       state.health = null;
+      // 记下真实原因：是 health 挂了、overview 挂了、还是整个服务断了。
+      // 原来这里只置空，界面一律显示「请确认 python server.py 正在运行」，把真因掩盖了。
+      state.healthError = (error && (error.message || String(error))) || "未知错误";
       renderEngineHealth();
     }
   };
@@ -307,7 +338,8 @@ function startPolling() {
 
 async function boot() {
   wireShell();
-  const initial = location.hash.replace("#", "");
+  let initial = location.hash.replace("#", "");
+  initial = ALIASES[initial] || initial;   // 旧链接兼容（publish / buyershow）
   if (ROUTES.some((route) => route.code === initial)) state.route = initial;
   await loadShell();
   await renderRoute({ scroll: false });

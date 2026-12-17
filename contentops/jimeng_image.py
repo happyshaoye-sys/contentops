@@ -98,6 +98,35 @@ def project_id():
     return value
 
 
+def list_projects() -> list[dict]:
+    """列出账号下所有画布：{project_id, name, updated_at}。"""
+    data = _cli("canvas", "ls", timeout=120)
+    items = data.get("items") or ((data.get("data") or {}).get("items") or [])
+    rows = []
+    for item in items:
+        project = str(item.get("projectId") or "")
+        if project:
+            rows.append({"project_id": project, "name": str(item.get("name") or ""),
+                         "updated_at": int(item.get("updatedAt") or 0)})
+    return rows
+
+
+def project_by_name(name: str) -> str:
+    """按画布名找项目 ID（找不到返回空串）。
+
+    用途：买家秀要在自己的画布（如 `Image test`）里出图，和生图中心分开，
+    这样两边的节点、产物、积分记录不会混在一个画布里。
+    """
+    wanted = str(name or "").strip().lower()
+    if not wanted:
+        return ""
+    rows = list_projects()
+    for row in rows:
+        if row["name"].strip().lower() == wanted:
+            return row["project_id"]
+    return ""
+
+
 def auth_ok():
     try:
         data = _cli("auth", "status", timeout=30)
@@ -125,28 +154,34 @@ def upload_reference(source, project=None, name="买家秀主图"):
     return resource_id
 
 
-def generate(prompt, resource_id, *, count=4, model=DEFAULT_MODEL, ratio=DEFAULT_RATIO,
+def generate(prompt, resource_id="", *, count=4, model=DEFAULT_MODEL, ratio=DEFAULT_RATIO,
              resolution=DEFAULT_RESOLUTION, title="买家秀", project=None, timeout=300):
-    """图生图一次出 count 张，返回 {resource_ids, max_credits, submit_id}。"""
+    """图生图一次出 count 张，返回 {resource_ids, max_credits, submit_id}。
+
+    resource_id 为空时走**文生图**（t2i）：不给参考图，脸只由提示词决定。
+    （生图实验台用它回答「中模脸到底能不能靠文字控制」。）
+    """
     project = project or project_id()
     prompt = str(prompt or "").strip()
     if not prompt:
         raise JimengError("prompt 不能为空")
-    data = _cli(
+    resource_id = str(resource_id or "")
+    arguments = [
         "node", "create", "image",
         "--project-id", project,
-        "--mode", "i2i",
+        "--mode", "i2i" if resource_id else "t2i",
         "--model", model,
         "--title", str(title)[:60],
         "--prompt", prompt[:2000],
         "--ratio", ratio,
         "--resolution", resolution,
         "--count", str(int(count)),
-        "--ref", f"res:{resource_id}",
         "--run", "--wait",
         "--timeout", f"{max(60, int(timeout))}s",
-        timeout=int(timeout) + 60,
-    )
+    ]
+    if resource_id:
+        arguments += ["--ref", f"res:{resource_id}"]
+    data = _cli(*arguments, timeout=int(timeout) + 60)
     submission = data.get("submission") or {}
     resources = [str(item.get("resourceId")) for item in (submission.get("resources") or [])
                  if item.get("resourceId")]

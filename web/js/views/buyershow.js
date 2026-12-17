@@ -5,15 +5,9 @@ import {
   chip, confirmAction, esc, fmt, guard, notice, table, toast,
 } from "../ui.js";
 
-const view = { busy: false, runId: "", images: {}, titles: {}, picks: {} };
+const view = { busy: false, runId: "", images: {}, titles: {}, picks: {},
+  find: { kind: "soutui_failed", q: "", days: 0 } };
 
-// 图墙勾中的下标（key = "商品ID:篇号"）；没记录时代表「整套 4 张」
-const pickedIndexes = (key) => {
-  const value = view.picks[key];
-  return Array.isArray(value) ? [...value].sort((left, right) => left - right) : [];
-};
-
-/** 读某篇图墙里勾了哪些图：全选/没勾都返回 null（null = 交给后端按整套发）。 */
 /** 表格缩略图走 &thumb=1（40 多行 × 4 张，原图太大）。 */
 const thumbSrc = (url) => {
   const text = String(url || "");
@@ -74,6 +68,9 @@ export async function render(root, ctx) {
   const list = view.runId ? null : await ws.buyershowList();
   const runs = list ? (Array.isArray(list.runs) ? list.runs : []) : [];
   const detail = view.runId ? await ws.buyershowState(view.runId) : null;
+  // 跨批次找篇：只在批次列表页查（进了单个批次就不查）
+  const found = view.runId ? null : await ws.buyershowFind(view.find)
+    .catch((error) => ({ kinds: [], rows: [], total: 0, error: error.message || "查询失败" }));
 
   root.innerHTML = `
     ${notice(`买家秀出图流程：场景规划 → 一单固定 4 张套图 + 文案 → 落「待审核」，人工确认后才发。
@@ -150,10 +147,105 @@ export async function render(root, ctx) {
       </div>
     </div>
 
-    ${view.runId ? detailCard(detail) : runsCard(runs)}
+    ${view.runId ? detailCard(detail) : findCard(found) + runsCard(runs)}
   `;
 
-  bind(root, ctx, { provider, unitPoints, balance });
+  bind(root, ctx, { provider, unitPoints, balance, detail });
+  if (view.runId && view.focus) focusPost(root, view.focus);
+  view.focus = null;
+}
+
+/** 批次详情里滚到指定篇并高亮几秒（表格行 + 图墙里同一篇的图）。 */
+function focusPost(root, focus) {
+  const pid = String(focus.pid || "").replace(/[^\w-]/g, "");
+  const idx = String(focus.idx || "").replace(/[^\d]/g, "");
+  const box = root.querySelector(`input[data-bs-pick][data-pid="${pid}"][data-idx="${idx}"]`);
+  const row = box?.closest("tr");
+  if (!row) {
+    toast(`这一批里没找到商品 ${pid} 第 ${idx} 篇`, "warn");
+    return;
+  }
+  // 表格这一行 + 图墙里同一篇的图
+  const figures = [...root.querySelectorAll(`input[data-bs-img][data-key="${pid}:${idx}"]`)]
+    .map((node) => node.closest("figure")).filter(Boolean);
+  const marked = [row, ...new Set(figures)];
+  marked.forEach((node) => {
+    node.style.transition = "background-color .4s, box-shadow .4s";
+    node.style.backgroundColor = "#fef3c7";
+    node.style.boxShadow = "inset 4px 0 0 #f59e0b";
+  });
+  requestAnimationFrame(() => row.scrollIntoView({ behavior: "smooth", block: "center" }));
+  setTimeout(() => marked.forEach((node) => {
+    node.style.backgroundColor = "";
+    node.style.boxShadow = "";
+  }), 6000);
+}
+
+// ------------------------------------------------------------ 跨批次找篇
+const FIND_SOUTUI = { published: "已发布", failed: "失败", slot_full: "坑位已满",
+  queued: "发布中", selfcheck: "仅自检", "": "未发" };
+
+/** 这一篇自动重发时保留哪几张（0 起）：去掉被标劣质的图。 */
+const findKeep = (row) => Array.from({ length: row.images || 0 }, (_, i) => i)
+  .filter((i) => !(row.bad || []).includes(i + 1));
+
+function findCard(found) {
+  const data = found || { kinds: [], rows: [], total: 0 };
+  const current = view.find.kind;
+  const rows = data.rows || [];
+  return `
+    <div class="card">
+      <div class="card-head">
+        <div><h3>跨批次找篇</h3><p>按问题类型把所有批次里的篇一次捞出来，勾选后直接批量处理</p></div>
+        <span class="chip plain">${fmt.n(data.total || 0)} 篇${(data.total || 0) > rows.length
+          ? `（显示最近 ${fmt.n(rows.length)} 篇）` : ""}</span>
+      </div>
+      <div class="card-body">
+        <div class="toolbar" style="flex-wrap:wrap;gap:6px">
+          ${(data.kinds || []).map((item) => `<button class="btn btn-sm${item.key === current ? " btn-primary" : ""}"
+            data-act="bs-find-kind" data-kind="${esc(item.key)}">${esc(item.label)}（${fmt.n(item.count)}）</button>`).join("")}
+        </div>
+        <div class="toolbar mt-12" style="flex-wrap:wrap;gap:8px;align-items:center">
+          <input id="bs-find-q" type="text" value="${esc(view.find.q)}" placeholder="商品 ID / 批次号（可留空）"
+            style="width:220px;flex:0 0 auto;margin:0" />
+          <select id="bs-find-days" style="width:auto;flex:0 0 auto;margin:0">
+            ${[[0, "全部时间"], [1, "近 1 天"], [3, "近 3 天"], [7, "近 7 天"], [30, "近 30 天"]]
+              .map(([value, label]) => `<option value="${value}"${Number(view.find.days) === value ? " selected" : ""}>${label}</option>`).join("")}
+          </select>
+          <button class="btn btn-sm" data-act="bs-find-go">筛选</button>
+          <label style="margin:0 0 0 8px;display:inline-flex;align-items:center;gap:4px;flex:0 0 auto;
+            white-space:nowrap;cursor:pointer"><input id="bs-find-all" type="checkbox" style="width:auto;margin:0" />
+            <span>全选本页</span></label>
+          <div class="spacer"></div>
+          <button class="btn btn-primary btn-sm" data-act="bs-find-soutui">批量搜推重发</button>
+          <button class="btn btn-sm" data-act="bs-find-regen">批量重出坏图 / 重排出图失败</button>
+          <button class="btn btn-sm" data-act="bs-find-rewrite">批量按商品标题重写文案</button>
+          <button class="btn btn-sm" data-act="bs-find-copyids">复制商品 ID</button>
+        </div>
+        ${data.error ? `<div class="hint" style="color:#dc2626">${esc(data.error)}（重启中台后再试）</div>` : ""}
+      </div>
+      ${table([
+        { label: "", render: (row) => `<input type="checkbox" data-bs-find="1" data-id="${esc(row.run_id)}"
+            data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}" />` },
+        { label: "图", render: (row) => (row.thumb ? `<img src="${esc(thumbSrc(row.thumb))}" alt=""
+            style="width:44px;height:58px;object-fit:cover;border-radius:4px" loading="lazy" />` : '<span class="dim">—</span>') },
+        { label: "商品 / 篇", render: (row) => `<span class="mono">${esc(row.product_id)}</span>
+            <div class="hint">第 ${fmt.n(row.idx)} 篇 · ${fmt.n(row.images)} 张</div>` },
+        { label: "问题", render: (row) => `<div style="max-width:360px">
+            ${row.reason ? `<div>${esc(row.reason)}</div>` : '<div class="dim">（回执没写原因）</div>'}
+            ${row.copy_issue ? `<div class="hint" style="color:#dc2626">⚠ ${esc(row.copy_issue.slice(0, 50))}</div>` : ""}
+            ${row.auto_state ? `<div class="hint" style="color:${row.auto_state === "manual" ? "#dc2626" : "#b45309"}">自动处理：${esc(row.auto_note || row.auto_state)}</div>` : ""}
+            ${row.regen_plan ? '<div class="hint">补图排队中</div>' : ""}</div>` },
+        { label: "状态", render: (row) => `<div>${POST_LABEL[row.status] || esc(row.status)}</div>
+            <div class="hint">搜推：${esc(FIND_SOUTUI[row.soutui_status] ?? row.soutui_status)}
+              · 光合：${esc(PUBLISH_LABEL[row.publish] || row.publish || "—")}</div>` },
+        { label: "批次", render: (row) => `<span class="mono">${esc(String(row.run_id).slice(-10))}</span>
+            <div class="hint">${esc(fmt.time(row.run_created))}</div>` },
+        { label: "", render: (row) => `<button class="btn btn-sm" data-act="bs-open" data-id="${esc(row.run_id)}"
+            data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
+            title="打开这一篇所在的批次，自动滚到这一篇：可以逐张看图、手动挑图再发">打开所在批次</button>` },
+      ], rows, { onEmpty: "这一类没有篇。" })}
+    </div>`;
 }
 
 function runsCard(runs) {
@@ -162,8 +254,13 @@ function runsCard(runs) {
       <div class="card-head">
         <div><h3>最近批次</h3><p>点一行看每篇的出图结果与文案</p></div>
         <span class="chip plain">${fmt.n(runs.length)} 批</span>
+          <button class="btn btn-primary btn-sm" data-act="bs-batch-runs-soutui">批量排队搜推发布（选中批次）</button>
       </div>
       ${table([
+          {
+            label: "",
+            render: (row) => `<input type="checkbox" data-bs-run="${esc(row.run_id)}" />`,
+          },
         {
           label: "批次",
           render: (row) => `<span class="strong mono">${esc(String(row.run_id).slice(0, 22))}</span>
@@ -171,7 +268,8 @@ function runsCard(runs) {
               · ${row.provider === "jimeng" ? "即梦" : "平台后端"}</div>`,
         },
         { label: "商品", render: (row) => esc(parseIds(row.product_ids).join(" / ")) },
-        { label: "篇数", render: (row) => `${fmt.n(row.count)} 篇` },
+        { label: "套数", render: (row) => `${fmt.n(row.count)} 套` },
+          { label: "总篇数", align: "right", render: (row) => `${fmt.n(Number(row.count || 0) * parseIds(row.product_ids).length)} 篇` },
         { label: "点数", render: (row) => (Number(row.points) ? `${fmt.n(row.points)} 点`
           : (row.provider === "jimeng" ? '<span class="dim">即梦</span>' : "0 点")) },
         { label: "状态", render: (row) => statusChip(row.status) },
@@ -185,14 +283,73 @@ function runsCard(runs) {
     </div>`;
 }
 
+function soutuiIssue(post) {
+  if (!["failed", "selfcheck", "slot_full"].includes(post.soutui_status)) return {};
+  return post.soutui_detail || {};
+}
+
+// 勾选代表保留。只默认排除已匹配到原图的劣质 AI 角标，同商品的不同批次独立。
+function imageSelection(post) {
+  const key = `${post.product_id}:${post.idx}`;
+  const version = JSON.stringify([post.run_id, post.image_revision, post.soutui_at, post.image_keys,
+    post.soutui_status, soutuiIssue(post).images]);
+  const cached = view.picks[key];
+  if (cached?.version === version) return cached;
+  const flags = soutuiIssue(post).images || {};
+  const keep = (post.image_urls || []).map((_, i) => i)
+    .filter(i => !/劣质\s*AI/i.test(flags[i + 1] || ""));
+  return { version, keep };
+}
+
+function regenLabel(remaining, total) {
+  return remaining > 0 && remaining < total ? `补图 ${total - remaining} 张` : "重出整篇";
+}
+
+function postThumbs(post) {
+  const urls = post.image_urls || [];
+  if (!urls.length) return "";
+  const images = soutuiIssue(post).images || {};
+  const { keep } = imageSelection(post);
+  const key = `${post.product_id}:${post.idx}`;
+  return `<div class="bs-thumbs">${urls.map((url, i) => {
+    const reason = images[i + 1];
+    const label = `第${post.idx}篇第${i + 1}张` + (reason ? ` · 搜推提示：${reason}` : "");
+    return `<div class="bs-thumb"><button type="button" data-bs-preview="${esc(url)}"
+      title="商品 ${esc(post.product_id)} · ${esc(label)}" aria-label="放大${esc(label)}"
+      class="${reason ? "bs-flagged" : ""}">
+      <img src="${esc(thumbSrc(url))}" alt="${esc(label)}" loading="lazy" />
+      ${reason ? `<span>第${i + 1}张</span>` : ""}</button>
+      <label title="勾选保留，取消勾选可补图">
+        <input type="checkbox" data-bs-thumb data-key="${esc(key)}" data-i="${i}"
+          aria-label="保留${esc(label)}" ${keep.includes(i) ? "checked" : ""}
+          ${post.status === "generated" ? "" : "disabled"} />
+      </label></div>`;
+  }).join("")}</div>`;
+}
+
 function detailCard(detail) {
   if (!detail) return `<div class="card"><div class="card-body">批次不存在。</div></div>`;
   const run = detail.run || {};
   const summary = detail.summary || {};
   const posts = Array.isArray(detail.posts) ? detail.posts : [];
+  // 搜推状态筛选（2026-12-08）：批次头只汇总出图状态，搜推成败得单独筛出来看
+  const soutuiFilter = view.soutuiFilter || "";
+  const shownPosts = soutuiFilter
+    ? posts.filter((row) => (String(row.soutui_status || "") || "__empty__") === soutuiFilter)
+    : posts;
+  const soutuiCounts = posts.reduce((acc, row) => {
+    const key = String(row.soutui_status || "") || "__empty__";
+    acc[key] = (acc[key] || 0) + 1;
+    return acc;
+  }, {});
+  const SOUTUI_LABEL = { published: "已发布", failed: "失败", slot_full: "坑位已满",
+    queued: "发布中", selfcheck: "仅自检", __empty__: "未发" };
   const items = Array.isArray(detail.items) ? detail.items : [];
   const reviewable = posts.filter((post) => post.status === "generated" && post.publish === "pending");
   const failedCount = posts.filter((post) => post.status === "failed").length;
+  // 文案面料和商品标题对不上的篇（发布时会被拦下）
+  const copyIssueCount = posts.filter((post) => post.copy_issue
+    && post.publish !== "published" && post.soutui_status !== "published").length;
   // 还在跑/还可能开跑的篇：终止按钮只在有活干的时候出现
   const liveCount = posts.filter((post) => ["new", "submitted", "generating"].includes(post.status)).length;
   // 被「终止这批」取消掉的篇：可以原地恢复（暂停 → 继续）
@@ -228,7 +385,8 @@ function detailCard(detail) {
     <div class="card">
       <div class="card-head">
         <div><h3>批次 ${esc(String(run.run_id || "").slice(0, 22))}</h3>
-          <p>${esc(summary.line || "")}</p></div>
+          <p>${esc(summary.line || "")}</p>
+          <p>勾选保留，搜推标出的劣质 AI 图默认不选。${run.provider === "jimeng" ? "补图只替换未勾选的图片。" : "平台通道仅支持整篇重出。"}</p></div>
         <div class="toolbar">
           ${spaceReady.length ? `<a class="btn btn-sm" target="_blank" rel="noopener"
             href="https://qn.taobao.com/home.htm/material-center/mine-material/sucai-tu">打开图片空间</a>` : ""}
@@ -247,10 +405,16 @@ function detailCard(detail) {
             id="bs-pick-count"></span></button>
           <button class="btn btn-primary btn-sm" data-act="bs-batch-guanghe" data-dry="0">批量光合发布<span
             id="bs-pick-count2"></span></button>
+            <select id="bs-soutui-filter" class="btn btn-sm" style="min-width:170px">
+              <option value="">搜推：全部（${fmt.n(posts.length)}）</option>
+              ${Object.entries(soutuiCounts).sort((a, b) => b[1] - a[1])
+                .map(([key, total]) => `<option value="${esc(key)}">${esc(SOUTUI_LABEL[key] || key)}（${fmt.n(total)}）</option>`)
+                .join("")}
+            </select>
           <button class="btn btn-primary btn-sm" data-act="bs-batch-soutui">批量搜推发布<span
             id="bs-pick-count3"></span></button>
           ${reviewable.length ? `<button class="btn btn-sm" data-act="bs-publish"
-            data-id="${esc(run.run_id)}">把 ${fmt.n(reviewable.length)} 篇传到图片空间</button>` : ""}
+            data-id="${esc(run.run_id)}">整套上传图片空间</button>` : ""}
           ${reviewable.length ? `<button class="btn btn-sm" data-act="bs-discard"
             data-id="${esc(run.run_id)}">这批不发</button>` : ""}
           ${failedCount ? `<button class="btn btn-sm" data-act="bs-retry"
@@ -259,6 +423,8 @@ function detailCard(detail) {
             data-id="${esc(run.run_id)}" data-live="${fmt.n(liveCount)}">终止这批（${fmt.n(liveCount)} 篇在跑）</button>` : ""}
           ${cancelledCount ? `<button class="btn btn-primary btn-sm" data-act="bs-resume"
             data-id="${esc(run.run_id)}" data-cancelled="${fmt.n(cancelledCount)}">恢复这批（${fmt.n(cancelledCount)} 篇已取消）</button>` : ""}
+          ${copyIssueCount ? `<button class="btn btn-sm" data-act="bs-rewrite" data-id="${esc(run.run_id)}"
+            style="color:#dc2626" title="这些篇的文案面料和商品标题对不上，发布时会被拦下">按商品标题重写面料不符的文案（${fmt.n(copyIssueCount)} 篇）</button>` : ""}
           <button class="btn btn-sm" data-act="bs-refresh">刷新</button>
         </div>
       </div>
@@ -272,7 +438,7 @@ function detailCard(detail) {
             const soutui = String(row.soutui_status || "");
             return `<input type="checkbox" data-bs-pick="1" data-pid="${esc(row.product_id)}"
               data-idx="${fmt.n(row.idx)}" data-pub="${esc(row.publish)}"
-              data-soutui="${esc(soutui)}"
+              data-soutui="${esc(soutui)}" data-copy="${row.copy_issue ? "1" : ""}"
               ${locked || !can ? "disabled" : ""} />`;
           },
         },
@@ -285,15 +451,16 @@ function detailCard(detail) {
             <span class="mono">${esc(row.product_id)}</span></label>`,
         },
         { label: "出图", render: (row) => `<div>${POST_LABEL[row.status] || row.status}
+          ${row.replace_indices?.length ? `<div class="hint">重出第 ${row.replace_indices.map(i => i + 1).join("、")} 张</div>` : ""}
           ${POST_HINT[row.status] ? `<div class="hint">${esc(POST_HINT[row.status])}</div>` : ""}
           ${row.error ? `<div class="hint" style="color:#dc2626">${esc(String(row.error).slice(0, 60))}</div>` : ""}
-          </div>${(row.image_urls || []).length ? `<div class="bs-thumbs">
-            ${(row.image_urls || []).slice(0, 4).map((url) => `<a href="${esc(url)}"
-              target="_blank" rel="noopener"><img src="${esc(thumbSrc(url))}" alt="第${fmt.n(row.idx)}篇"
-              loading="lazy" /></a>`).join("")}
-          </div>` : ""}` },
-        { label: "张数", render: (row) => `${fmt.n((row.image_keys || []).length)} 张` },
-        { label: "标题", render: (row) => `<span class="dim">${esc(String(row.title || "—").slice(0, 24))}</span>` },
+          </div>${postThumbs(row)}` },
+        { label: "张数", render: (row) => `<span data-bs-count="${esc(row.product_id)}:${row.idx}"></span>` },
+        { label: "标题", render: (row) => `<span class="dim">${esc(String(row.title || "—").slice(0, 24))}</span>
+          ${row.copy_issue ? `<div class="hint" style="color:#dc2626" title="发布时会被拦下：${esc(row.copy_issue)}">⚠ ${esc(String(row.copy_issue).slice(0, 40))}</div>
+            <button class="btn btn-sm" data-act="bs-rewrite" data-id="${esc(row.run_id)}"
+              data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
+              title="按商品标题重写这一篇的标题、正文和话题（面料只用商品标题里的词）">按商品标题重写文案</button>` : ""}` },
         { label: "发布", render: (row) => `${PUBLISH_LABEL[row.publish] || esc(row.publish)}
           ${row.soutui_status ? `<div class="hint">搜推
             <span class="chip ${row.soutui_status === "published" ? "pass"
@@ -301,6 +468,10 @@ function detailCard(detail) {
               {published: "已发布", queued: "发布中", failed: "失败", selfcheck: "自检",
                 slot_full: "坑位已满"}[row.soutui_status]
               || esc(row.soutui_status)}</span></div>` : ""}
+          ${soutuiIssue(row).reason ? `<div class="bs-soutui-reason">${esc(soutuiIssue(row).reason)}</div>` : ""}
+          ${row.auto_fix && row.auto_fix.state ? `<div class="hint" title="${esc((row.auto_fix.log || []).join("\n"))}"
+            style="color:${row.auto_fix.state === "manual" ? "#dc2626" : (row.auto_fix.state === "done" ? "#16a34a" : "#b45309")}">
+            ${{ republished: "自动重发中", regen: "自动重新生图中", manual: "需人工", done: "自动处理完成" }[row.auto_fix.state] || "自动处理"}：${esc(String(row.auto_fix.note || "").slice(0, 60))}</div>` : ""}
           ${row.guanghe_work_id ? `<div class="hint">光合作品
             <span class="mono">${esc(row.guanghe_work_id)}</span>
             <span class="chip ${row.guanghe_work_status === "审核通过" || row.guanghe_work_status === "已发布"
@@ -331,15 +502,19 @@ function detailCard(detail) {
         {
           label: "操作",
           render: (row) => (row.status === "generated" ? `<div class="toolbar">
-            <button class="btn btn-sm" data-act="bs-copy" data-id="${esc(row.run_id)}"
-              data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">复制文案</button>
+            <button class="btn btn-sm" data-act="bs-copy" data-channel="soutui" data-id="${esc(row.run_id)}"
+              data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">复制搜推</button>
+            <button class="btn btn-sm" data-act="bs-copy" data-channel="guanghe" data-id="${esc(row.run_id)}"
+              data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">复制光合</button>
             ${row.publish === "space_ready" ? `<a class="btn btn-sm" target="_blank" rel="noopener"
               href="https://qn.taobao.com/home.htm/material-center/mine-material/sucai-tu">图片空间</a>` : ""}
             <button class="btn btn-sm" data-act="bs-video" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">生视频</button>
             <button class="btn btn-sm" data-act="bs-regen" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
-              title="成品带促销贴图/明显跑偏时用：会用最干净的主图重新出这一篇（重新花积分）">重出</button>
+              data-revision="${esc(row.image_revision || "")}" data-provider="${esc(run.provider)}"
+              title="生成会消耗积分，确认前可核对图号">${run.provider === "jimeng"
+                ? regenLabel(imageSelection(row).keep.length, (row.image_urls || []).length) : "重出整篇"}</button>
             <button class="btn btn-sm" data-act="bs-guanghe" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
               data-dry="1">光合自检</button>
@@ -354,33 +529,38 @@ function detailCard(detail) {
               data-dry="0">搜推发图文</button>
             <button class="btn btn-primary btn-sm" data-act="bs-mark" data-id="${esc(row.run_id)}"
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">标记已发布</button>
-          </div>` : '<span class="dim">—</span>'),
+          </div>` : row.status === "failed" ? `<button class="btn btn-sm" data-act="bs-retry"
+            data-id="${esc(row.run_id)}" data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}">${
+            row.replace_indices?.length ? `重试补图 ${row.replace_indices.length} 张` : "重排本篇"}</button>`
+            : '<span class="dim">—</span>'),
         },
-      ], posts, { onEmpty: "这批还没有篇。" })}
+      ], shownPosts, { onEmpty: soutuiFilter ? "没有符合该搜推状态的篇。" : "这批还没有篇。" })}
     </div>
 
     <div class="card">
       <div class="card-head">
         <div><h3>出图结果</h3>
-          <p>勾选要发到光合的图（默认全选）；点图看大图。不勾 = 整套都发</p></div>
+          <p>与上方出图列同步，只有勾选的图片参与发布。点图放大，← → 切换，Esc 关闭。</p></div>
         <span class="chip plain">${fmt.n(posts.reduce((sum, row) => sum + (row.image_keys || []).length, 0))} 张</span>
       </div>
       <div class="card-body">
         <div class="bs-wall">
           ${posts.flatMap((post) => {
             const key = `${post.product_id}:${post.idx}`;
-            const picked = view.picks[key];
-            const chosen = Array.isArray(picked) ? picked : null;
+            const { keep } = imageSelection(post);
+            const images = soutuiIssue(post).images || {};
             return (post.image_urls || []).map((url, index) => `
-            <figure class="bs-item">
+            <figure class="bs-item" title="${index === 0 ? '商品 ' + esc(post.product_id) + ' · 第 ' + fmt.n(post.idx) + ' 篇 · 共 ' + fmt.n((post.image_urls || []).length) + ' 张' : ''}"${index === 0 ? ' style="cursor:help"' : ''}>
               <label class="bs-pick" title="勾选这张一起发布">
                 <input type="checkbox" data-bs-img="1" data-key="${esc(key)}"
                   data-i="${fmt.n(index)}"
-                  ${chosen ? (chosen.includes(index) ? "checked" : "") : "checked"} />
+                  ${keep.includes(index) ? "checked" : ""} ${post.status === "generated" ? "" : "disabled"} />
               </label>
               <img src="${esc(url)}" alt="第${fmt.n(post.idx)}篇-${fmt.n(index + 1)}" loading="lazy" />
               <figcaption>第 ${fmt.n(post.idx)} 篇 · ${fmt.n(index + 1)}/${fmt.n((post.image_urls || []).length)}
-                <span class="hint" data-bs-count="${esc(key)}"></span></figcaption>
+                <span class="hint" data-bs-count="${esc(key)}"></span>
+                ${images[index + 1] ? `<strong class="bs-soutui-reason">搜推 · ${esc(images[index + 1])}</strong>` : ""}
+              </figcaption>
             </figure>`);
           }).join("") || '<span class="hint">还没有出图。</span>'}
         </div>
@@ -416,6 +596,27 @@ function bind(root, ctx, info = {}) {
   const currentProvider = info.provider || "platform";
   const unitPoints = Number(info.unitPoints) || 4;
   const balance = Number(info.balance) || 0;
+  // 搜推状态筛选：选中值存在模块级 view 里，reload 后仍然保留
+  const findAll = root.querySelector("#bs-find-all");
+  if (findAll) {
+    findAll.addEventListener("change", () => {
+      root.querySelectorAll("input[data-bs-find]").forEach((box) => { box.checked = findAll.checked; });
+    });
+  }
+  const findQuery = root.querySelector("#bs-find-q");
+  if (findQuery) {
+    findQuery.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") root.querySelector('[data-act="bs-find-go"]')?.click();
+    });
+  }
+  const soutuiSelect = root.querySelector("#bs-soutui-filter");
+  if (soutuiSelect) {
+    soutuiSelect.value = view.soutuiFilter || "";
+    soutuiSelect.addEventListener("change", async (event) => {
+      view.soutuiFilter = event.target.value || "";
+      await ctx.reload();
+    });
+  }
   guard(root, async (action, data) => {
     if (view.busy) {
       // 不要静默返回：静默会被当成「点了没反应」
@@ -425,6 +626,9 @@ function bind(root, ctx, info = {}) {
     try {
       if (action === "bs-open") {
         view.runId = data.id;
+        // 从「跨批次找篇」点进来：进去后滚到这一篇并高亮；搜推筛选清空，免得这篇被筛掉看不见
+        view.focus = data.pid ? { pid: data.pid, idx: String(data.idx) } : null;
+        if (view.focus) view.soutuiFilter = "";
         await ctx.reload();
         return;
       }
@@ -490,13 +694,14 @@ function bind(root, ctx, info = {}) {
         const detail = await ws.buyershowState(data.id);
         const selected = (detail.posts || [])
           .filter((post) => post.status === "generated" && post.publish === "pending")
+          .filter((post) => imageSelection(post).keep.length === 4)
           .map((post) => `${post.product_id}:${post.idx}`);
         if (!selected.length) {
-          toast("这批没有「已出图且未发布」的篇可提交", "err");
+          toast("图片空间仅上传整套 4 张，当前没有符合条件的篇", "err");
           return;
         }
         const ok = await confirmAction(
-          `把这 ${selected.length} 篇已出图的篇都提交发布？图片会先上传到图片空间，再进种草发布。`,
+          `上传勾满 4 张的 ${selected.length} 篇到图片空间？未勾满的篇会跳过。`,
           { okText: "提交发布" });
         if (!ok) return;
         view.busy = true;
@@ -571,11 +776,15 @@ function bind(root, ctx, info = {}) {
       }
       if (action === "bs-batch-guanghe") {
         const dryRun = data.dry === "1";
-        const picked = [...root.querySelectorAll("input[data-bs-pick]:checked")]
-          .filter((box) => box.dataset.pub !== "published" && box.dataset.pub !== "guanghe_publishing")
+        const pickedBoxes = [...root.querySelectorAll("input[data-bs-pick]:checked")]
+          .filter((box) => box.dataset.pub !== "published" && box.dataset.pub !== "guanghe_publishing");
+        // 真发布：面料不符的篇后端也会拦，这里先剔掉并说清楚；自检照常
+        const copyBlocked = dryRun ? 0 : pickedBoxes.filter((box) => box.dataset.copy === "1").length;
+        const picked = pickedBoxes.filter((box) => dryRun || box.dataset.copy !== "1")
           .map((box) => ({ product_id: box.dataset.pid, idx: Number(box.dataset.idx) }));
+        if (copyBlocked) toast(`跳过 ${copyBlocked} 篇：文案面料和商品不符，先点「按商品标题重写文案」`, "warn");
         if (!picked.length) {
-          toast("先勾选要发（或自检）的篇", "err");
+          if (!copyBlocked) toast("先勾选要发（或自检）的篇", "err");
           return;
         }
         const plan = picked.map((item) => ({ ...item, picks: picksForPost(root, item.product_id, item.idx) }));
@@ -618,12 +827,83 @@ function bind(root, ctx, info = {}) {
         await ctx.reload();
         return;
       }
+      if (action === "bs-batch-runs-soutui") {
+        // 跨批次批量排队搜推发布（2026-12-09 需求）
+        // 只跳过「已发布」和「坑位已满」；其余已出图的篇全部排队，不限篇数、不限单商品条数。
+        const runIds = [...root.querySelectorAll("input[data-bs-run]:checked")]
+          .map((box) => box.dataset.bsRun).filter(Boolean);
+        if (!runIds.length) {
+          toast("先勾选要处理的批次", "warn");
+          return;
+        }
+        const confirmed = await confirmAction(
+          `对选中的 ${runIds.length} 个批次批量排队搜推发布？`
+          + "会自动挑出「已出图、且搜推未发或失败」的篇，逐篇串行排队；"
+          + "已发布、坑位已满或勾选不足 3 张的篇会跳过。", { okText: "开始排队", danger: true });
+        if (!confirmed) return;
+        view.busy = true;
+        let queued = 0, failed = 0, skipped = 0, batches = 0, copyBlocked = 0;
+        const failures = [];
+        try {
+          for (const runId of runIds) {
+            let detail = null;
+            try {
+              detail = await ws.buyershowState(runId);
+            } catch (error) {
+              failures.push(`${runId}：读取失败 ${error.message || ""}`);
+              continue;
+            }
+              try {
+            batches += 1;
+            const all = Array.isArray(detail.posts) ? detail.posts : [];
+            const todo = (Array.isArray(all) ? all : []).filter((post) => post && post.status === "generated"
+              && !["published", "slot_full"].includes(String(post.soutui_status || "")));
+            skipped += all.length - todo.length;
+            for (const post of todo) {
+              if (!post || !post.product_id) { failed += 1; continue; }
+              if (post.copy_issue) { copyBlocked += 1; continue; }
+              const { keep } = imageSelection(post);
+              if (keep.length < 3) { skipped += 1; continue; }
+              try {
+                await ws.buyershowSoutuiImage({
+                  run_id: runId, product_id: post.product_id, idx: post.idx,
+                  dry_run: false, picks: keep.length === post.image_urls.length ? null : keep,
+                });
+                queued += 1;
+              } catch (error) {
+                failed += 1;
+                if (failures.length < 10) {
+                  failures.push(`${runId} ${post.product_id}#${post.idx}：${error.message || "排队失败"}`);
+                }
+              }
+            }
+              } catch (error) {
+                // 单个批次出错不影响后面的批次
+                failures.push(`${runId}：该批次处理异常，已跳过（${error.message || ""}）`);
+                continue;
+              }
+          }
+        } finally {
+          view.busy = false;
+        }
+        toast(`已排队 ${queued} 篇｜跳过 ${skipped} 篇（已发布、坑位满或选图不足）`
+          + (copyBlocked ? `｜面料不符拦下 ${copyBlocked} 篇（进批次点「按商品标题重写」）` : "")
+          + `｜失败 ${failed} 篇｜处理 ${batches} 个批次`, failed || copyBlocked ? "warn" : "ok");
+        if (failures.length) console.warn("[bs-batch-runs-soutui]", failures);
+        await ctx.reload();
+        return;
+      }
       if (action === "bs-batch-soutui") {
         const boxes = [...root.querySelectorAll("input[data-bs-pick]:checked")];
+        const copyBlocked = boxes.filter((box) => box.dataset.copy === "1"
+          && !["queued", "published"].includes(String(box.dataset.soutui || ""))).length;
+        if (copyBlocked) toast(`跳过 ${copyBlocked} 篇：文案面料和商品不符，先点「按商品标题重写文案」`, "warn");
         const picked = boxes
           .filter((box) => !["queued", "published"].includes(String(box.dataset.soutui || "")))
+          .filter((box) => box.dataset.copy !== "1")
           .map((box) => ({ product_id: box.dataset.pid, idx: Number(box.dataset.idx) }));
-        const skipSoutui = boxes.length - picked.length;
+        const skipSoutui = boxes.length - picked.length - copyBlocked;
+        if (!picked.length && copyBlocked) return;
         if (!picked.length) {
           toast(skipSoutui
             ? `勾选的 ${skipSoutui} 篇都已经发过搜推了`
@@ -633,9 +913,15 @@ function bind(root, ctx, info = {}) {
         if (skipSoutui) toast(`跳过 ${skipSoutui} 篇（已发过搜推）`, "ok");
         const plan = picked.map((item) => ({
           ...item, picks: picksForPost(root, item.product_id, item.idx),
-        }));
+        })).filter(item => !item.picks || item.picks.length >= 3);
+        const short = picked.length - plan.length;
+        if (!plan.length) {
+          toast("搜推至少需勾选 3 张，请先补图", "err");
+          return;
+        }
         const ok = await confirmAction(
           `批量真发布到「搜推素材 · 发图文」，共 ${plan.length} 篇`
+          + (short ? `，跳过不足 3 张的 ${short} 篇` : "")
           + `（走图片空间选图 + 关联商品，逐篇执行，约 2 分钟/篇）。`,
           { okText: "开始发布", danger: true });
         if (!ok) return;
@@ -690,8 +976,8 @@ function bind(root, ctx, info = {}) {
       if (action === "bs-soutui-image") {
         const dryRun = data.dry === "1";
         const picks = picksForPost(root, data.pid, Number(data.idx));
-        if (picks && picks.length === 0) {
-          toast("这张图墙里没勾任何图，至少勾一张再发", "err");
+        if (picks && picks.length < 3) {
+          toast("搜推至少需勾选 3 张，请先补图", "err");
           return;
         }
         const linkInput = root.querySelector("#bs-link-product");
@@ -722,14 +1008,154 @@ function bind(root, ctx, info = {}) {
           toast("找不到这一篇", "err");
           return;
         }
-        const topics = (post.topics || []).join(" ");
-        const text = `${post.title || ""}\n${post.body || ""}\n${topics}`.trim();
+        const guanghe = data.channel === "guanghe";
+        const title = String(post.title || "").slice(0, guanghe ? 30 : 20);
+        const body = String(post.body || "");
+        const topics = guanghe ? (post.topics || [])
+          .map((topic) => String(topic).trim().replace(/^#+\s*/, ""))
+          .filter(Boolean).map((topic) => `#${topic}`).slice(0, 6).join(" ") : "";
+        const text = [title, body, topics].filter(Boolean).join("\n").trim();
         try {
           await navigator.clipboard.writeText(text);
-          toast("文案已复制（标题+正文+话题）", "ok");
+          toast(guanghe ? "已复制光合文案" : "已复制搜推文案", "ok");
         } catch {
           toast("剪贴板不可用，请手动从下方正文复制", "err");
         }
+        return;
+      }
+      if (action === "bs-find-kind" || action === "bs-find-go") {
+        if (action === "bs-find-kind") view.find.kind = data.kind;
+        view.find.q = (root.querySelector("#bs-find-q")?.value || "").trim();
+        view.find.days = Number(root.querySelector("#bs-find-days")?.value || 0);
+        await ctx.reload();
+        return;
+      }
+      if (action.startsWith("bs-find-")) {
+        const found = await ws.buyershowFind(view.find);
+        const byKey = new Map((found.rows || []).map((row) => [`${row.run_id}|${row.product_id}|${row.idx}`, row]));
+        const chosen = [...root.querySelectorAll("input[data-bs-find]:checked")]
+          .map((box) => byKey.get(`${box.dataset.id}|${box.dataset.pid}|${box.dataset.idx}`)).filter(Boolean);
+        if (!chosen.length) {
+          toast("先勾选要处理的篇（可以点「全选」）", "err");
+          return;
+        }
+        if (action === "bs-find-copyids") {
+          const ids = [...new Set(chosen.map((row) => row.product_id))];
+          try {
+            await navigator.clipboard.writeText(ids.join("\n"));
+            toast(`已复制 ${ids.length} 个商品 ID`, "ok");
+          } catch {
+            toast("剪贴板不可用", "err");
+          }
+          return;
+        }
+        const results = { done: 0, skipped: [], failed: [] };
+        const name = (row) => `${row.product_id}#${row.idx}`;
+        let plan = [];
+        let question = "";
+        if (action === "bs-find-soutui") {
+          for (const row of chosen) {
+            const keep = findKeep(row);
+            if (row.status !== "generated" || row.regen_plan) results.skipped.push(`${name(row)}：还没出完图`);
+            else if (["published", "queued"].includes(row.soutui_status)) results.skipped.push(`${name(row)}：已发过/发布中`);
+            else if (row.copy_issue) results.skipped.push(`${name(row)}：面料不符，先重写文案`);
+            else if (keep.length < 3) results.skipped.push(`${name(row)}：好图不够 3 张，先重出坏图`);
+            else plan.push({ row, picks: keep.length === row.images ? null : keep });
+          }
+          question = `把 ${plan.length} 篇排进搜推图文真发布（被标劣质的图自动不勾）`;
+        } else if (action === "bs-find-regen") {
+          const retryRuns = new Set();
+          for (const row of chosen) {
+            if (["failed", "unconfirmed"].includes(row.status)) retryRuns.add(row.run_id);
+            else if (row.status === "generated" && row.bad.length && row.provider === "jimeng" && !row.regen_plan) {
+              plan.push({ row, slots: row.bad.map((n) => n - 1) });
+            } else results.skipped.push(`${name(row)}：没有定位到坏图（或不是即梦通道）`);
+          }
+          plan = plan.concat([...retryRuns].map((runId) => ({ retryRun: runId })));
+          const images = plan.reduce((sum, item) => sum + (item.slots ? item.slots.length : 0), 0);
+          question = `重出 ${plan.filter((item) => item.slots).length} 篇里被标劣质的 ${images} 张`
+            + (retryRuns.size ? `，并重排 ${retryRuns.size} 个批次里出图失败的篇` : "")
+            + "（会消耗即梦积分）";
+        } else if (action === "bs-find-rewrite") {
+          for (const row of chosen) {
+            if (row.status !== "generated") results.skipped.push(`${name(row)}：还没出完图`);
+            else if (row.soutui_status === "published" || row.publish === "published") results.skipped.push(`${name(row)}：已发布，不改`);
+            else plan.push({ row });
+          }
+          question = `按商品标题重写 ${plan.length} 篇的标题、正文和话题（原文案会被替换）`;
+        }
+        // 上次点过「确认」但没确认成功的：可能已经发出去了，单独问一次（默认不重发，免得重复发布）
+        if (action === "bs-find-soutui") {
+          const risky = plan.filter((item) => /确认」?没点成|确认没点成/.test(item.row.reason || ""));
+          if (risky.length) {
+            const also = await confirmAction(`其中 ${risky.length} 篇上次已经点过「确认」但没确认成功，`
+              + "可能其实已经发出去了，重发可能重复。也一起重发吗？（建议先去平台搜推素材列表核对）",
+            { okText: "也重发", cancelText: "跳过这些" });
+            if (!also) {
+              plan = plan.filter((item) => !risky.includes(item));
+              risky.forEach((item) => results.skipped.push(`${name(item.row)}：上次点过确认，已跳过`));
+            }
+          }
+        }
+        if (!plan.length) {
+          toast(`没有可处理的篇：${results.skipped.slice(0, 3).join("；")}`, "err");
+          return;
+        }
+        const ok = await confirmAction(question
+          + (results.skipped.length ? `；跳过 ${results.skipped.length} 篇（${results.skipped.slice(0, 2).join("；")}…）` : "")
+          + "。", { okText: "开始", danger: action !== "bs-find-rewrite" });
+        if (!ok) return;
+        view.busy = true;
+        try {
+          for (const item of plan) {
+            const row = item.row;
+            try {
+              if (action === "bs-find-soutui") {
+                await ws.buyershowSoutuiImage({ run_id: row.run_id, product_id: row.product_id, idx: row.idx,
+                  dry_run: false, picks: item.picks });
+              } else if (action === "bs-find-regen" && item.retryRun) {
+                await ws.buyershowRetry({ run_id: item.retryRun, collect: true });
+              } else if (action === "bs-find-regen") {
+                await ws.buyershowRegenerate({ run_id: row.run_id, product_id: row.product_id, idx: row.idx,
+                  replace_indices: item.slots, image_revision: row.image_revision });
+              } else {
+                await ws.buyershowRewriteCopy({ run_id: row.run_id, product_id: row.product_id, idx: row.idx, all: true });
+              }
+              results.done += 1;
+            } catch (error) {
+              results.failed.push(`${row ? name(row) : item.retryRun}：${error.message || "失败"}`);
+            }
+          }
+        } finally {
+          view.busy = false;
+        }
+        toast(`完成 ${results.done} 项`
+          + (results.skipped.length ? `，跳过 ${results.skipped.length} 篇` : "")
+          + (results.failed.length ? `，失败 ${results.failed.length} 项：${results.failed.slice(0, 2).join("；")}` : ""),
+        results.failed.length ? "err" : "ok");
+        if (results.skipped.length || results.failed.length) {
+          console.warn("[跨批次处理]", { skipped: results.skipped, failed: results.failed });
+        }
+        await ctx.reload();
+        return;
+      }
+      if (action === "bs-rewrite") {
+        const single = Boolean(data.pid);
+        const ok = await confirmAction(single
+          ? `按商品标题重写第 ${data.idx} 篇的标题、正文和话题？面料只用商品标题里的词，原文案会被替换。`
+          : "把这批里面料和商品标题对不上的篇全部按商品标题重写？已发布的篇不动。",
+        { okText: "重写" });
+        if (!ok) return;
+        view.busy = true;
+        try {
+          const result = await ws.buyershowRewriteCopy(single
+            ? { run_id: data.id, product_id: data.pid, idx: Number(data.idx) }
+            : { run_id: data.id || view.runId });
+          toast(result.message || "已重写", result.skipped && result.skipped.length ? "warn" : "ok");
+        } finally {
+          view.busy = false;
+        }
+        await ctx.reload();
         return;
       }
       if (action === "bs-mark") {
@@ -746,32 +1172,59 @@ function bind(root, ctx, info = {}) {
         return;
       }
       if (action === "bs-retry") {
+        const idx = Number(data.idx);
+        const post = idx ? info.detail?.posts?.find(row =>
+          String(row.product_id) === data.pid && Number(row.idx) === idx) : null;
+        const slots = post?.replace_indices || [];
+        const scope = idx ? `商品 ${data.pid} 第 ${idx} 篇` : "这批失败的篇";
         const ok = await confirmAction(
-          "重排这批里失败的篇：会先给缺主图的商品采一次素材，能取到主图的篇重新排队生成（"
-          + "「即梦」通道会消耗即梦积分）。", { okText: "重排" });
+          `重排${scope}？` + (slots.length ? `只重试第 ${slots.map(i => i + 1).join("、")} 张。` : "")
+          + "缺主图时会尝试采集，出图会消耗对应通道的积分。", { okText: "重排" });
         if (!ok) return;
         view.busy = true;
-        const result = await ws.buyershowRetry({ run_id: data.id, collect: true });
-        view.busy = false;
+        toast("正在检查参考图并重排…");
+        const result = await ws.buyershowRetry({ run_id: data.id, collect: true,
+          ...(idx ? { products: [data.pid], idx } : {}) });
         const queued = (result.collect || []).filter((row) => row.rpa_id).length;
-        const skipped = (result.collect_skipped || []).length;
-        toast(`已重排 ${fmt.n((result.retried || []).length)} 个商品｜派采集 ${fmt.n(queued)} 个`
-          + `${skipped ? `｜跳过采集 ${fmt.n(skipped)} 个（已有素材/已在采集）` : ""}`
-          + `｜仍缺主图 ${fmt.n((result.missing || []).length)} 个`
-          + (queued ? "｜采集跑完会自动重排，不用再点" : ""), "ok");
+        const pending = (result.collect_skipped || []).filter(row => row.reason === "采集已排队").length;
+        const retried = result.retried_posts;
+        const messages = [];
+        if (retried) messages.push(`已重排 ${fmt.n(retried)} 篇`);
+        else if (result.retried?.length) messages.push(`已重排 ${fmt.n(result.retried.length)} 个商品`);
+        if (queued || pending) messages.push(`${fmt.n(queued + pending)} 个商品等待采集`);
+        else if (result.missing?.length) messages.push(`${fmt.n(result.missing.length)} 个商品缺少主图`);
+        const failures = [...(result.failed || []), ...(result.collect || []).filter(row => row.error)];
+        failures.slice(0, 2).forEach(row => messages.push(`${row.product_id}：${row.error}`));
+        if (failures.length > 2) messages.push(`另有 ${failures.length - 2} 个商品未能重排或采集`);
+        toast(messages.join("｜") || "没有可重排的失败篇，请核对当前状态",
+          failures.length || !retried ? "warn" : "ok");
+        view.busy = false;
         await ctx.reload();
         return;
       }
       if (action === "bs-regen") {
+        const post = info.detail?.posts?.find(row =>
+          String(row.product_id) === data.pid && Number(row.idx) === Number(data.idx));
+        if (!Array.isArray(post?.replace_indices)) {
+          toast("中台尚未加载按张补图功能，请重启中台并刷新页面后再试", "err");
+          return;
+        }
+        const picks = picksForPost(root, data.pid, Number(data.idx));
+        const partial = data.provider === "jimeng" && picks?.length > 0;
+        const slots = [0, 1, 2, 3].filter(i => !partial || !picks.includes(i));
+        const positions = list => list.map(i => i + 1).join("、");
         const ok = await confirmAction(
-          `重出第 ${data.idx} 篇？会用商品素材里【最干净的那张主图】重新生成`
-          + "（自动跳过带促销贴图的图），会重新扣一次积分，旧图作废。",
-          { danger: true, okText: "重出这篇" });
+          `商品 ${data.pid} 第 ${data.idx} 篇，` + (partial
+            ? `保留第 ${positions(picks)} 张，只重出第 ${positions(slots)} 张。`
+            : "整篇 4 张全部重新生成。")
+          + "结果写回原篇，会消耗积分，是否继续？",
+          { danger: true, okText: partial ? `补图 ${slots.length} 张` : "重出 4 张" });
         if (!ok) return;
         view.busy = true;
         try {
           const result = await ws.buyershowRegenerate({
             run_id: data.id || view.runId, product_id: data.pid, idx: Number(data.idx),
+            replace_indices: slots, image_revision: data.revision,
           });
           toast(result.message || "已打回重出", "ok");
           await ctx.reload();
@@ -846,29 +1299,7 @@ function bind(root, ctx, info = {}) {
   if (styleNode) {
     styleNode.addEventListener("change", () => saveGen({ style_extra: styleNode.value }, "风格补充词"));
   }
-  // 图墙勾选：记录到 view.picks（key = 商品ID:篇号），并在图注里显示「已选 N」
-  const syncImagePicks = () => {
-    const groups = {};
-    root.querySelectorAll("input[data-bs-img]").forEach((box) => {
-      const key = box.dataset.key || "";
-      groups[key] = groups[key] || [];
-      if (box.checked) groups[key].push(Number(box.dataset.i) || 0);
-    });
-    for (const [key, list] of Object.entries(groups)) {
-      const all = root.querySelectorAll(`input[data-bs-img][data-key="${key}"]`).length;
-      view.picks[key] = list;
-      const label = root.querySelector(`[data-bs-count="${key}"]`);
-      if (label) {
-        label.textContent = !list.length
-          ? "未勾选（不发）"
-          : (list.length === all ? `已选 ${list.length}/${all}（整套）` : `已选 ${list.length}/${all}`);
-      }
-    }
-  };
-  root.querySelectorAll("input[data-bs-img]").forEach((box) => {
-    box.addEventListener("change", syncImagePicks);
-  });
-  syncImagePicks();
+  bindImagePicks(root, info.detail);
   // 勾选联动：全选 / 计数（批量光合发布用）
   const pickBoxes = () => [...root.querySelectorAll("input[data-bs-pick]:not(:disabled)")];
   const syncPickCount = () => {
@@ -922,10 +1353,130 @@ function bind(root, ctx, info = {}) {
     });
   }
   syncPickCount();
-  // 图墙：点开看大图
-  root.querySelectorAll(".bs-item img").forEach((node) => {
-    node.addEventListener("click", () => window.open(node.src, "_blank", "noopener"));
+  // 表格按筛选后的可见顺序浏览，图墙仍浏览整批。两处都展示原图。
+  bindGallery(root.querySelectorAll("[data-bs-preview]"), node => ({
+    src: node.dataset.bsPreview, alt: node.title,
+  }));
+  bindGallery(root.querySelectorAll(".bs-item img"), node => {
+    const caption = node.closest("figure")?.querySelector("figcaption");
+    const text = (caption?.innerText || node.alt || "").replace(/\s+/g, " ").trim();
+    return {src: node.src, alt: text};
   });
   void view.images;
   void view.titles;
+}
+
+function bindImagePicks(root, detail) {
+  const posts = new Map((detail?.posts || []).map(post => [`${post.product_id}:${post.idx}`, post]));
+  const update = (key, keep) => {
+    const post = posts.get(key);
+    const total = (post.image_urls || []).length;
+    root.querySelectorAll(`[data-bs-count="${key}"]`).forEach(label => {
+      label.textContent = `已选 ${keep.length}/${total}`;
+    });
+    const button = root.querySelector(`[data-act="bs-regen"][data-pid="${post.product_id}"][data-idx="${post.idx}"]`);
+    if (button?.dataset.provider === "jimeng") button.textContent = regenLabel(keep.length, total);
+  };
+  for (const [key, post] of posts) update(key, imageSelection(post).keep);
+  root.querySelectorAll("input[data-bs-img], input[data-bs-thumb]").forEach(box => {
+    box.addEventListener("change", () => {
+      const { key, i } = box.dataset;
+      const post = posts.get(key);
+      const { version, keep } = imageSelection(post);
+      const chosen = new Set(keep);
+      if (box.checked) chosen.add(Number(i));
+      else chosen.delete(Number(i));
+      const list = [...chosen].sort((a, b) => a - b);
+      view.picks[key] = { version, keep: list };
+      root.querySelectorAll(`input[data-key="${key}"][data-i="${i}"]`).forEach(other => {
+        other.checked = box.checked;
+      });
+      update(key, list);
+    });
+  });
+}
+
+/* ---------------------------------------------------------------- 审片灯箱
+ * 批次表格和出图结果共用本页预览，方向键左右切换、Esc 关闭。
+ * 只建一个 DOM 节点反复复用（批次刷新后重新绑定时也不会堆积）。
+ */
+let lightboxNode = null;
+let lightboxItems = [];
+let lightboxAt = 0;
+let lightboxKeyHandler = null;
+
+function bindGallery(nodes, getItem) {
+  const items = Array.from(nodes, getItem);
+  nodes.forEach((node, index) => {
+    node.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openLightbox(items, index);
+    });
+  });
+}
+
+function ensureLightbox() {
+  if (lightboxNode && document.body.contains(lightboxNode)) return lightboxNode;
+  const box = document.createElement("div");
+  box.className = "bs-lightbox";
+  box.innerHTML = `
+    <button class="bs-lb-close" type="button" aria-label="关闭">×</button>
+    <button class="bs-lb-prev" type="button" aria-label="上一张">‹</button>
+    <img alt="" />
+    <button class="bs-lb-next" type="button" aria-label="下一张">›</button>
+    <div class="bs-lb-caption"></div>`;
+  // 点背景空白处关闭；点图片本身不关（方便细看）
+  box.addEventListener("click", (event) => {
+    if (event.target === box) closeLightbox();
+  });
+  box.querySelector(".bs-lb-close").addEventListener("click", closeLightbox);
+  box.querySelector(".bs-lb-prev").addEventListener("click", () => stepLightbox(-1));
+  box.querySelector(".bs-lb-next").addEventListener("click", () => stepLightbox(1));
+  document.body.appendChild(box);
+  lightboxNode = box;
+  return box;
+}
+
+function paintLightbox() {
+  if (!lightboxNode) return;
+  const item = lightboxItems[lightboxAt];
+  if (!item) return;
+  const img = lightboxNode.querySelector("img");
+  img.src = item.src;
+  img.alt = item.alt || "";
+  lightboxNode.querySelector(".bs-lb-caption").textContent =
+    `${item.alt || ""}　${lightboxAt + 1} / ${lightboxItems.length}　（← → 切换，Esc 关闭）`;
+}
+
+function stepLightbox(delta) {
+  if (!lightboxItems.length) return;
+  lightboxAt = (lightboxAt + delta + lightboxItems.length) % lightboxItems.length;
+  paintLightbox();
+}
+
+function closeLightbox() {
+  if (lightboxNode) lightboxNode.classList.remove("open");
+  if (lightboxKeyHandler) {
+    document.removeEventListener("keydown", lightboxKeyHandler, true);
+    lightboxKeyHandler = null;
+  }
+}
+
+function openLightbox(items, startAt) {
+  if (!items || !items.length) return;
+  ensureLightbox();
+  lightboxItems = items;
+  lightboxAt = Math.max(0, Math.min(Number(startAt) || 0, items.length - 1));
+  paintLightbox();
+  lightboxNode.classList.add("open");
+  if (!lightboxKeyHandler) {
+    // 捕获阶段拦截，避免被页面其他快捷键先吃掉
+    lightboxKeyHandler = (event) => {
+      if (event.key === "Escape") { event.preventDefault(); closeLightbox(); return; }
+      if (event.key === "ArrowLeft") { event.preventDefault(); stepLightbox(-1); return; }
+      if (event.key === "ArrowRight") { event.preventDefault(); stepLightbox(1); }
+    };
+    document.addEventListener("keydown", lightboxKeyHandler, true);
+  }
 }
