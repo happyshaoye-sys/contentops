@@ -238,9 +238,9 @@ class CopyRoutingTest(BaseCase):
         self.assertEqual(rows["100000000002"]["status"], "submitted")
         self.assertEqual(rows["100000000002"]["title"], "素材大师标题")
         self.assertFalse(any(call[0] == "scene_plan" for call in self.client.calls))
-        self.assertEqual(self.submit.call_args_list[0].kwargs["timeout"], buyershow.client.COPY_TIMEOUT)
+        self.assertEqual(self.submit.call_args_list[0].kwargs["timeout"], buyershow.COPY_WAIT_DEFAULT)
 
-        self.clock.return_value += buyershow.client.COPY_TIMEOUT + 1
+        self.clock.return_value += buyershow.COPY_WAIT_DEFAULT + 1
         buyershow.tick(self.connection)
         rows = {row["product_id"]: row for row in self.posts(run_id)}
         self.assertEqual(rows["100000000001"]["status"], "submitted")
@@ -260,7 +260,9 @@ class CopyRoutingTest(BaseCase):
         self.assertEqual(len(copies), 4)
         self.assertEqual(len({copy["title"] for copy in copies}), 4)
         self.assertEqual(len({copy["body"] for copy in copies}), 4)
-        self.assertEqual(copies[0], seed)
+        self.assertEqual({key: copies[0][key] for key in ("title", "body", "topics")}, seed)
+        self.assertEqual(copies[0]["source"], "beicai")
+        self.assertEqual(copies[1]["source"], "local")
         self.submit.assert_called_once()
 
 

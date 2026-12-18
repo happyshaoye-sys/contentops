@@ -46,6 +46,12 @@ ASPECT = "3:4"
 LOGGER = logging.getLogger(__name__)
 COPY_WORKERS = 4
 COPY_TITLE_LIMIT = 20
+# 素材大师文案的等待预算（秒，可在设置里改 `buyershow_copy_wait`）。2026-12-18 任务书 §4：
+# 线上实测同一接口 15 秒常拿不到完整 3 套（1106735834470 要 31.8 秒），所以默认放到 45 秒；
+# 到点没回就用本地稿补齐缺的那几套，不阻塞调度线程。
+COPY_WAIT_DEFAULT = 45
+COPY_WAIT_RANGE = (10, 180)
+COPY_DEDUPE_DAYS = 30
 _COPY_POOL = ThreadPoolExecutor(max_workers=COPY_WORKERS, thread_name_prefix="buyershow-copy")
 # 仅编排线程读写这些表。文案线程只发 HTTP，不连接数据库。
 _COPY_JOBS = {}
@@ -160,6 +166,9 @@ def ensure_tables(connection):
     item_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_items)")}
     if "image_provided" not in item_columns:
         connection.execute("ALTER TABLE buyershow_items ADD COLUMN image_provided INTEGER DEFAULT 0")
+    if "copy_meta" not in item_columns:
+        # 文案来源/耗时/候选数/兜底原因/核心卖点/去重结果（JSON）：任务书 §4 要求能追清楚
+        connection.execute("ALTER TABLE buyershow_items ADD COLUMN copy_meta TEXT DEFAULT ''")
 
 
 def soutui_detail(status, payload, result):
@@ -647,72 +656,189 @@ def _discard_copy_job(key):
         _COPY_EXPIRED.add(future)
 
 
-def _poll_copy_request(origin, token, run_id, product_id, input_key):
+def copy_wait_seconds(connection) -> int:
+    """素材大师文案的等待预算（秒）。到点没回就用本地稿补缺，调度线程不等外部 I/O。"""
+    try:
+        value = int(db.get_setting(connection, "buyershow_copy_wait", COPY_WAIT_DEFAULT))
+    except (TypeError, ValueError):
+        value = COPY_WAIT_DEFAULT
+    return max(COPY_WAIT_RANGE[0], min(COPY_WAIT_RANGE[1], value))
+
+
+def _poll_copy_request(origin, token, run_id, product_id, input_key, budget=None):
+    """返回 (候选列表, 兜底原因)：候选 None = 还在预算内等待，调度器先推进别的商品。
+
+    原因取值：""（拿到上游稿）/ timeout / error / empty / busy —— 记进 copy_meta 供追溯。
+    """
     key = (run_id, product_id, input_key)
+    budget = int(budget or client.COPY_TIMEOUT)
     now = time.monotonic()
     if key not in _COPY_JOBS:
         active = sum(not future.done() for future, _deadline in _COPY_JOBS.values())
         if active + len(_COPY_EXPIRED) >= COPY_WORKERS:
             # 仍有正常请求时等下一轮。若线程都被超时连接占住，直接走本地文案。
-            return [] if len(_COPY_EXPIRED) >= COPY_WORKERS else None
-        future = _COPY_POOL.submit(client.copy, origin, token, input_key, timeout=client.COPY_TIMEOUT)
-        _COPY_JOBS[key] = (future, now + client.COPY_TIMEOUT)
+            return ([], "busy") if len(_COPY_EXPIRED) >= COPY_WORKERS else (None, "")
+        future = _COPY_POOL.submit(client.copy, origin, token, input_key, timeout=budget)
+        _COPY_JOBS[key] = (future, now + budget)
 
     future, deadline = _COPY_JOBS[key]
     if future.done():
         del _COPY_JOBS[key]
         try:
-            return future.result()
+            result = list(future.result() or [])
         except Exception as error:
             LOGGER.warning("素材大师文案调用失败，改用本地文案（%s）", type(error).__name__)
-            return []
+            return [], "error"
+        return (result, "") if result else ([], "empty")
     if now < deadline:
-        return None
+        return None, ""
     _discard_copy_job(key)
-    LOGGER.warning("素材大师文案超过 %s 秒，改用本地文案", client.COPY_TIMEOUT)
-    return []
+    LOGGER.warning("素材大师文案超过 %s 秒，改用本地文案", budget)
+    return [], "timeout"
+
+
+# ------------------------------------------------------------ 文案去重与渠道规则
+TAG_RE = re.compile(r"#[^#\s，。,.!！?？；;]{1,16}")
+
+
+def strip_topics(text: str) -> str:
+    """去掉正文里的 #话题（搜推图文要求标题和正文都不带话题）。"""
+    body = TAG_RE.sub(" ", str(text or ""))
+    return re.sub(r"\s{2,}", " ", body).strip()
+
+
+def soutui_copy(title: str, body: str) -> tuple[str, str]:
+    """搜推图文：标题和正文都不带话题（话题只走光合）。"""
+    return strip_topics(str(title or ""))[:COPY_TITLE_LIMIT], strip_topics(str(body or ""))[:1000]
+
+
+def guanghe_caption(body: str, topics=()) -> str:
+    """光合图文：正文后面补话题，正文里已经有的不再追加，话题本身去重。"""
+    text = str(body or "").strip()
+    present = {tag.casefold() for tag in TAG_RE.findall(text)}
+    extra = []
+    for raw in topics or []:
+        tag = str(raw or "").strip()
+        if not tag:
+            continue
+        if not tag.startswith("#"):
+            tag = f"#{tag}"
+        if tag.casefold() in present or tag in extra:
+            continue
+        extra.append(tag)
+    return (text + (" " + " ".join(extra) if extra else "")).strip()[:1000]
+
+
+def _copy_key(text: str) -> str:
+    """标准化后用于判重：去掉话题、空白和标点，大小写折叠。"""
+    return re.sub(r"[\W_]+", "", strip_topics(text)).casefold()
+
+
+def recent_copy_keys(connection, shop_id, product_id, *, days=COPY_DEDUPE_DAYS,
+                     exclude_run_id=""):
+    """同店同商品近 N 天已经用过的标题/正文（含其他批次），用于判重。
+
+    只排除本次正在排的批次（exclude_run_id），跨批次重复一律算重复。
+    """
+    keys = {"titles": set(), "bodies": set()}
+    try:
+        rows = connection.execute(
+            "SELECT p.run_id, p.title, p.body FROM buyershow_posts p"
+            " JOIN buyershow_runs r ON r.run_id=p.run_id"
+            " WHERE r.shop_id=? AND p.product_id=? AND r.created_at>=datetime('now', ?)"
+            " AND p.run_id<>?",
+            (str(shop_id or ""), str(product_id), f"-{int(days)} days", str(exclude_run_id or ""))).fetchall()
+    except sqlite3.OperationalError:
+        return keys
+    for row in rows:
+        title_key, body_key = _copy_key(row["title"] or ""), _copy_key(row["body"] or "")
+        if title_key:
+            keys["titles"].add(title_key)
+        if body_key:
+            keys["bodies"].add(body_key)
+    return keys
 
 
 def _plan_copy(connection, origin, token, run, item_row):
-    """返回 None 表示仍在等待上游，请调度器继续推进其他商品。"""
-    from . import copy_writer
+    """返回 None 表示仍在等待上游，请调度器继续推进其他商品。
+
+    任务书 §4 的取舍：场景永远走本地；素材大师文案异步等（预算 `buyershow_copy_wait`，默认 45 秒），
+    到点没回、报错或候选不足，只用**本地稿补齐缺的那几套**；本地稿同样过文案校验和去重；
+    已落库的候选不再被改写（tick 里 copies 非空就不会再进来）。
+    """
+    from . import copy_guard, copy_writer
 
     run_id, product_id = run["run_id"], item_row["product_id"]
+    shop_id = str(run.get("shop_id") or "")
     count = count_of(run, product_id)
+    started = time.monotonic()
+    budget = copy_wait_seconds(connection)
     upstream = []
+    fallback = ""
     if copy_provider_of(connection) == "beicai":
-        upstream = _poll_copy_request(origin, token, run_id, product_id, item_row["input_oss_key"])
+        upstream, fallback = _poll_copy_request(origin, token, run_id, product_id,
+                                                item_row["input_oss_key"], budget=budget)
         if upstream is None:
             return None
+    else:
+        fallback = "local_provider"
 
-    variants, titles, bodies = [], set(), set()
+    profile = _local_profile(product_id, shop_id)
+    product_title = str(profile.get("title") or "")
+    points = copy_writer.selling_points(product_title)
+    used_recent = recent_copy_keys(connection, shop_id, product_id, exclude_run_id=run_id)
+    variants, titles, bodies, angles = [], set(), set(), []
+    dropped = {"duplicate": 0, "guard": 0}
 
-    def add_unique(candidates):
-        for variant in candidates:
+    def add_unique(candidates, source):
+        for candidate in candidates:
             if len(variants) >= count:
                 break
-            title = variant["title"].strip()[:COPY_TITLE_LIMIT]
-            body = variant["body"].strip()[:1000]
-            title_key = re.sub(r"[\W_]+", "", title).casefold()
-            body_key = re.sub(r"[\W_]+", "", body).casefold()
-            if not title_key or not body_key or title_key in titles or body_key in bodies:
+            title = str(candidate.get("title") or "").strip()[:COPY_TITLE_LIMIT]
+            body = str(candidate.get("body") or "").strip()[:1000]
+            title_key, body_key = _copy_key(title), _copy_key(body)
+            if not title_key or not body_key:
                 continue
-            variants.append(dict(variant, title=title, body=body))
+            if title_key in titles or body_key in bodies:
+                dropped["duplicate"] += 1
+                continue
+            if title_key in used_recent["titles"] or body_key in used_recent["bodies"]:
+                dropped["duplicate"] += 1
+                continue
+            issues = copy_guard.problems(product_title, title, body, candidate.get("topics") or [])
+            if issues:
+                dropped["guard"] += 1
+                continue
+            angle = str(candidate.get("angle") or "").strip()
+            if not angle and points:
+                # 同商品的多篇按卖点轮转：第 1 篇讲第 1 个卖点，第 2 篇换下一个
+                angle = points[len(variants) % len(points)]
+            variants.append(dict(candidate, title=title, body=body, source=source, angle=angle))
             titles.add(title_key)
             bodies.add(body_key)
+            if angle and angle not in angles:
+                angles.append(angle)
 
-    add_unique(upstream)
+    add_unique(upstream, "beicai")
+    filled = "beicai" if len(variants) >= count else "mixed" if variants else "local"
     if len(variants) < count:
-        profile = _local_profile(product_id, run.get("shop_id") or "")
         try:
             scenes = json.loads(item_row["scenes"] or "[]")
         except (TypeError, ValueError):
             scenes = []
-        add_unique(copy_writer.write(profile, scenes, count * 2, seed=f"{run_id}|{product_id}"))
+        add_unique(copy_writer.write(profile, scenes, count * 4, seed=f"{run_id}|{product_id}"),
+                   "local")
+        if not fallback and len(variants) < count:
+            fallback = "candidates_short"
 
+    meta = {"source": filled, "required": count, "candidates": len(upstream),
+            "fallback": fallback, "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "budget_s": budget, "angles": angles, "points": points[:3], "dropped": dropped,
+            "duplicate_keys": len(used_recent["titles"]) + len(used_recent["bodies"])}
     connection.execute(
-        "UPDATE buyershow_items SET copies=?, updated_at=? WHERE run_id=? AND product_id=?",
-        (json.dumps(variants, ensure_ascii=False), _now(), run_id, product_id))
+        "UPDATE buyershow_items SET copies=?, copy_meta=?, updated_at=? WHERE run_id=? AND product_id=?",
+        (json.dumps(variants, ensure_ascii=False), json.dumps(meta, ensure_ascii=False), _now(),
+         run_id, product_id))
     return variants
 
 

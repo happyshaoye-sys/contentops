@@ -28,6 +28,7 @@ const SETTING_FIELDS = [
   ["follow_cooldown_days", "关注触达冷却天数", "同一人群在该天数内不重复触达", "int"],
   ["flywheel_min_gmv", "业务飞轮 GMV 门槛（元）", "滚动窗口内 GMV 超过该值的商品才排图，默认 500", "float"],
   ["flywheel_gmv_days", "业务飞轮 GMV 滚动天数", "1 = 只看当天；7 = 近 7 日累计（默认）", "int"],
+  ["buyershow_copy_wait", "素材大师文案等待预算（秒）", "到点没回就用本地稿补齐缺的几套，10–180 秒；默认 45", "int"],
 ];
 
 const wired = new WeakSet();

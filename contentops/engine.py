@@ -1376,8 +1376,8 @@ def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True,
             "UPDATE buyershow_posts SET space_keyword=?, updated_at=?"
             " WHERE run_id=? AND product_id=? AND idx=?",
             (kanban_keyword, db.now(), run_id, str(product_id), int(idx)))
-    # 正文只放正文：话题由执行端在「话题」步骤单独填，拼进正文会重复一遍
-    caption = str(post["body"] or "").strip()
+    # 光合图文：正文后面补上相关话题（正文里已经有的不再追加、话题去重），任务书 §4
+    caption = buyershow.guanghe_caption(post["body"], topics)
     # 「关联商品」可以和出图商品不同：图是给 A 拍的，但要挂到 B 上发（运营会给这个 ID）
     link_id = str(link_product_id or product_id)
     payload = {
@@ -1476,7 +1476,8 @@ def enqueue_buyershow_guanghe_video(connection, run_id, product_id, idx, dry_run
         "link_product_id": link_id,
         "buyershow": {"run_id": run_id, "product_id": str(product_id), "idx": int(idx),
                       "link_product_id": link_id, "kind": "video"},
-        "task": {"title": str(post["title"] or "")[:30], "caption": str(post["body"] or "")[:1000],
+        "task": {"title": str(post["title"] or "")[:30],
+                 "caption": buyershow.guanghe_caption(post["body"], topics),
                  "tags": [str(item) for item in topics][:10], "product_id": link_id},
     }
     rpa_id = uuid4().hex
@@ -1761,8 +1762,9 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
                "space_keyword": space_keyword,
                # 没有关键词时的本地上传文件名前缀（弹层里按它搜回来）
                "local_keyword": local_keyword, "local_upload": bool(local_keyword),
-               "title": str(post["title"] or "")[:20],
-               "caption": str(post["body"] or "").strip()[:1000],
+               # 搜推图文：标题和正文都不带话题（话题只走光合），任务书 §4
+               "title": buyershow.soutui_copy(post["title"], post["body"])[0],
+               "caption": buyershow.soutui_copy(post["title"], post["body"])[1],
                "confirm": not bool(dry_run), "link_product_id": link_id,
                # 抽屉是「常驻 iframe」：上一轮折腾过的实例会变成僵尸（点上传区/添加商品有反应但
                # 弹层不挂载），所以每篇都先刷新素材中心，从干净页面开始（约 8 秒）

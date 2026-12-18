@@ -206,6 +206,7 @@ DEFAULTS = {
     "follow_cooldown_days": 7,
     "flywheel_min_gmv": 500.0,           # 业务飞轮：滚动 GMV 门槛（元），超过才排图
     "flywheel_gmv_days": 7,              # 业务飞轮：GMV 滚动窗口天数（1 = 只看当天）
+    "buyershow_copy_wait": 45,           # 素材大师文案等待预算（秒），到点用本地稿补缺
 }
 
 # 变体矩阵（文档 4.4）
