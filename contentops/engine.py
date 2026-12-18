@@ -1968,6 +1968,31 @@ def finish_soutui_video(connection, row, result):
     return state == "ok", str((result or {}).get("message") or "")[:200]
 
 
+def enqueue_page_mtop(connection, shop_id, api, data=None, *, url="", version="1.0", kind="GET",
+                      timeout=20000):
+    """诊断：让扩展在素材中心页面里用 lib.mtop 打一个任意接口（只读）。"""
+    payload = {"api": str(api), "data": data if isinstance(data, dict) else {}, "url": str(url or ""),
+               "version": str(version or "1.0"), "type": str(kind or "GET"), "timeout": int(timeout)}
+    rpa_id = uuid4().hex
+    connection.execute(
+        "INSERT INTO rpa_queue VALUES (?, '', ?, 'page_mtop', ?, 'queued', NULL, '', '{}', ?, ?)",
+        (rpa_id, shop_id, json.dumps(payload, ensure_ascii=False), db.now(), db.now()))
+    db.log(connection, shop_id, "rpa", "页面接口探测", "排队", detail=f"{payload['api']}｜{json.dumps(payload['data'], ensure_ascii=False)[:220]}")
+    return rpa_id
+
+
+def finish_page_mtop(connection, row, result):
+    state = str((result or {}).get("state") or "failed")
+    connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
+                       ("done" if state == "ok" else "failed",
+                        json.dumps(_trim_result(result), ensure_ascii=False)[:120000], db.now(),
+                        row["rpa_id"]))
+    message = str((result or {}).get("message") or "")
+    db.log(connection, row["shop_id"], "rpa", "页面接口探测",
+           "成功" if state == "ok" else "失败", detail=message[:300])
+    return state == "ok", message[:200]
+
+
 def enqueue_flywheel_slots(connection, shop_id, product_ids, day):
     """业务飞轮：让扩展批量读这些商品的搜推坑位（mtop 接口，不开标签页）。"""
     payload = {"shop_id": shop_id, "day": day, "product_ids": list(product_ids)}
@@ -2602,6 +2627,8 @@ def finish_rpa(connection, rpa_id, result):
         return finish_soutui_publish(connection, dict(row), result)
     if row["action"] == "flywheel_slots":
         return finish_flywheel_slots(connection, dict(row), result)
+    if row["action"] == "page_mtop":
+        return finish_page_mtop(connection, dict(row), result)
     if row["action"] in ("soutui_video", "soutui_image", "soutui_slots"):
         return finish_soutui_video(connection, dict(row), result)
     if row["action"] == "materials_cleanup":

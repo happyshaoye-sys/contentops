@@ -822,6 +822,11 @@ async function runItem(item) {
     await runSoutuiVideo(item, config, payload);
     return;
   }
+  if (item.action === "page_mtop") {
+    // 诊断：在素材中心页面里用 lib.mtop 打任意接口（只读）
+    await runPageMtop(item, config, payload);
+    return;
+  }
   if (item.action === "flywheel_slots") {
     // 业务飞轮：批量读搜推坑位（mtop 接口，不开标签页）
     await runFlywheelSlots(item, config, payload);
@@ -12103,6 +12108,84 @@ async function runAttachBasicVideo(item, config, payload) {
     }
   }
 }
+
+/** 诊断用：在素材中心页面里用页面自带的 lib.mtop 打任意 mtop 接口（只读、不改数据）。
+ *  payload: {api, data?, url?, version?, type?, timeout?, wait?}
+ *  为什么要它：Service Worker 直打 h5api 对 feeds.* 这类接口会被判 ILLEGAL_ACCESS，
+ *  页面通道才是通的；有了这个动作，摸新接口（比如商品分类）不用每次改代码。 */
+async function runPageMtop(item, config, payload) {
+  const api = String(payload.api || "").trim();
+  const url = String(payload.url || FLYWHEEL_SLOTS_PAGE);
+  const version = String(payload.version || "1.0");
+  const data = payload.data && typeof payload.data === "object" ? payload.data : {};
+  const type = String(payload.type || "GET");
+  const timeoutMs = Math.max(5000, Math.min(60000, Number(payload.timeout) || 20000));
+  const waitMs = Math.max(1000, Math.min(30000, Number(payload.wait) || 12000));
+  try {
+    if (!/^mtop\.[A-Za-z0-9._]+$/.test(api)) throw new Error("api 名字不合法（要 mtop.xxx）");
+    const tab = await ensureSoutuiTab(url);
+    const tabId = tab && tab.id;
+    if (!tabId) throw new Error("打不开素材中心标签页");
+    if (tab.status && tab.status !== "complete") await waitForTab(tabId, 45000).catch(() => {});
+    const reply = await chrome.scripting.executeScript({
+      target: {tabId}, world: "MAIN", args: [api, version, data, type, timeoutMs, waitMs],
+      func: (apiName, v, dataObj, method, timeout, waitLimit) => new Promise((resolve) => {
+        const ready = () => {
+          const lib = window.lib && window.lib.mtop;
+          if (lib && typeof lib.request === "function") return lib;
+          if (window.mtop && typeof window.mtop.request === "function") return window.mtop;
+          return null;
+        };
+        const started = Date.now();
+        const wait = () => new Promise((done) => {
+          const mtop = ready();
+          if (mtop) { done(mtop); return; }
+          if (Date.now() - started > waitLimit) { done(null); return; }
+          setTimeout(() => wait().then(done), 500);
+        });
+        wait().then((mtop) => {
+          if (!mtop) { resolve({ok: false, why: "页面里没有 lib.mtop（素材中心没加载完或缺权限）", text: ""}); return; }
+          const timer = setTimeout(() => resolve({ok: false, why: "页面 mtop 请求超时", text: ""}), timeout + 5000);
+          mtop.request({api: apiName, v, data: dataObj, type: method, dataType: "json", timeout})
+            .then((res) => {
+              clearTimeout(timer);
+              let text = "";
+              try { text = JSON.stringify(res); } catch (error) { text = String(res); }
+              const ret = (res && res.ret && res.ret[0]) || "SUCCESS";
+              resolve({ok: true, ret: String(ret), text});
+            })
+            .catch((error) => {
+              clearTimeout(timer);
+              const list = error && error.ret;
+              const ret = list ? (Array.isArray(list) ? list.join("|") : String(list))
+                : String((error && (error.message || error)) || "ERR");
+              let text = "";
+              try { text = JSON.stringify(error); } catch (e2) { text = String(error); }
+              resolve({ok: false, ret, text: `${ret}｜${String(text).slice(0, 400)}`});
+            });
+        });
+      }),
+    }).then((list) => (list && list[0] && list[0].result) || {ok: false, why: "页面脚本没返回", text: ""})
+      .catch((error) => ({ok: false, why: String(error.message || error), text: ""}));
+    const response = String((reply && reply.text) || "");
+    await report(config, item.rpa_id, {
+      state: reply && reply.ok ? "ok" : "failed",
+      error_type: reply && reply.ok ? "" : "page_mtop_failed",
+      message: reply && reply.ok
+        ? `${api} 返回成功（${response.length} 字）`
+        : `${api} 失败：${String((reply && (reply.ret || reply.why)) || "无返回").slice(0, 140)}`,
+      facts: {api, version, url, data, ret: (reply && reply.ret) || "",
+        response: response.slice(0, 60000)},
+    });
+  } catch (error) {
+    await report(config, item.rpa_id, {
+      state: "failed", error_type: "page_mtop_failed",
+      message: `页面接口探测失败：${String(error.message || error).slice(0, 160)}`,
+      facts: {api, data},
+    });
+  }
+}
+
 
 /** 业务飞轮 · 坑位快照：读商品在素材中心「搜推素材」的坑位（已用/上限），只读。
  *  接口 mtop.taobao.feeds.material.item.list：condition.itemIds 一批最多 10 个，
