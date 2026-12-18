@@ -1,0 +1,368 @@
+"""业务飞轮：滚动 GMV 门槛 + 搜推空位快照 → 建批（生图中心）→ 逐篇排队提交搜推。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+
+from . import buyershow, const, db, flywheel_inputs
+
+CHINA_TZ = timezone(timedelta(hours=8))
+PUBLISH_MODE = "flywheel_soutui"
+GMV_DAYS_LIMIT = 90
+SLOT_PROBE_MAX = 300
+_next_intake = 0.0
+_source_errors = {}
+
+
+def business_day():
+    return datetime.now(CHINA_TZ).date().isoformat()
+
+
+def validate_shop(connection, shop):
+    if not isinstance(shop, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", shop) or shop == const.DEFAULT_SHOP:
+        raise ValueError("请选择已绑定平台店铺 ID 的具体店铺")
+    row = connection.execute("SELECT label,platform_shop_id FROM shops WHERE shop_id=?", (shop,)).fetchone()
+    if not row or not str(row["platform_shop_id"] or "").strip():
+        raise ValueError("店铺尚未绑定平台店铺 ID")
+    return {"shop_name": row["label"], "platform_shop_id": row["platform_shop_id"]}
+
+
+def validate_day(value):
+    try:
+        day = date.fromisoformat(value).isoformat()
+    except (TypeError, ValueError) as error:
+        raise ValueError("业务日期须为 YYYY-MM-DD") from error
+    if value != day or day > business_day():
+        raise ValueError("请选择有效的业务日期")
+    return day
+
+
+def gmv_options(connection):
+    """阈值和滚动窗口都走设置项，运营改完下一次排期即生效。"""
+    try:
+        days = int(db.get_setting(connection, "flywheel_gmv_days", 7))
+    except (TypeError, ValueError):
+        days = 7
+    try:
+        min_gmv = Decimal(str(db.get_setting(connection, "flywheel_min_gmv", 500)))
+    except (InvalidOperation, TypeError, ValueError):
+        min_gmv = Decimal("500")
+    return {"days": max(1, min(GMV_DAYS_LIMIT, days)), "min_gmv": max(Decimal("0"), min_gmv)}
+
+
+def _money_text(value):
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _as_document(document):
+    """接受 [(统计日, {商品: GMV})]，也接受裸 {商品: GMV}（视为无日期）。"""
+    if isinstance(document, dict):
+        return [(None, dict(document))]
+    return [(stats_day, dict(products)) for stats_day, products in document]
+
+
+def _store_gmv(connection, shop, day, document):
+    """把本次上传的每日 GMV 落库（同一天再上传就整天覆盖），供滚动窗口求和。"""
+    stamp = db.now()
+    stored = []
+    for stats_day, products in _as_document(document):
+        target = stats_day or day
+        connection.execute("DELETE FROM flywheel_gmv WHERE shop_id=? AND day=?", (shop, target))
+        connection.executemany(
+            "INSERT INTO flywheel_gmv (shop_id,day,product_id,gmv,updated_at) VALUES (?,?,?,?,?)",
+            [(shop, target, product_id, str(amount), stamp) for product_id, amount in products.items()])
+        stored.append(target)
+    return stored
+
+
+def _gmv_window(connection, shop, day, days):
+    """近 days 天（含业务日当天）每商品 GMV 合计 + 窗口里实际有几天数据。"""
+    start = (date.fromisoformat(day) - timedelta(days=days - 1)).isoformat()
+    totals = {}
+    covered = set()
+    for row in connection.execute(
+            "SELECT day, product_id, gmv FROM flywheel_gmv WHERE shop_id=? AND day>=? AND day<=?",
+            (shop, start, day)):
+        covered.add(row["day"])
+        try:
+            amount = Decimal(str(row["gmv"]))
+        except (InvalidOperation, ValueError):
+            continue
+        totals[row["product_id"]] = totals.get(row["product_id"], Decimal("0")) + amount
+    return totals, {"days": days, "start": start, "end": day, "covered_days": len(covered)}
+
+
+def _reservations(connection, shop, day):
+    # 快照未带采集时刻时，保守地扣掉当天已提交的篇，防止旧快照叠加占位。
+    start = datetime.fromisoformat(day).replace(tzinfo=CHINA_TZ).astimezone(timezone.utc).isoformat()
+    reservations = Counter(row[0] for row in connection.execute(
+        "SELECT p.product_id FROM buyershow_posts p JOIN buyershow_runs r USING(run_id)"
+        " LEFT JOIN flywheel_days f ON f.run_id=p.run_id WHERE r.shop_id=? AND ("
+        " (p.soutui_status='published' AND p.soutui_at>=?) OR"
+        " (p.soutui_status='uncertain') OR"
+        " (f.phase='running' AND COALESCE(p.archived_at,'')=''"
+        " AND COALESCE(p.soutui_status,'') NOT IN ('published','slot_full')"
+        " AND (p.status IN ('new','submitted','generating','generated','unconfirmed') OR r.status='running')))",
+        (shop, start)))
+    reservations.update(row[0] for row in connection.execute(
+        "SELECT json_extract(q.payload,'$.product_id') FROM rpa_queue q"
+        " WHERE q.shop_id IN (?, ?) AND q.action IN ('soutui_image','soutui_video')"
+        " AND q.status IN ('queued','claimed') AND json_valid(q.payload)"
+        " AND json_extract(q.payload,'$.confirm')=1", (shop, const.DEFAULT_SHOP)))
+    for row in connection.execute("SELECT plan FROM flywheel_days WHERE shop_id=? AND phase='queued'", (shop,)):
+        reservations.update({item["product_id"]: item["count"] for item in json.loads(row[0])["products"]})
+    return reservations
+
+
+def make_plan(connection, shop, day, document, slots):
+    """GMV 先按统计日落库，再按滚动窗口求和；一个空位排一套图（1:1，单商品封顶 MAX_COUNT）。"""
+    options = gmv_options(connection)
+    _store_gmv(connection, shop, day, document)
+    totals, window = _gmv_window(connection, shop, day, options["days"])
+    window["min_gmv"] = _money_text(options["min_gmv"])
+    reservations = _reservations(connection, shop, day)
+    eligible = sorted((pid for pid in totals if totals[pid] > options["min_gmv"]),
+                      key=lambda pid: (-totals[pid], pid))
+    products = []
+    missing = 0
+    for product_id in eligible:
+        if product_id not in slots:
+            missing += 1
+            continue
+        available = slots[product_id]
+        reserved = reservations[product_id]
+        count = min(buyershow.MAX_COUNT, max(0, available - reserved))
+        if count:
+            products.append({"product_id": product_id, "gmv": str(totals[product_id]), "available": available,
+                             "reserved": reserved, "count": count})
+    selected = products[:buyershow.MAX_PRODUCTS]
+    plan = {"day": day, "products": selected, "total": sum(row["count"] for row in selected),
+            "matched": len(eligible) - missing, "missing_slots": missing,
+            "deferred_products": len(products) - len(selected), "window": window}
+    plan["plan_id"] = hashlib.sha256(json.dumps([shop, plan], sort_keys=True).encode()).hexdigest()
+    return plan
+
+
+def queue_day(connection, shop, day, gmv, slots, *, expected_plan=None, automatic=False):
+    if day != business_day():
+        raise ValueError("只可执行当前业务日的坑位快照")
+    connection.execute("BEGIN IMMEDIATE")
+    existing = connection.execute("SELECT * FROM flywheel_days WHERE shop_id=? AND day=?", (shop, day)).fetchone()
+    if existing:
+        return _summary(connection, existing)
+    if automatic and not connection.execute(
+            "SELECT 1 FROM flywheel_policy WHERE shop_id=? AND auto=1", (shop,)).fetchone():
+        return None
+    plan = make_plan(connection, shop, day, gmv, slots)
+    if expected_plan is not None and expected_plan != plan["plan_id"]:
+        return None
+    phase = "queued" if plan["total"] else "skipped"
+    window = plan["window"]
+    detail = ("等待生图中心建立批次" if plan["total"] else
+              f"没有滚动 {window['days']} 日 GMV 超过 {window['min_gmv']} 元且搜推仍有空位的商品")
+    stamp = db.now()
+    connection.execute(
+        "INSERT INTO flywheel_days (shop_id,day,plan,phase,detail,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+        (shop, day, json.dumps(plan), phase, detail, stamp, stamp))
+    return {"day": day, "run_id": None, "phase": phase, "planned": plan["total"], "published": 0, "detail": detail}
+
+
+def _summary(connection, row):
+    status = Counter(item[0] for item in connection.execute(
+        "SELECT soutui_status FROM buyershow_posts WHERE run_id=?", (row["run_id"],)))
+    plan = json.loads(row["plan"])
+    return {"day": row["day"], "run_id": row["run_id"], "phase": row["phase"], "detail": row["detail"],
+            "planned": plan["total"], "published": status["published"],
+            "uncertain": status["uncertain"], "slot_full": status["slot_full"]}
+
+
+def status(connection, shop):
+    day = business_day()
+    policy = connection.execute("SELECT auto FROM flywheel_policy WHERE shop_id=?", (shop,)).fetchone()
+    runs = connection.execute("SELECT * FROM flywheel_days WHERE shop_id=? ORDER BY day DESC LIMIT 14", (shop,))
+    options = gmv_options(connection)
+    totals, window = _gmv_window(connection, shop, day, options["days"])
+    return {"shop": shop, "day": day, "policy": {"auto": bool(policy and policy[0])},
+            "runs": [_summary(connection, row) for row in runs],
+            "options": {"min_gmv": _money_text(options["min_gmv"]), "gmv_days": options["days"]},
+            "gmv": {**window, "products": len(totals),
+                    "above_min": sum(1 for value in totals.values() if value > options["min_gmv"])},
+            "source": {"error": _source_errors.get((shop, day), "")}}
+
+
+def set_auto(connection, shop, auto):
+    if type(auto) is not bool:
+        raise ValueError("自动执行开关须为布尔值")
+    connection.execute("INSERT INTO flywheel_policy (shop_id,auto) VALUES (?,?)"
+                       " ON CONFLICT(shop_id) DO UPDATE SET auto=excluded.auto", (shop, auto))
+    _source_errors.pop((shop, business_day()), None)
+    return {"policy": {"auto": auto}}
+
+
+def intake():
+    """服务运行期间重复检查当天落地文件，一次业务日只提交一份计划。"""
+    global _next_intake
+    if time.monotonic() < _next_intake:
+        return False
+    _next_intake = time.monotonic() + 60
+    day = business_day()
+    with db.connect() as connection:
+        shops = [row[0] for row in connection.execute(
+            "SELECT p.shop_id FROM flywheel_policy p WHERE p.auto=1 AND NOT EXISTS ("
+            "SELECT 1 FROM flywheel_days d WHERE d.shop_id=p.shop_id AND d.day=?)", (day,))]
+    moved = False
+    for shop in shops:
+        try:
+            with db.connect() as connection:
+                scope = validate_shop(connection, shop)
+                options = gmv_options(connection)
+                gmv, slots = flywheel_inputs.read_daily_inputs(
+                    db.DATA / "flywheel", shop, day, days=options["days"], **scope)
+                moved = bool(queue_day(connection, shop, day, gmv, slots, automatic=True)) or moved
+        except (ValueError, OSError) as error:
+            _source_errors[shop, day] = str(error) if isinstance(error, ValueError) else "等待当天的 GMV 和坑位快照"
+        else:
+            _source_errors.pop((shop, day), None)
+    return moved
+
+
+def _update(connection, row, phase, detail, run_id=None):
+    connection.execute("UPDATE flywheel_days SET phase=?, detail=?, run_id=COALESCE(?,run_id), updated_at=?"
+                       " WHERE shop_id=? AND day=?", (phase, detail, run_id, db.now(), row["shop_id"], row["day"]))
+
+
+def _start_batch(connection, row):
+    if row["day"] != business_day():
+        _update(connection, row, "attention", "坑位快照已过期，未建批")
+        return True
+    counts = {item["product_id"]: item["count"] for item in json.loads(row["plan"])["products"]}
+    try:
+        result = buyershow.create_run(connection, row["shop_id"], [{"product_id": pid} for pid in counts],
+                                      count=1, counts=counts, publish_mode=PUBLISH_MODE, defer_references=True)
+    except ValueError as error:
+        if row["detail"] != str(error):
+            _update(connection, row, "queued", str(error))
+        return False
+    _update(connection, row, "running", "等待出图和搜推回执", result["run_id"])
+    return True
+
+
+def _publish_ready(connection, row):
+    from . import engine
+
+    run_id, shop = row["run_id"], row["shop_id"]
+    posts = connection.execute("SELECT * FROM buyershow_posts WHERE run_id=? ORDER BY product_id,idx", (run_id,)).fetchall()
+    run = connection.execute("SELECT status FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
+    waiting = False
+    published = 0
+    blockers = set()
+    for post in posts:
+        if post["soutui_status"] in ("slot_full", "uncertain"):
+            blockers.add(post["product_id"])
+    first_ready = {}
+    for post in posts:
+        if post["soutui_status"] == "published":
+            published += 1
+            continue
+        if post["archived_at"]:
+            continue
+        auto = buyershow._auto_state(post)
+        if post["soutui_status"] == "queued" or auto.get("state") == "regen":
+            waiting = True
+            blockers.add(post["product_id"])
+        elif not post["soutui_status"] and post["status"] == "generated" and not post["regen_plan"]:
+            first_ready.setdefault(post["product_id"], post)
+    order = [item["product_id"] for item in json.loads(row["plan"])["products"]]
+    for pid in order:
+        if pid in blockers or pid not in first_ready:
+            continue
+        in_flight = connection.execute(
+            "SELECT 1 FROM rpa_queue WHERE status IN ('queued','claimed') AND shop_id IN (?,?)"
+            " AND action IN ('soutui_image','soutui_video') AND json_valid(payload)"
+            " AND json_extract(payload,'$.product_id')=? LIMIT 1",
+            (shop, const.DEFAULT_SHOP, pid)).fetchone()
+        if in_flight:
+            waiting = True
+            continue
+        post = first_ready[pid]
+        idx = post["idx"]
+        flags = buyershow.soutui_ai_flags(post)
+        picks = [index for index in range(4) if index + 1 not in flags]
+        if not post["title"] or not post["body"]:
+            rpa_id, error = None, "标题或正文为空"
+        elif len(picks) < buyershow.SOUTUI_MIN_IMAGES:
+            rpa_id, error = None, "可提交图片不足 3 张"
+        else:
+            rpa_id, error = engine.enqueue_soutui_image(connection, run_id, pid, idx,
+                                                       dry_run=False, picks=picks)
+        connection.execute("UPDATE buyershow_posts SET soutui_status=?, soutui_detail=?, updated_at=?"
+                           " WHERE run_id=? AND product_id=? AND idx=?",
+                           ("queued" if rpa_id else "failed", json.dumps({"reason": error}, ensure_ascii=False)
+                            if error else "", db.now(), run_id, pid, idx))
+        return True
+    if waiting or (run and run[0] == "running"):
+        return False
+    planned = json.loads(row["plan"])["total"]
+    _update(connection, row, "done" if published == planned else "attention",
+            f"搜推提交成功回执 {published}/{planned} 篇" + ("，其余篇见生图中心" if published != planned else ""))
+    return True
+
+
+def slot_candidates(connection, shop, day, gmv=None):
+    """要探测坑位的商品：滚动 GMV 超过门槛的商品，按 GMV 降序，最多 SLOT_PROBE_MAX 个。"""
+    options = gmv_options(connection)
+    if gmv is not None:
+        _store_gmv(connection, shop, day, gmv)
+    totals, _ = _gmv_window(connection, shop, day, options["days"])
+    ranked = sorted((pid for pid in totals if totals[pid] > options["min_gmv"]),
+                    key=lambda pid: (-totals[pid], pid))
+    return ranked[:SLOT_PROBE_MAX], len(ranked)
+
+
+def write_slots(shop, day, rows):
+    """把扩展读回的坑位写进 data/flywheel/<shop>/<day>/slots.csv（和手工上传同一个入口）。"""
+    if not isinstance(shop, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", shop):
+        raise ValueError("店铺 ID 无效")
+    validate_day(day)
+    lines = ["商品ID,已用坑位,坑位上限"]
+    written = 0
+    for row in rows or []:
+        product_id = str((row or {}).get("product_id") or "")
+        if not re.fullmatch(r"[0-9]{6,20}", product_id):
+            raise ValueError(f"坑位快照里的商品 ID 无效：{product_id or '空'}")
+        try:
+            used, limit = int(row["used_slots"]), int(row["max_slots"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"坑位快照缺已用坑位或坑位上限：{product_id}") from error
+        if used < 0 or limit < 0 or used > limit:
+            raise ValueError(f"坑位数量不一致：{product_id} 已用 {used} / 上限 {limit}")
+        lines.append(f"{product_id},{used},{limit}")
+        written += 1
+    directory = db.DATA / "flywheel" / shop / day
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "slots.csv"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig", newline="\n")
+    return path, written
+
+
+def tick():
+    moved = intake()
+    with db.connect() as connection:
+        rows = connection.execute("SELECT * FROM flywheel_days WHERE phase IN ('queued','running') ORDER BY day,created_at").fetchall()
+        for row in rows:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute("SELECT * FROM flywheel_days WHERE shop_id=? AND day=?",
+                                         (row["shop_id"], row["day"])).fetchone()
+            if current["phase"] == "queued":
+                moved = _start_batch(connection, current) or moved
+            elif current["phase"] == "running":
+                moved = _publish_ready(connection, current) or moved
+            connection.commit()
+    return moved

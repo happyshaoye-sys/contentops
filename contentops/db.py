@@ -327,6 +327,30 @@ CREATE TABLE IF NOT EXISTS submissions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS submission_identity ON submissions (shop_id, module, target_key, item_id);
 CREATE INDEX IF NOT EXISTS submission_status ON submissions (module, shop_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS flywheel_policy (
+    shop_id TEXT PRIMARY KEY REFERENCES shops(shop_id),
+    auto INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS flywheel_days (
+    shop_id TEXT NOT NULL REFERENCES shops(shop_id),
+    day TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    run_id TEXT UNIQUE,
+    phase TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (shop_id, day)
+);
+CREATE TABLE IF NOT EXISTS flywheel_gmv (
+    shop_id TEXT NOT NULL REFERENCES shops(shop_id),
+    day TEXT NOT NULL,
+    product_id TEXT NOT NULL,
+    gmv TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (shop_id, day, product_id)
+);
 """
 
 

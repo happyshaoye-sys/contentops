@@ -22,8 +22,8 @@ from flask import Blueprint, Response, abort, jsonify, request, send_file, send_
 import workflow as flow
 
 from . import buyershow_client
-from . import (auth, bootstrap, buyershow, channels, const, copywriting, db, dedupe, engine, media,
-               specs, submissions, variants, videos)
+from . import (auth, bootstrap, buyershow, channels, const, copywriting, db, dedupe, engine, flywheel,
+               flywheel_inputs, media, specs, submissions, variants, videos)
 
 LOGGER = logging.getLogger("contentops.api")
 bp = Blueprint("contentops", __name__)
@@ -1128,6 +1128,97 @@ def content_attach_video():
             message = f"已排队主图视频直传：商品 {product_id} ← {os.path.basename(video_path)}"
     engine.wake()
     return jsonify(ok=True, rpa_id=rpa_id, message=message)
+
+
+@bp.get("/api/flywheel")
+def flywheel_status():
+    shop = request.args.get("shop")
+    with db.connect() as connection:
+        try:
+            flywheel.validate_shop(connection, shop)
+            return jsonify(flywheel.status(connection, shop))
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+
+
+@bp.post("/api/flywheel/plan")
+@bp.post("/api/flywheel/start")
+def flywheel_plan():
+    payload = json_payload()
+    shop = payload.get("shop")
+    starting = request.path.endswith("/start")
+    with db.connect() as connection:
+        try:
+            scope = flywheel.validate_shop(connection, shop)
+            day = flywheel.validate_day(payload.get("day"))
+            gmv_csv, slots_csv = payload.get("gmv_csv"), payload.get("slots_csv")
+            gmv_csv = gmv_csv if isinstance(gmv_csv, str) and gmv_csv.strip() else ""
+            slots_csv = slots_csv if isinstance(slots_csv, str) and slots_csv.strip() else ""
+            days = flywheel.gmv_options(connection)["days"]
+            gmv_path, slot_path = flywheel_inputs.daily_paths(db.DATA / "flywheel", shop, day)
+            if gmv_csv:
+                gmv = flywheel_inputs.read_gmv_document(gmv_csv, day=day, days=days, shop=shop, **scope)
+            else:
+                if not gmv_path.exists():
+                    raise ValueError("需要 GMV 文件：上传 gmv.csv，或放到 data/flywheel/<店铺>/<日期>/ 下")
+                gmv = flywheel_inputs.read_gmv_file(gmv_path, day=day, days=days, shop=shop, **scope)
+            if slots_csv:
+                slots = flywheel_inputs.read_slots(slots_csv, day=day, shop=shop, **scope)
+            else:
+                if not slot_path.exists():
+                    raise ValueError("还没有坑位快照：点「拉坑位快照」让扩展读，或上传 slots.csv")
+                slots = flywheel_inputs.read_slots_file(slot_path, day=day, shop=shop, **scope)
+            if not starting:
+                return jsonify(flywheel.make_plan(connection, shop, day, gmv, slots))
+            plan_id = payload.get("plan_id")
+            if not isinstance(plan_id, str) or not re.fullmatch(r"[a-f0-9]{64}", plan_id):
+                raise ValueError("请先预览排期再启动")
+            result = flywheel.queue_day(connection, shop, day, gmv, slots, expected_plan=plan_id)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    if result is None:
+        return jsonify(error="空位预留已变化，请重新预览排期"), 409
+    engine.wake()
+    return jsonify(result)
+
+
+@bp.post("/api/flywheel/policy")
+def flywheel_policy():
+    payload = json_payload()
+    shop = payload.get("shop")
+    with db.connect() as connection:
+        try:
+            flywheel.validate_shop(connection, shop)
+            result = flywheel.set_auto(connection, shop, payload.get("auto"))
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    engine.wake()
+    return jsonify(result)
+
+
+@bp.post("/api/flywheel/slots")
+def flywheel_slots():
+    """让扩展批量读搜推坑位（mtop 接口，不开标签页），回执落成当天 slots.csv。"""
+    payload = json_payload()
+    shop = payload.get("shop")
+    with db.connect() as connection:
+        try:
+            scope = flywheel.validate_shop(connection, shop)
+            day = flywheel.validate_day(payload.get("day"))
+            gmv_csv = payload.get("gmv_csv")
+            gmv = None
+            if isinstance(gmv_csv, str) and gmv_csv.strip():
+                days = flywheel.gmv_options(connection)["days"]
+                gmv = flywheel_inputs.read_gmv_document(gmv_csv, day=day, days=days, shop=shop, **scope)
+            product_ids, total = flywheel.slot_candidates(connection, shop, day, gmv)
+            if not product_ids:
+                raise ValueError("滚动 GMV 窗口里没有超过门槛的商品：先上传当天 GMV，或在设置里调低门槛")
+            rpa_id = engine.enqueue_flywheel_slots(connection, shop, product_ids, day)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    engine.wake()
+    return jsonify(ok=True, rpa_id=rpa_id, day=day, products=len(product_ids), candidates=total,
+                   message=f"已排队读取 {len(product_ids)} 个商品的坑位快照（GMV 达标的共 {total} 个）")
 
 
 @bp.post("/api/buyershow/start")

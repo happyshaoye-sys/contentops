@@ -1,0 +1,226 @@
+import { api } from "../api.js";
+import { chip, confirmAction, esc, field, fmt, notice, table, toast } from "../ui.js";
+
+const drafts = new Map();
+const phases = {
+  queued: ["plain", "待开批"], running: ["warn", "处理中"], done: ["pass", "已完成"],
+  attention: ["fail", "需核对"], skipped: ["plain", "无可排商品"],
+};
+
+function phaseChip(phase) {
+  const [kind, label] = phases[phase] || ["plain", "待核对"];
+  return chip(kind, label);
+}
+
+async function decodeCsv(file) {
+  if (file.size > 4 * 1024 * 1024) throw new Error("单个 CSV 超过 4 MB");
+  const buffer = await file.arrayBuffer();
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+  } catch {
+    return new TextDecoder("gb18030", { fatal: true }).decode(buffer);
+  }
+}
+
+function fileField(label, name, file, hint) {
+  return field(label, `
+    <input type="file" accept=".csv,text/csv" data-fw-file="${name}">
+    <small data-fw-name="${name}">${esc(file?.name || "尚未选择")}</small>`, hint);
+}
+
+function previewMarkup(preview) {
+  const { products, total, matched, missing_slots: missingSlots, window: win } = preview;
+  const days = win?.days || 1;
+  const deferred = preview.deferred_products || 0;
+  return `
+    <div class="card">
+      <div class="card-head"><div><h3>排期预览</h3>
+        <p>近 ${days} 日 GMV 超过 ${fmt.money(win?.min_gmv ?? 0)} 的商品里匹配 ${fmt.n(matched)} 个 · 缺坑位数据 ${fmt.n(missingSlots)} 个 · 计划 ${fmt.n(total)} 套${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
+        <p>GMV 窗口 ${esc(win?.start || "")} ~ ${esc(win?.end || "")}，库里已有 ${fmt.n(win?.covered_days ?? 0)} 天数据；一个空位排一套图（封顶 20 套/商品）</p>
+      </div></div>
+      ${table([
+        { label: "商品 ID", key: "product_id" },
+        { label: `近 ${days} 日 GMV`, align: "right", render: (row) => fmt.money(row.gmv) },
+        { label: "快照空位", key: "available", align: "right" },
+        { label: "已预留", key: "reserved", align: "right" },
+        { label: "计划套数", key: "count", align: "right" },
+      ], products, { empty: "没有符合条件的商品" })}
+    </div>`;
+}
+
+function paintStatus(section, status) {
+  section.querySelector("[data-fw-status]").innerHTML = `
+    <div class="card">
+      <div class="card-head">
+        <div><h3>执行记录</h3><p>中国业务日 ${esc(status.day)}</p></div>
+        <span class="spacer"></span>
+        <button class="btn btn-sm" type="button" data-act="fw-refresh">刷新状态</button>
+      </div>
+      ${table([
+        { label: "业务日期", key: "day" },
+        { label: "生图批次", key: "run_id" },
+        { label: "状态", render: (row) => phaseChip(row.phase) },
+        { label: "计划套数", key: "planned", align: "right" },
+        { label: "搜推提交成功", key: "published", align: "right" },
+        { label: "详情", key: "detail" },
+      ], status.runs, { empty: "暂无执行记录" })}
+    </div>`;
+  const auto = status.policy?.auto;
+  section.querySelector("[data-fw-policy]").innerHTML = `
+    <div class="toolbar">
+      ${chip(auto ? "pass" : "plain", auto ? "自动排期已开启" : "自动排期已关闭")}
+      <button class="btn btn-sm" type="button" data-act="fw-policy">
+        ${auto ? "暂停自动排期" : "开启自动排期"}
+      </button>
+    </div>
+    ${status.source?.error ? notice(esc(status.source.error), "warn") : ""}`;
+}
+
+export async function render(root, ctx) {
+  const shop = ctx.state.shop;
+  if (!shop || shop === "local") {
+    root.innerHTML = notice("请先选择实际店铺，再导入该店铺的商品 GMV 与搜推坑位快照。");
+    return;
+  }
+
+  const url = "/api/flywheel?shop=" + encodeURIComponent(shop);
+  let status = await api.get(url);
+  if (ctx.state.route !== "flywheel" || ctx.state.shop !== shop) return;
+  if (!drafts.has(shop)) drafts.set(shop, { day: status.day, files: {} });
+  const draft = drafts.get(shop);
+  const options = status.options || {};
+  const gmvWindow = status.gmv || {};
+  root.innerHTML = `
+    <section class="grid" data-flywheel>
+      <div class="card">
+        <div class="card-head"><div><h3>手动排期</h3>
+          <p>按近 ${fmt.n(options.gmv_days)} 日滚动 GMV 超过 ${fmt.money(options.min_gmv ?? 0)} 排序，一个空位排一套图；门槛和窗口在「系统设置」里改。</p>
+          <p>GMV 窗口 ${esc(gmvWindow.start || "")} ~ ${esc(gmvWindow.end || "")}，库里已有 ${fmt.n(gmvWindow.covered_days || 0)} 天、${fmt.n(gmvWindow.products || 0)} 个商品（达标 ${fmt.n(gmvWindow.above_min || 0)} 个）</p>
+        </div></div>
+        <div class="card-body grid">
+          ${field("坑位快照日期（中国业务日）",
+            `<input type="date" data-fw-day max="${esc(status.day)}" value="${esc(draft.day)}">`,
+            "GMV 使用窗口内（含当天）的统计日数据；预览会把当天 GMV 存进窗口，同一天再上传会整天覆盖。")}
+          <div class="field-row">
+            ${fileField("商品 GMV CSV / Excel", "gmv", draft.files.gmv, "需要商品 ID、商品 GMV 两列；不传就用 data/flywheel/<店铺>/<日期>/gmv.csv")}
+            ${fileField("搜推坑位 CSV（可留空）", "slots", draft.files.slots, "需要商品 ID 和空余坑位，或已占及上限；不传就用当天目录的 slots.csv")}
+          </div>
+          <div class="toolbar">
+            <button class="btn" type="button" data-act="fw-slots">拉坑位快照</button>
+            <button class="btn" type="button" data-act="fw-preview">预览排期</button>
+            <button class="btn btn-primary" type="button" data-act="fw-start">启动今天的排期</button>
+          </div>
+          <small class="hint">拉坑位快照：中台按 GMV 达标商品排队，由浏览器扩展直接读平台坑位接口，回执写成当天 slots.csv。</small>
+        </div>
+      </div>
+      <div data-fw-preview hidden></div>
+      <div class="card">
+        <div class="card-head"><div><h3>每日自动排期</h3>
+          <p>中台读取当天目录内的 gmv.csv 和 slots.csv，齐备后按业务日排期。</p>
+        </div></div>
+        <div class="card-body grid">
+          <span class="hint">数据目录 <code>data/flywheel/${esc(shop)}/&lt;YYYY-MM-DD&gt;/</code></span>
+          <div data-fw-policy></div>
+        </div>
+      </div>
+      <div data-fw-status></div>
+    </section>`;
+
+  const section = root.querySelector("[data-flywheel]");
+  const previewHost = section.querySelector("[data-fw-preview]");
+  let busy = false;
+
+  function syncControls() {
+    const startedToday = status.runs?.some((run) => run.day === status.day);
+    section.querySelector('[data-act="fw-preview"]').disabled = busy || !draft.day;
+    section.querySelector('[data-act="fw-slots"]').disabled = busy || !draft.day;
+    section.querySelector('[data-act="fw-start"]').disabled =
+      busy || startedToday || draft.day !== status.day || !(draft.preview?.total > 0);
+    section.querySelectorAll('input, [data-act="fw-policy"], [data-act="fw-refresh"]')
+      .forEach((control) => { control.disabled = busy; });
+  }
+
+  function paintPreview() {
+    previewHost.hidden = !draft.preview;
+    previewHost.innerHTML = draft.preview ? previewMarkup(draft.preview) : "";
+    syncControls();
+  }
+
+  section.addEventListener("change", (event) => {
+    const input = event.target;
+    if (input.matches("[data-fw-day]")) {
+      draft.day = input.value;
+    } else if (input.matches("[data-fw-file]")) {
+      const name = input.dataset.fwFile;
+      draft.files[name] = input.files[0];
+      section.querySelector('[data-fw-name="' + name + '"]').textContent =
+        draft.files[name]?.name || "尚未选择";
+    } else {
+      return;
+    }
+    draft.preview = null;
+    paintPreview();
+  });
+
+  async function payload() {
+    const body = { shop, day: draft.day };
+    if (draft.files.gmv) body.gmv_csv = await decodeCsv(draft.files.gmv);
+    if (draft.files.slots) body.slots_csv = await decodeCsv(draft.files.slots);
+    if (new TextEncoder().encode(JSON.stringify(body)).length > 4 * 1024 * 1024) {
+      throw new Error("两份 CSV 合计超出中台 4 MB 上传限制，请只保留商品 ID 和匹配所需列");
+    }
+    return body;
+  }
+
+  async function refresh() {
+    status = await api.get(url);
+    section.querySelector("[data-fw-day]").max = status.day;
+    paintStatus(section, status);
+  }
+
+  paintStatus(section, status);
+  paintPreview();
+  section.addEventListener("click", async (event) => {
+    const control = event.target.closest("[data-act]");
+    if (!control || control.disabled || busy) return;
+    const action = control.dataset.act;
+    busy = true;
+    syncControls();
+    try {
+      if (action === "fw-preview") {
+        draft.preview = await api.post("/api/flywheel/plan", await payload());
+      } else if (action === "fw-slots") {
+        const body = { shop, day: draft.day };
+        if (draft.files.gmv) body.gmv_csv = await decodeCsv(draft.files.gmv);
+        const result = await api.post("/api/flywheel/slots", body);
+        toast(result.message || "已排队读取坑位快照", "ok");
+        await refresh();
+      } else if (action === "fw-start") {
+        const accepted = await confirmAction("启动 " + draft.day + " 的排期？计划生成 "
+          + fmt.n(draft.preview.total) + " 套，出图后将排队提交搜推。", { okText: "启动排期" });
+        if (!accepted || !section.isConnected) return;
+        await api.post("/api/flywheel/start", { ...await payload(), plan_id: draft.preview.plan_id });
+        draft.preview = null;
+        toast("已提交当天排期", "ok");
+        await refresh();
+      } else if (action === "fw-policy") {
+        const auto = !status.policy?.auto;
+        if (auto) {
+          const accepted = await confirmAction("开启后，中台会根据当天目录的数据自动生成图片，出图后排队提交搜推。",
+            { okText: "开启每日排期" });
+          if (!accepted || !section.isConnected) return;
+        }
+        await api.post("/api/flywheel/policy", { shop, auto });
+        await refresh();
+      } else if (action === "fw-refresh") {
+        await refresh();
+      }
+    } catch (error) {
+      if (action === "fw-start" && error.status === 409) draft.preview = null;
+      toast(error.message || "操作失败", "err");
+    } finally {
+      busy = false;
+      paintPreview();
+    }
+  });
+}

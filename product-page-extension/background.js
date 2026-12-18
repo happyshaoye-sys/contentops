@@ -822,6 +822,11 @@ async function runItem(item) {
     await runSoutuiVideo(item, config, payload);
     return;
   }
+  if (item.action === "flywheel_slots") {
+    // 业务飞轮：批量读搜推坑位（mtop 接口，不开标签页）
+    await runFlywheelSlots(item, config, payload);
+    return;
+  }
   if (item.action === "soutui_slots") {
     // 只读：探测这些商品的搜推坑位还能不能挂（不传图、不提交）
     await runSoutuiVideo(item, config, {...payload, form: "image", slot_probe: true});
@@ -12099,6 +12104,82 @@ async function runAttachBasicVideo(item, config, payload) {
   }
 }
 
+/** 业务飞轮 · 坑位快照：Service Worker 直接打 mtop 批量读商品的搜推坑位（不开标签页、只读）。
+ *  接口 mtop.taobao.feeds.material.item.list（素材中心搜推素材用同一个）：
+ *  condition.itemIds 一批最多 10 个，data.model.data[] 带 maxSlotLimit / selfContentCount。 */
+async function runFlywheelSlots(item, config, payload) {
+  const ids = [];
+  const seenIds = new Set();
+  for (const raw of (Array.isArray(payload.product_ids) ? payload.product_ids : [])) {
+    const id = String(raw == null ? "" : raw).trim();
+    if (!/^[0-9]{6,20}$/.test(id) || seenIds.has(id)) continue;
+    seenIds.add(id);
+    ids.push(id);
+  }
+  const steps = [];
+  const progress = (name, ok, detail) => {
+    steps.push({name: String(name || "").slice(0, 60), ok: Boolean(ok),
+      detail: String(detail || "").slice(0, 200)});
+    if (steps.length > 40) steps.shift();
+    request(config, "/api/content/progress", {
+      method: "POST",
+      body: JSON.stringify({rpa_id: item.rpa_id, steps: steps.slice(-40)}),
+    }).catch(() => {});
+  };
+  const slots = [];
+  const missing = [];
+  const errors = [];
+  try {
+    if (!ids.length) throw new Error("没带 product_ids（先上传当天 GMV，中台会算出要探坑位的商品）");
+    const batch = 10;
+    for (let start = 0; start < ids.length; start += batch) {
+      const chunk = ids.slice(start, start + batch);
+      const reply = await mtopCall("mtop.taobao.feeds.material.item.list", {
+        pageNo: 1, pageSize: batch, scene: "material_center",
+        condition: JSON.stringify({itemIds: chunk}), orderBys: "", source: "qn_material_center",
+      }, {method: payload.method || "GET"});
+      const rows = (reply && reply.data && reply.data.model && Array.isArray(reply.data.model.data)
+        && reply.data.model.data) || [];
+      if (!reply || !reply.ok) {
+        errors.push(`第 ${Math.floor(start / batch) + 1} 批 ret=${(reply && (reply.ret || reply.why)) || "无返回"}`);
+      }
+      const got = new Set();
+      for (const row of rows) {
+        if (!row || row.itemId == null) continue;
+        const productId = String(row.itemId);
+        const limit = Number(row.maxSlotLimit);
+        const used = row.selfContentCount != null
+          ? Number(row.selfContentCount)
+          : (Array.isArray(row.selfContents) ? row.selfContents.length : NaN);
+        if (!Number.isFinite(limit) || !Number.isFinite(used)) continue;
+        got.add(productId);
+        slots.push({product_id: productId, used_slots: used, max_slots: limit});
+      }
+      const lost = chunk.filter((id) => !got.has(id));
+      missing.push(...lost);
+      progress(`坑位 ${start + 1}–${start + chunk.length}`, rows.length > 0,
+        `ret=${(reply && (reply.ret || reply.why)) || "-"}｜返回 ${rows.length} 条｜缺 ${lost.length} 个`);
+      if (start + batch < ids.length) await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    await report(config, item.rpa_id, {
+      state: slots.length ? "ok" : "failed",
+      error_type: slots.length ? "" : "flywheel_slots_empty",
+      message: `坑位快照读到 ${slots.length}/${ids.length} 个商品`
+        + (missing.length ? `，接口没返回 ${missing.length} 个` : "")
+        + (errors.length ? `，${errors.length} 批失败：${errors[0]}` : ""),
+      facts: {shop_id: payload.shop_id || "", day: payload.day || "",
+        slots, missing, errors, steps},
+    });
+  } catch (error) {
+    await report(config, item.rpa_id, {
+      state: "failed", error_type: "flywheel_slots_failed",
+      message: `坑位快照失败：${String(error.message || error).slice(0, 160)}`,
+      facts: {shop_id: payload.shop_id || "", day: payload.day || "", slots, missing, errors, steps},
+    });
+  }
+}
+
+
 /** 纯 JS 的 MD5（16 进制）：淘宝 h5api 的 sign = md5(token&t&appKey&data)，
  *  service worker 里 WebCrypto 没有 MD5，只能自己算。 */
 function md5Hex(input) {
@@ -12173,17 +12254,18 @@ async function mtopCall(api, dataObj, options = {}) {
     return String(cookie?.value || "").split("_")[0];
   };
   let token = await readToken();
+  const useGet = String(options.method || "").toUpperCase() === "GET";
   const fire = async (useToken) => {
     const t = String(Date.now());
     const sign = md5Hex(`${useToken}&${t}&${appKey}&${data}`);
     const url = `https://h5api.m.taobao.com/h5/${api}/${version}/?jsv=2.6.1&appKey=${appKey}`
       + `&t=${t}&sign=${sign}&api=${api}&v=${version}&type=originaljson&dataType=json`
       + `&H5Request=true&AntiCreep=true&AntiFlood=true`;
-    const response = await fetch(url, {
-      method: "POST",
+    const response = await fetch(useGet ? `${url}&data=${encodeURIComponent(data)}` : url, {
+      method: useGet ? "GET" : "POST",
       credentials: "include",
-      headers: {"Content-Type": "application/x-www-form-urlencoded"},
-      body: `data=${encodeURIComponent(data)}`,
+      headers: useGet ? undefined : {"Content-Type": "application/x-www-form-urlencoded"},
+      body: useGet ? undefined : `data=${encodeURIComponent(data)}`,
     });
     const text = await response.text();
     let json = null;

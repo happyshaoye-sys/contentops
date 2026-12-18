@@ -456,13 +456,14 @@ def count_of(run, product_id, counts=None):
 
 
 def create_run(connection, shop_id, product_inputs, count=4, style="model", publish_mode="review",
-               prompts=None, mode="free", counts=None):
+               prompts=None, mode="free", counts=None, *, defer_references=False):
     """product_inputs: [{product_id, image}] —— image 是本地路径或 http(s) URL。
 
     counts：可选，{商品ID: 篇数} 或 [{product_id, count}] —— 不同商品可以出不同套数；
     没配的商品用 count（默认套数）。
     """
-    ensure_tables(connection)
+    if not defer_references:
+        ensure_tables(connection)
     if mode not in ("free", "replica"):
         raise ValueError("mode 只能是 free 或 replica")
     count = max(1, min(MAX_COUNT, int(count)))
@@ -501,25 +502,12 @@ def create_run(connection, shop_id, product_inputs, count=4, style="model", publ
         row_error = ""
         key = ""
         used_image = image
-        try:
-            if not used_image:
-                used_image = resolve_main_image(product_id, shop_id, reject_unusable=True)
-            if not used_image:
-                # 素材库里没这个商品 → 立刻派一次「采集商品素材」，篇先记失败但会被引擎自动重排
-                # （tick 里的 _recover_missing_images 负责闭环），不需要人工再点一次。
-                error = client.PlatformError(
-                    f"{MISSING_IMAGE_HINT}：素材库里没这个商品的图，已自动排队采集，采完会自动重排出图",
-                    code="NO_IMAGE")
-                if _enqueue_collect_once(connection, product_id, shop_id, run_id):
-                    collecting.append(product_id)
-                else:
-                    error = client.PlatformError(
-                        f"{MISSING_IMAGE_HINT}：素材库里没这个商品的图，采集任务已在排队中，等它跑完会自动重排",
-                        code="NO_IMAGE")
-                raise error
-            key = client.upload_image(origin, token, used_image)
-        except client.PlatformError as error:
-            row_error = str(error)
+        if defer_references:
+            # 日计划与批次须在同一事务提交，参考图交给流水线补采和上传。
+            row_error = f"{MISSING_IMAGE_HINT}：等待流水线准备商品参考图"
+        else:
+            used_image, key, row_error = _prepare_run_reference(
+                connection, origin, token, run_id, shop_id, product_id, used_image, collecting)
         uploaded.append({"product_id": product_id, "input_oss_key": key, "error": row_error,
                          "image": str(used_image)[:80]})
         connection.execute(
@@ -531,14 +519,9 @@ def create_run(connection, shop_id, product_inputs, count=4, style="model", publ
             req_id = f"{run_id}:{product_id}:p{idx}:a1"
             connection.execute(
                 "INSERT INTO buyershow_posts (run_id, product_id, idx, req_id, status,"
-                " image_keys, topics, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?)",
-                (run_id, product_id, idx, req_id,
-                 "new" if key else "failed", now, now))
-            if not key:
-                connection.execute(
-                    "UPDATE buyershow_posts SET error=? WHERE run_id=? AND product_id=? AND idx=?",
-                    (row_error, run_id, product_id, idx))
+                " image_keys, topics, created_at, updated_at, error)"
+                " VALUES (?, ?, ?, ?, ?, '[]', '[]', ?, ?, ?)",
+                (run_id, product_id, idx, req_id, "new" if key else "failed", now, now, row_error))
     total_posts = sum(counts.get(product_id, count) for product_id in products)
     plan_note = (f"{len(products)} 个商品共 {total_posts} 篇"
                  f"（默认 {count} 篇/商品"
@@ -553,6 +536,30 @@ def create_run(connection, shop_id, product_inputs, count=4, style="model", publ
             "unit_points": unit,
             "provider": provider,
             "quote_points": total_posts * unit}
+
+
+def _prepare_run_reference(connection, origin, token, run_id, shop_id, product_id, used_image, collecting):
+    """给一篇准备参考图要用的图片空间 key；失败返回 (图片, 空 key, 原因)。"""
+    try:
+        if not used_image:
+            used_image = resolve_main_image(product_id, shop_id, reject_unusable=True)
+        if not used_image:
+            # 素材库里没这个商品 → 立刻派一次「采集商品素材」，篇先记失败但会被引擎自动重排
+            # （tick 里的 _recover_missing_images 负责闭环），不需要人工再点一次。
+            error = client.PlatformError(
+                f"{MISSING_IMAGE_HINT}：素材库里没这个商品的图，已自动排队采集，采完会自动重排出图",
+                code="NO_IMAGE")
+            if _enqueue_collect_once(connection, product_id, shop_id, run_id):
+                collecting.append(product_id)
+            else:
+                error = client.PlatformError(
+                    f"{MISSING_IMAGE_HINT}：素材库里没这个商品的图，采集任务已在排队中，等它跑完会自动重排",
+                    code="NO_IMAGE")
+            raise error
+        key = client.upload_image(origin, token, used_image)
+    except client.PlatformError as error:
+        return used_image, "", str(error)
+    return used_image, key, ""
 
 
 # ------------------------------------------------------------------ 流水线推进

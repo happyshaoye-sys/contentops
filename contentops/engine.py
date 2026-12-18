@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import workflow as flow
 
-from . import buyershow, channels, const, copy_guard, db, dedupe, media, rules, specs, submissions, variants
+from . import buyershow, channels, const, copy_guard, db, dedupe, flywheel, media, rules, specs, submissions, variants
 
 LOGGER = logging.getLogger("contentops.engine")
 WAKE = threading.Event()
@@ -1968,6 +1968,44 @@ def finish_soutui_video(connection, row, result):
     return state == "ok", str((result or {}).get("message") or "")[:200]
 
 
+def enqueue_flywheel_slots(connection, shop_id, product_ids, day):
+    """业务飞轮：让扩展批量读这些商品的搜推坑位（mtop 接口，不开标签页）。"""
+    payload = {"shop_id": shop_id, "day": day, "product_ids": list(product_ids)}
+    rpa_id = uuid4().hex
+    connection.execute(
+        "INSERT INTO rpa_queue VALUES (?, '', ?, 'flywheel_slots', ?, 'queued', NULL, '',"
+        " '{}', ?, ?)",
+        (rpa_id, shop_id, json.dumps(payload, ensure_ascii=False), db.now(), db.now()))
+    db.log(connection, shop_id, "rpa", "业务飞轮 · 坑位快照", "排队",
+           detail=f"{day} 共 {len(product_ids)} 个商品")
+    return rpa_id
+
+
+def finish_flywheel_slots(connection, row, result):
+    state = str((result or {}).get("state") or "failed")
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except ValueError:
+        payload = {}
+    facts = (result or {}).get("facts") or {}
+    rows = facts.get("slots") or []
+    detail = str((result or {}).get("message") or "")
+    if state == "ok":
+        try:
+            path, written = flywheel.write_slots(
+                payload.get("shop_id"), payload.get("day"), rows)
+            detail = f"写入 {written} 个商品坑位 → {path.as_posix()}"
+        except (ValueError, OSError) as error:
+            state, detail = "failed", f"坑位快照写文件失败：{error}"
+    connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
+                       ("done" if state == "ok" else "failed",
+                        json.dumps(_trim_result(result), ensure_ascii=False)[:60000], db.now(),
+                        row["rpa_id"]))
+    db.log(connection, row["shop_id"], "rpa", "业务飞轮 · 坑位快照",
+           "成功" if state == "ok" else "失败", detail=detail[:400])
+    return state == "ok", detail[:200]
+
+
 def enqueue_soutui_record(connection, shop_id, seconds=90):
     """搜推素材：录制平台接口（运营手工走一遍发布，扩展抓 mtop/api 调用）。"""
     payload = {"module": "content", "shop_id": shop_id, "seconds": int(seconds),
@@ -2562,6 +2600,8 @@ def finish_rpa(connection, rpa_id, result):
         return finish_gemini_video(connection, dict(row), result)
     if row["action"] == "soutui_publish":
         return finish_soutui_publish(connection, dict(row), result)
+    if row["action"] == "flywheel_slots":
+        return finish_flywheel_slots(connection, dict(row), result)
     if row["action"] in ("soutui_video", "soutui_image", "soutui_slots"):
         return finish_soutui_video(connection, dict(row), result)
     if row["action"] == "materials_cleanup":
@@ -2812,6 +2852,12 @@ def worker(stop_event=None):
         except Exception:  # 单次故障不终止调度线程
             LOGGER.error("调度循环异常\n%s", traceback.format_exc())
             busy = False
+        try:
+            # 业务飞轮：读当天落地文件、按滚动 GMV 建批、逐篇排队提交搜推。
+            # 它自己开连接并 BEGIN IMMEDIATE，放在上面的写事务提交之后再跑，免得抢锁。
+            busy = flywheel.tick() or busy
+        except Exception:  # noqa: BLE001
+            LOGGER.error("业务飞轮异常\n%s", traceback.format_exc())
         WAKE.wait(0.4 if busy else 2.0)
         WAKE.clear()
 

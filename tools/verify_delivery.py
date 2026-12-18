@@ -107,6 +107,17 @@ def main() -> int:
         ("contentops/buyershow.py", "def archive_posts", "归档（标记为不再处理）"),
         ("web/js/views/buyershow.js", "bs-find-archive", "跨批次找篇的归档按钮"),
         ("contentops/scene_planner.py", "RACK_PLACE_WORDS", "衣架动作只能落在有衣架的地点"),
+        ("contentops/const.py", "flywheel_min_gmv", "业务飞轮：GMV 门槛走设置项"),
+        ("contentops/const.py", "flywheel_gmv_days", "业务飞轮：GMV 滚动窗口天数走设置项"),
+        ("contentops/flywheel.py", "def _gmv_window", "业务飞轮：滚动窗口求和"),
+        ("contentops/flywheel.py", "def slot_candidates", "业务飞轮：按门槛挑坑位探测商品"),
+        ("contentops/flywheel.py", "def write_slots", "业务飞轮：坑位快照落成 slots.csv"),
+        ("contentops/engine.py", "flywheel.tick()", "业务飞轮：挂在调度循环里"),
+        ("contentops/engine.py", "def finish_flywheel_slots", "业务飞轮：坑位快照回执处理器"),
+        ("product-page-extension/background.js", "runFlywheelSlots", "业务飞轮：扩展批量读坑位接口"),
+        ("web/js/views/flywheel.js", "fw-slots", "业务飞轮：页面「拉坑位快照」按钮"),
+        ("web/js/views/settings.js", "flywheel_gmv_days", "业务飞轮：设置页有两个参数"),
+        ("contentops/db.py", "flywheel_gmv", "业务飞轮：每日 GMV 落库表"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path
