@@ -12104,9 +12104,39 @@ async function runAttachBasicVideo(item, config, payload) {
   }
 }
 
-/** 业务飞轮 · 坑位快照：Service Worker 直接打 mtop 批量读商品的搜推坑位（不开标签页、只读）。
- *  接口 mtop.taobao.feeds.material.item.list（素材中心搜推素材用同一个）：
- *  condition.itemIds 一批最多 10 个，data.model.data[] 带 maxSlotLimit / selfContentCount。 */
+/** 业务飞轮 · 坑位快照：读商品在素材中心「搜推素材」的坑位（已用/上限），只读。
+ *  接口 mtop.taobao.feeds.material.item.list：condition.itemIds 一批最多 10 个，
+ *  data.model.data[] 带 maxSlotLimit / selfContentCount。
+ *  两条通道：
+ *   ① Service Worker 直打 h5api（快、不开标签页，参数照 2026-12-18 抓到的页面真实请求：
+ *     jsv/appKey/t/sign/api/v/ttid/type/syncCookieMode/dataType，**不带** H5Request/AntiCreep）；
+ *   ② 回退：开素材中心页，用页面里的 lib.mtop.request 发（和页面自己、素材大师同一条路）。
+ *  2026-12-18 实测：通道①只带 H5Request 那套参数会被拒 FAIL_SYS_ILLEGAL_ACCESS::非法请求。 */
+const FLYWHEEL_SLOTS_API = "mtop.taobao.feeds.material.item.list";
+const FLYWHEEL_SLOTS_TTID = "11320@taobao_WEB_9.99.99";
+const FLYWHEEL_SLOTS_PAGE = "https://myseller.taobao.com/home.htm/material-center/material-management?tab=recommend";
+
+function flywheelSlotParams(ids) {
+  return {
+    pageNo: 1, pageSize: 10, scene: "material_center",
+    condition: JSON.stringify({itemIds: ids}), orderBys: "", source: "qn_material_center",
+  };
+}
+
+function projectSlotRows(rows) {
+  const out = [];
+  for (const row of rows || []) {
+    if (!row || row.itemId == null) continue;
+    const limit = Number(row.maxSlotLimit);
+    const used = row.selfContentCount != null
+      ? Number(row.selfContentCount)
+      : (Array.isArray(row.selfContents) ? row.selfContents.length : NaN);
+    if (!Number.isFinite(limit) || !Number.isFinite(used)) continue;
+    out.push({product_id: String(row.itemId), used_slots: used, max_slots: limit});
+  }
+  return out;
+}
+
 async function runFlywheelSlots(item, config, payload) {
   const ids = [];
   const seenIds = new Set();
@@ -12129,45 +12159,90 @@ async function runFlywheelSlots(item, config, payload) {
   const slots = [];
   const missing = [];
   const errors = [];
+  const rowsOf = (reply) => (reply && reply.rows) || [];
+  const readViaWorker = async (chunk) => {
+    const reply = await mtopCall(FLYWHEEL_SLOTS_API, flywheelSlotParams(chunk), {
+      method: "GET", ttid: FLYWHEEL_SLOTS_TTID, syncCookie: true, flags: false,
+    });
+    const model = reply && reply.data && reply.data.model;
+    return {ok: Boolean(reply && reply.ok), why: String((reply && (reply.ret || reply.why)) || "无返回"),
+      rows: (model && Array.isArray(model.data) && model.data) || []};
+  };
+  let tabId = 0;
+  const readViaPage = async (chunk) => {
+    if (!tabId) {
+      const tab = await ensureSoutuiTab(FLYWHEEL_SLOTS_PAGE);
+      tabId = tab && tab.id ? tab.id : 0;
+      if (!tabId) throw new Error("打不开素材中心标签页");
+      if (tab.status && tab.status !== "complete") await waitForTab(tabId, 45000).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      progress("素材中心标签页", true, `tab=${tabId}`);
+    }
+    const reply = await chrome.scripting.executeScript({
+      target: {tabId}, world: "MAIN", args: [flywheelSlotParams(chunk), 25000],
+      func: (data, timeoutMs) => new Promise((resolve) => {
+        const mtop = (window.lib && window.lib.mtop) || window.mtop;
+        if (!mtop || typeof mtop.request !== "function") {
+          resolve({ok: false, why: "页面里没有 lib.mtop（素材中心还没加载完？）", rows: []});
+          return;
+        }
+        const timer = setTimeout(() => resolve({ok: false, why: "页面 mtop 请求超时", rows: []}), timeoutMs);
+        mtop.request({api: "mtop.taobao.feeds.material.item.list", v: "1.0", data,
+          type: "GET", dataType: "json", timeout: 20000})
+          .then((res) => {
+            clearTimeout(timer);
+            const model = res && res.data && res.data.model;
+            resolve({ok: true, why: "OK", rows: (model && Array.isArray(model.data) && model.data) || []});
+          })
+          .catch((error) => {
+            clearTimeout(timer);
+            const ret = error && error.ret
+              ? (Array.isArray(error.ret) ? error.ret.join("|") : String(error.ret)) : "";
+            resolve({ok: false, why: ret || String((error && (error.message || error)) || "ERR"), rows: []});
+          });
+      }),
+    }).then((list) => (list && list[0] && list[0].result) || {ok: false, why: "页面脚本没返回", rows: []})
+      .catch((error) => ({ok: false, why: String(error.message || error), rows: []}));
+    return {ok: Boolean(reply && reply.ok), why: String((reply && reply.why) || "无返回"),
+      rows: (reply && reply.rows) || []};
+  };
   try {
     if (!ids.length) throw new Error("没带 product_ids（先上传当天 GMV，中台会算出要探坑位的商品）");
     const batch = 10;
-    for (let start = 0; start < ids.length; start += batch) {
-      const chunk = ids.slice(start, start + batch);
-      const reply = await mtopCall("mtop.taobao.feeds.material.item.list", {
-        pageNo: 1, pageSize: batch, scene: "material_center",
-        condition: JSON.stringify({itemIds: chunk}), orderBys: "", source: "qn_material_center",
-      }, {method: payload.method || "GET"});
-      const rows = (reply && reply.data && reply.data.model && Array.isArray(reply.data.model.data)
-        && reply.data.model.data) || [];
-      if (!reply || !reply.ok) {
-        errors.push(`第 ${Math.floor(start / batch) + 1} 批 ret=${(reply && (reply.ret || reply.why)) || "无返回"}`);
+    const chunks = [];
+    for (let start = 0; start < ids.length; start += batch) chunks.push(ids.slice(start, start + batch));
+    let channel = "service-worker";
+    const results = [];
+    for (let index = 0; index < chunks.length; index += 1) {
+      const chunk = chunks[index];
+      let reply = channel === "page" ? await readViaPage(chunk) : await readViaWorker(chunk);
+      if (!reply.ok && channel === "service-worker") {
+        progress(`第 ${index + 1} 批 Worker 直打被拒`, false, reply.why);
+        channel = "page";
+        reply = await readViaPage(chunk);
       }
-      const got = new Set();
-      for (const row of rows) {
-        if (!row || row.itemId == null) continue;
-        const productId = String(row.itemId);
-        const limit = Number(row.maxSlotLimit);
-        const used = row.selfContentCount != null
-          ? Number(row.selfContentCount)
-          : (Array.isArray(row.selfContents) ? row.selfContents.length : NaN);
-        if (!Number.isFinite(limit) || !Number.isFinite(used)) continue;
-        got.add(productId);
-        slots.push({product_id: productId, used_slots: used, max_slots: limit});
-      }
-      const lost = chunk.filter((id) => !got.has(id));
-      missing.push(...lost);
-      progress(`坑位 ${start + 1}–${start + chunk.length}`, rows.length > 0,
-        `ret=${(reply && (reply.ret || reply.why)) || "-"}｜返回 ${rows.length} 条｜缺 ${lost.length} 个`);
-      if (start + batch < ids.length) await new Promise((resolve) => setTimeout(resolve, 400));
+      results.push(reply);
+      progress(`坑位 ${index * batch + 1}–${index * batch + chunk.length}`,
+        reply.ok && rowsOf(reply).length > 0,
+        `通道=${channel}｜${reply.why}｜返回 ${rowsOf(reply).length} 条`);
+      if (index + 1 < chunks.length) await new Promise((resolve) => setTimeout(resolve, 400));
     }
+    chunks.forEach((chunk, index) => {
+      const reply = results[index];
+      const rows = projectSlotRows(rowsOf(reply));
+      const got = new Set(rows.map((row) => row.product_id));
+      slots.push(...rows);
+      missing.push(...chunk.filter((id) => !got.has(id)));
+      if (!reply.ok) errors.push(`第 ${index + 1} 批 ${reply.why}`);
+      else if (!rows.length) errors.push(`第 ${index + 1} 批返回里没有坑位字段`);
+    });
     await report(config, item.rpa_id, {
       state: slots.length ? "ok" : "failed",
       error_type: slots.length ? "" : "flywheel_slots_empty",
       message: `坑位快照读到 ${slots.length}/${ids.length} 个商品`
         + (missing.length ? `，接口没返回 ${missing.length} 个` : "")
         + (errors.length ? `，${errors.length} 批失败：${errors[0]}` : ""),
-      facts: {shop_id: payload.shop_id || "", day: payload.day || "",
+      facts: {shop_id: payload.shop_id || "", day: payload.day || "", channel,
         slots, missing, errors, steps},
     });
   } catch (error) {
@@ -12255,12 +12330,19 @@ async function mtopCall(api, dataObj, options = {}) {
   };
   let token = await readToken();
   const useGet = String(options.method || "").toUpperCase() === "GET";
+  // 默认沿用老参数（H5Request/AntiCreep/AntiFlood）——图片空间、商品详情那几条通道一直这么调；
+  // 有的接口（如 feeds.material.item.list）会被这套参数卡成 FAIL_SYS_ILLEGAL_ACCESS，
+  // 那种情况下传 flags:false + ttid，照页面 lib.mtop 的真实参数发。
   const fire = async (useToken) => {
     const t = String(Date.now());
     const sign = md5Hex(`${useToken}&${t}&${appKey}&${data}`);
-    const url = `https://h5api.m.taobao.com/h5/${api}/${version}/?jsv=2.6.1&appKey=${appKey}`
-      + `&t=${t}&sign=${sign}&api=${api}&v=${version}&type=originaljson&dataType=json`
-      + `&H5Request=true&AntiCreep=true&AntiFlood=true`;
+    const parts = ["jsv=2.6.1", `appKey=${appKey}`, `t=${t}`, `sign=${sign}`, `api=${api}`, `v=${version}`];
+    if (options.ttid) parts.push(`ttid=${encodeURIComponent(String(options.ttid))}`);
+    parts.push("type=originaljson");
+    if (options.syncCookie) parts.push("syncCookieMode=true");
+    parts.push("dataType=json");
+    if (options.flags !== false) parts.push("H5Request=true", "AntiCreep=true", "AntiFlood=true");
+    const url = `https://h5api.m.taobao.com/h5/${api}/${version}/?${parts.join("&")}`;
     const response = await fetch(useGet ? `${url}&data=${encodeURIComponent(data)}` : url, {
       method: useGet ? "GET" : "POST",
       credentials: "include",
