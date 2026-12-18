@@ -83,20 +83,22 @@ export async function render(root, ctx) {
     <div class="card">
       <div class="card-head">
         <div><h3>开一批生图</h3>
-          <p>每行一个商品：<code>商品ID [套数] [主图地址]</code>（空格/逗号/制表符都行，可直接整列粘贴）；
-            套数不写就用下面的默认套数；主图留空会自动从已采集的素材库里取</p></div>
+          <p>每行一个商品：<code>商品ID [套数] [主图地址]</code>（空格/逗号/制表符都行，可直接整列粘贴）。
+            <strong>行内写了套数就按行内的</strong>；没写的才用下面的「默认套数」。写完看输入框下面那行进图数量</p></div>
       </div>
       <div class="card-body">
         <div class="field-row">
           <label class="field">
             <span>商品 ID（每行一个，可带这个商品自己的套数与主图）
-              格式：<code>商品ID</code> / <code>商品ID 3</code> / <code>商品ID 3 主图地址</code></span>
+              格式：<code>商品ID</code> / <code>商品ID*3</code>（或 <code>商品ID 3</code>）/
+              <code>商品ID*3 主图地址</code>。行内这个数字 = 这个商品出几套，优先于默认套数</span>
             <textarea id="bs-products" rows="6"
-              placeholder="1068905091417 3&#10;1082163925154 2 https://img.alicdn.com/...jpg&#10;1097022831204"></textarea>
+              placeholder="1068905091417*3&#10;1082163925154*2 https://img.alicdn.com/...jpg&#10;1097022831204"></textarea>
+            <div class="hint" id="bs-parse-preview" style="margin-top:6px"></div>
           </label>
         </div>
         <div class="field-row three">
-          <label class="field"><span>默认套数（每商品出几套；没单独写套数的商品用这个）</span>
+          <label class="field"><span>默认套数（只给「行内没写套数」的商品用；当前 <strong id="bs-count-now">4</strong> 套）</span>
             <input id="bs-count" type="number" min="1" max="20" value="4" />
           </label>
           <label class="field"><span>生图通道</span>
@@ -615,13 +617,19 @@ function parseIds(raw) {
 
 /** 解析商品输入：每行 `商品ID [套数] [主图地址]`（空格/制表符/逗号/分号分隔都认）。
  *  第一个数字 token = 商品ID；后面纯数字（1~20）= 该商品自己的套数；http(s)/路径 = 主图。
- *  同一行写多个商品也行（逗号/分号隔开），但套数只跟在自己那个商品 ID 后面。 */
+ *  套数还可以写成显式形式：`商品ID*3` / `商品ID×3` / `商品ID=3` —— 一眼不会看错（2026-12-18 加）。
+ *  同一行写多个商品也行（逗号/分号隔开），但套数只跟在自己那个商品 ID 后面。
+ *  **行内写了套数就按行内**，没写才用页面上的「默认套数」。 */
 function parseProducts(text) {
   const rows = [];
   String(text || "").split(/\n+/).forEach((line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    const tokens = trimmed.split(/[\s,，;；]+/).filter(Boolean);
+    // 先把 `ID*3` / `ID×3` / `ID=3` 拆成两个 token，后面按同一套规则走
+    const expanded = trimmed
+      .replace(/([0-9]{6,20})\s*[*×=]\s*([0-9]{1,2})(?![0-9])/g, "$1 $2")
+      .replace(/\s+/g, " ");
+    const tokens = expanded.split(/[\s,，;；]+/).filter(Boolean);
     let index = 0;
     while (index < tokens.length) {
       const token = tokens[index];
@@ -643,6 +651,17 @@ function parseProducts(text) {
     }
   });
   return rows;
+}
+
+/** 把「这次到底要出多少」写清楚：开批前先看一眼，免得「行内 3 / 默认 4」到底算哪个说不清。 */
+function parsePreviewText(rows, defaultCount) {
+  if (!rows.length) return "还没识别到商品 ID：每行要以商品 ID 开头（如 1097022831204 或 1097022831204*3）";
+  const fallback = Math.max(1, Number(defaultCount) || 4);
+  const parts = rows.map((row) => (row.count
+    ? `${row.product_id}→${row.count} 套（行内写的）`
+    : `${row.product_id}→${fallback} 套（用默认套数）`));
+  const total = rows.reduce((sum, row) => sum + (row.count || fallback), 0);
+  return `将出图：${parts.join("、")}｜共 ${rows.length} 个商品 · ${total} 篇 · ${total * 4} 张图（每篇 4 张）`;
 }
 
 /** 批次里的每个商品套数（JSON 存在 buyershow_runs.counts）：{"商品ID": 篇数}。 */
@@ -700,6 +719,33 @@ function bind(root, ctx, info = {}) {
       await ctx.reload();
     });
   }
+  // 商品输入的实时解析：把「每个商品到底出几套、总共几篇」直接写在输入框下面，
+  // 免得「行内有 3 套、默认又是 4 套」到底算哪个说不清（2026-12-18 用户提的歧义）
+  const paintParsePreview = () => {
+    const box = root.querySelector("#bs-parse-preview");
+    const input = root.querySelector("#bs-products");
+    const defaultBox = root.querySelector("#bs-count");
+    if (!box || !input) return;
+    const defaultCount = Math.max(1, Math.min(20, Number(defaultBox && defaultBox.value) || 4));
+    const now = root.querySelector("#bs-count-now");
+    if (now) now.textContent = String(defaultCount);
+    const rows = parseProducts(input.value);
+    box.textContent = parsePreviewText(rows, defaultCount);
+    box.style.color = rows.length ? "" : "#b45309";
+    // 行内都写了套数 → 默认套数用不上，用 tooltip 说明一下
+    const overridden = rows.length > 0 && rows.every((row) => row.count);
+    if (defaultBox) {
+      defaultBox.title = overridden ? "本批每个商品都在行内写了套数，这个默认值用不上" : "";
+    }
+  };
+  const productsBox = root.querySelector("#bs-products");
+  const countBox = root.querySelector("#bs-count");
+  if (productsBox) {
+    productsBox.addEventListener("input", paintParsePreview);
+    productsBox.addEventListener("change", paintParsePreview);
+  }
+  if (countBox) countBox.addEventListener("input", paintParsePreview);
+  paintParsePreview();
   guard(root, async (action, data) => {
     if (view.busy) {
       // 不要静默返回：静默会被当成「点了没反应」
@@ -743,7 +789,9 @@ function bind(root, ctx, info = {}) {
         parsed.forEach((row) => { if (row.count) counts[row.product_id] = row.count; });
         const products = parsed.map((row) => ({ product_id: row.product_id, image: row.image }));
         const totalPosts = parsed.reduce((sum, row) => sum + (row.count || count), 0);
-        const perProduct = parsed.map((row) => `${row.product_id}×${row.count || count}`).join("、");
+        const perProduct = parsed.map((row) => (row.count
+          ? `${row.product_id}×${row.count}（行内）`
+          : `${row.product_id}×${count}（默认）`)).join("、");
         const style = root.querySelector("#bs-style").value;
         const prompts = root.querySelector("#bs-prompts").value
           .split(/[,，]/).map((item) => item.trim()).filter(Boolean);

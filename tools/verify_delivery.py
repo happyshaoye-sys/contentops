@@ -98,6 +98,7 @@ def main() -> int:
         ("web/js/views/overview.js", "内容产出分层", "总览分层面板"),
         ("product-page-extension/background.js", "质量预检", "搜推质量预检（自检也报角标）"),
         ("web/js/views/buyershow.js", "parseCounts", "每个商品各自的套数（前端解析/展示）"),
+        ("web/js/views/buyershow.js", "parsePreviewText", "开批前实时解析预览（几套/几篇）"),
         ("web/js/views/buyershow.js", "真人穿着（模特上身，默认）", "风格默认真人穿着"),
         ("contentops/buyershow.py", "def count_of", "每个商品套数取值函数"),
     ]
