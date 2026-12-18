@@ -1172,6 +1172,10 @@ def _flywheel_gmv(payload, connection, shop, day, scope):
         return flywheel_inputs.read_gmv_document(text, day=day, days=days, shop=shop, **scope)
     gmv_path, _ = flywheel_inputs.daily_paths(db.DATA / "flywheel", shop, day)
     if not gmv_path.exists():
+        # 窗口里已经存过 GMV（上传过一次就会落库）：不用每次都重传
+        totals, _ = flywheel.window_totals(connection, shop, day)
+        if totals:
+            return []
         raise ValueError("需要 GMV 文件：选一个 CSV 或 .xlsx 上传，或放到 data/flywheel/<店铺>/<日期>/ 下")
     return flywheel_inputs.read_gmv_file(gmv_path, day=day, days=days, shop=shop, **scope)
 
@@ -1199,7 +1203,7 @@ def flywheel_plan():
     with db.connect() as connection:
         try:
             scope = flywheel.validate_shop(connection, shop)
-            day = flywheel.validate_day(payload.get("day"))
+            day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
             gmv = _flywheel_gmv(payload, connection, shop, day, scope)
             slots = _flywheel_slots(payload, connection, shop, day, scope)
             if not starting:
@@ -1238,7 +1242,7 @@ def flywheel_slots():
     with db.connect() as connection:
         try:
             scope = flywheel.validate_shop(connection, shop)
-            day = flywheel.validate_day(payload.get("day"))
+            day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
             gmv = None
             if payload.get("gmv_file") is not None or payload.get("gmv_csv"):
                 gmv = _flywheel_gmv(payload, connection, shop, day, scope)

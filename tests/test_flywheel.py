@@ -100,8 +100,13 @@ class FlywheelTests(unittest.TestCase):
         path = db.DATA / "flywheel" / SHOP / self.day / "slots.csv"
         self.assertEqual(flywheel_inputs.read_slots_file(path, day=self.day, shop=SHOP),
                          {"100001": 1, "100002": 0})
+        # 平台给过「已用 9 / 上限 3」：按满了处理（已用记成上限 → 空位 0），不能整份拒掉
+        path, written = flywheel.write_slots(
+            SHOP, self.day, [{"product_id": "100001", "used_slots": 9, "max_slots": 3}])
+        self.assertEqual(written, 1)
+        self.assertEqual(flywheel_inputs.read_slots_file(path, day=self.day, shop=SHOP), {"100001": 0})
         with self.assertRaises(ValueError):
-            flywheel.write_slots(SHOP, self.day, [{"product_id": "100001", "used_slots": 4, "max_slots": 3}])
+            flywheel.write_slots(SHOP, self.day, [{"product_id": "100001", "used_slots": -1, "max_slots": 3}])
         with self.assertRaises(ValueError):
             flywheel.write_slots(SHOP, self.day, [{"product_id": "abc", "used_slots": 1, "max_slots": 3}])
         with self.assertRaises(ValueError):

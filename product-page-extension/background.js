@@ -12211,7 +12211,9 @@ async function runFlywheelSlots(item, config, payload) {
     const batch = 10;
     const chunks = [];
     for (let start = 0; start < ids.length; start += batch) chunks.push(ids.slice(start, start + batch));
-    let channel = "service-worker";
+    // 2026-12-18 实测：Worker 直打即使照页面参数发也还是 ILLEGAL_ACCESS，页面里的 lib.mtop 才通。
+    // 所以默认直接走页面通道；想试 Worker 就传 payload.worker=true。
+    let channel = payload.worker ? "service-worker" : "page";
     const results = [];
     for (let index = 0; index < chunks.length; index += 1) {
       const chunk = chunks[index];

@@ -125,7 +125,7 @@ export async function render(root, ctx) {
             "GMV 使用窗口内（含当天）的统计日数据；预览会把当天 GMV 存进窗口，同一天再上传会整天覆盖。")}
           <div class="field-row">
             ${fileField("商品 GMV（CSV 或 .xlsx）", "gmv", draft,
-              "需要商品 ID、商品 GMV 两列；老式 .xls / 网页导出的假 xls 读不了，请另存为 .xlsx 或 CSV；不传就用 data/flywheel/<店铺>/<日期>/gmv.csv")}
+              "需要商品 ID、商品 GMV 两列；Excel 数字 ID 也认。传过一次就落库了，当天可不重传；也可放到 data/flywheel/<店铺>/<日期>/gmv.csv")}
             ${fileField("搜推坑位快照（可留空）", "slots", draft,
               "一般不用传：点「拉坑位快照」自动生成。手动传需要 商品 ID + 空余坑位，或 已用坑位 + 坑位上限；不传就用当天目录的 slots.csv")}
           </div>

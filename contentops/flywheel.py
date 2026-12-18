@@ -99,6 +99,12 @@ def _gmv_window(connection, shop, day, days):
     return totals, {"days": days, "start": start, "end": day, "covered_days": len(covered)}
 
 
+def window_totals(connection, shop, day):
+    """当前滚动窗口里已入库的 GMV 合计 + 窗口信息（不传新 GMV 时用它）。"""
+    options = gmv_options(connection)
+    return _gmv_window(connection, shop, day, options["days"])
+
+
 def _reservations(connection, shop, day):
     # 快照未带采集时刻时，保守地扣掉当天已提交的篇，防止旧快照叠加占位。
     start = datetime.fromisoformat(day).replace(tzinfo=CHINA_TZ).astimezone(timezone.utc).isoformat()
@@ -188,7 +194,7 @@ def status(connection, shop):
     policy = connection.execute("SELECT auto FROM flywheel_policy WHERE shop_id=?", (shop,)).fetchone()
     runs = connection.execute("SELECT * FROM flywheel_days WHERE shop_id=? ORDER BY day DESC LIMIT 14", (shop,))
     options = gmv_options(connection)
-    totals, window = _gmv_window(connection, shop, day, options["days"])
+    totals, window = window_totals(connection, shop, day)
     return {"shop": shop, "day": day, "policy": {"auto": bool(policy and policy[0])},
             "runs": [_summary(connection, row) for row in runs],
             "options": {"min_gmv": _money_text(options["min_gmv"]), "gmv_days": options["days"]},
@@ -327,7 +333,12 @@ def slot_candidates(connection, shop, day, gmv=None):
 
 
 def write_slots(shop, day, rows):
-    """把扩展读回的坑位写进 data/flywheel/<shop>/<day>/slots.csv（和手工上传同一个入口）。"""
+    """把扩展读回的坑位写进 data/flywheel/<shop>/<day>/slots.csv（和手工上传同一个入口）。
+
+    平台偶尔给出「已用 > 上限」（2026-12-18 实测 1090506359491 是 已用 9 / 上限 3，
+    已用像是自营内容总数、上限是搜推坑位数）：按「满了」处理（已用记成上限 → 空位 0），
+    不能因为一行脏数据把整份快照拒掉（否则 slots.csv 一行都写不进去）。
+    """
     if not isinstance(shop, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", shop):
         raise ValueError("店铺 ID 无效")
     validate_day(day)
@@ -341,9 +352,9 @@ def write_slots(shop, day, rows):
             used, limit = int(row["used_slots"]), int(row["max_slots"])
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"坑位快照缺已用坑位或坑位上限：{product_id}") from error
-        if used < 0 or limit < 0 or used > limit:
-            raise ValueError(f"坑位数量不一致：{product_id} 已用 {used} / 上限 {limit}")
-        lines.append(f"{product_id},{used},{limit}")
+        if used < 0 or limit < 0:
+            raise ValueError(f"坑位数不能为负：{product_id} 已用 {used} / 上限 {limit}")
+        lines.append(f"{product_id},{min(used, limit)},{limit}")
         written += 1
     directory = db.DATA / "flywheel" / shop / day
     directory.mkdir(parents=True, exist_ok=True)
