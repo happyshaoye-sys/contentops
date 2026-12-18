@@ -378,6 +378,28 @@ def title_ok(title: str) -> bool:
     return any(row[0] in text for row in CATEGORIES + MATERIALS + COLLARS + STYLES)
 
 
+VEST_WORDS = ("马甲", "马夹", "坎肩", "背心", "vest")
+VEST_WINTER_WORDS = ("羽绒", "棉", "羊羔", "抓绒", "摇粒绒", "加厚", "夹棉", "毛绒",
+                     "羊毛", "毛呢", "灯芯绒", "保暖", "棉服", "冬季", "秋冬")
+VEST_UNDERWEAR_WORDS = ("内衣", "文胸", "bra", "打底衫", "胸垫", "塑身", "吊带背心")
+
+
+def vest_kind(title: str = "") -> str:
+    """冬季外穿马甲 → "winter"；其它马甲/背心（夏季背心、内衣、西装马甲）→ "other"；不是马甲 → ""。
+
+    2026-12-18：冬季马甲不套袖子，模型会自己给人物穿短袖/无袖内搭，露出上臂——
+    手臂一旦裸着，马甲的版型就不可信。只有羽绒/棉/绒/毛/加厚这类**冬装证据**才触发这条规则，
+    仅凭「背心」二字不算（夏季背心、内衣沿用原品类规则）。
+    """
+    text = str(title or "")
+    if not any(word in text for word in VEST_WORDS):
+        return ""
+    folded = text.casefold()
+    if any(word.casefold() in folded for word in VEST_UNDERWEAR_WORDS):
+        return "other"
+    return "winter" if any(word in text for word in VEST_WINTER_WORDS) else "other"
+
+
 def profile_from_title(title: str, wearer: str = "women") -> dict:
     """只用商品标题做画像（不依赖图像理解）。"""
     text = str(title or "")
@@ -430,6 +452,7 @@ def profile_from_title(title: str, wearer: str = "women") -> dict:
         "wearer": wearer or "women",
         "is_intimate": False,
         "for_children": "童" in text,
+        "vest_kind": vest_kind(text),
         "detail_zh": detail[1] if detail else "门襟与走线",
         "detail_en": detail[2] if detail else "front placket and stitching",
     }

@@ -1006,6 +1006,19 @@ WARDROBE_TOP_EN = "Outermost layer: no coat, jacket, scarf or hat over it; other
 WARDROBE_OUTER_ZH = ("穿搭：里面只搭一件简单的中性色内搭，不要再叠穿另一件外套，不戴大围巾挡住商品；"
                      "其他衣物和配饰只用黑、白、米、灰、驼这类低饱和中性色，不要和商品撞色。")
 WARDROBE_OUTER_EN = "Plain neutral inner layer only, no second coat, no bulky scarf; other items in muted neutrals."
+# 2026-12-18：冬季马甲（羽绒/棉/羊羔绒/加厚…）本身没袖子，模型会顺手给人物穿短袖或无袖内搭，
+# 露出上臂 → 马甲版型和叠穿关系都不可信。这条要求袖长必须盖住可见手臂，马甲在最外层。
+WARDROBE_VEST_ZH = ("穿搭：马甲穿在最外层，里面必须搭一件无图案的中性色长袖内搭，袖子要盖住所有可见手臂，"
+                    "不能露上臂；马甲的领口、门襟和下摆要完整可见，不要被内搭、包带或围巾挡住；"
+                    "其他衣物和配饰只用黑、白、米、灰、驼这类低饱和中性色，不要和商品撞色；"
+                    "近景特写时只约束画面里能看到的部分。")
+WARDROBE_VEST_EN = ("The vest stays the outermost layer over a plain neutral long-sleeve top; "
+                    "sleeves cover every visible arm, no bare upper arms; keep the vest collar, placket and hem "
+                    "fully visible; other items in muted neutrals; for close-up crops only what is in frame applies.")
+
+# 冬季马甲的「冲突指令」：场景轴或附加词里出现这些就必须中和，否则和上一条穿搭约束打架。
+SLEEVELESS_RE = re.compile(r"无袖|露臂|裸臂|露(?:出)?(?:上)?手臂|吊带|抹胸|背心式|"
+                           r"sleeveless|strapless|bare arms?|off[- ]shoulder", re.IGNORECASE)
 
 
 def allows_outerwear(title: str) -> bool:
@@ -1013,7 +1026,25 @@ def allows_outerwear(title: str) -> bool:
     return bool(OUTERWEAR_RE.search(str(title or "")))
 
 
+def winter_vest(title: str) -> bool:
+    """商品是不是冬季外穿马甲（羽绒/棉/羊羔绒/加厚…），见 scene_planner.vest_kind。"""
+    from . import scene_planner
+
+    return scene_planner.vest_kind(str(title or "")) == "winter"
+
+
+def drop_sleeveless(text: str) -> str:
+    """冬季马甲：把「无袖/裸臂/吊带」这类分句摘掉，返回改写后的文本。"""
+    if not text or not SLEEVELESS_RE.search(text):
+        return text
+    clauses = re.split(r"(?<=[，。；,;.\n])", str(text))
+    kept = [clause for clause in clauses if not SLEEVELESS_RE.search(clause)]
+    return "".join(kept).strip()
+
+
 def wardrobe_rule(title: str) -> str:
+    if winter_vest(title):
+        return WARDROBE_VEST_ZH + " " + WARDROBE_VEST_EN
     if allows_outerwear(title):
         return WARDROBE_OUTER_ZH + " " + WARDROBE_OUTER_EN
     return WARDROBE_TOP_ZH + " " + WARDROBE_TOP_EN
@@ -1047,16 +1078,22 @@ def _features_for(item_row, product_id, shop_id=""):
 
 
 def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
-                 features_en="", features_zh="", wardrobe=""):
+                 features_en="", features_zh="", wardrobe="", vest=False):
     """拼出发给即梦的那句 prompt（场景句 + 摄影说明/质感 + 否定清单 + style_extra）。
 
     单独抽出来是为了能**离线断言 prompt 由哪几块组成**（tools/verify_prompt.py）。
     2026-12-08 那次改 prompt 是整段替换：模特款的 9 条质感词（Look: …）就这么没了，
     814 篇受影响、两个月没人发现 —— 所以组成必须能被机械检查，不能靠眼睛看。
+
+    vest=True（冬季马甲）时，场景句和 style_extra 里的「无袖/裸臂/吊带」分句会被摘掉：
+    那类指令和「长袖内搭、袖子盖住手臂」的穿搭约束互相打架。
     """
     prompt = str((scene or {}).get("en") or (scene or {}).get("zh") or "").strip()
     if not prompt:
         raise RuntimeError("场景为空，无法出图")
+    if vest:
+        prompt = drop_sleeveless(prompt) or prompt
+        style_extra = drop_sleeveless(style_extra)
     if style == "model":
         # 质感词：和静物款同一套稳定散列，同一篇重启前后抽到同一条
         look_seed = hashlib.sha256(f"{run_id}|{product_id}".encode("utf-8")).hexdigest()
@@ -1180,14 +1217,17 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
     gen = gen_settings(connection)
     features_en, features_zh = _features_for(item, product_id, str(run["shop_id"] or ""))
     wardrobe = ""
+    title = ""
+    try:
+        title = str(_local_profile(product_id, str(run["shop_id"] or "")).get("title") or "")
+    except Exception:  # noqa: BLE001 - 拿不到标题按「不是外套」处理
+        title = ""
     if str(run["style"] or "") == "model":
-        try:
-            wardrobe = wardrobe_rule(_local_profile(product_id, str(run["shop_id"] or "")).get("title") or "")
-        except Exception:  # noqa: BLE001 - 拿不到标题按「不是外套」处理
-            wardrobe = wardrobe_rule("")
+        wardrobe = wardrobe_rule(title)
+    vest = winter_vest(title) if str(run["style"] or "") == "model" else False
     full_prompt = build_prompt(run_id, product_id, idx, run["style"], scene,
                                gen["style_extra"], features_en=features_en, features_zh=features_zh,
-                               wardrobe=wardrobe)
+                               wardrobe=wardrobe, vest=vest)
     # 原样落库：核对/复现这张图到底用了哪句 prompt 时直接查库，不信手抄代码
     try:
         connection.execute(
