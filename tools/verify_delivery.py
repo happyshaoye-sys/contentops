@@ -121,6 +121,8 @@ def main() -> int:
         ("web/js/views/flywheel.js", "filePayload", "业务飞轮：上传按 base64 交给中台解析"),
         ("contentops/flywheel_inputs.py", "def read_gmv_bytes", "业务飞轮：CSV/xlsx/xls 上传解析"),
         ("contentops/flywheel_inputs.py", "def _xls_products", "业务飞轮：老式 .xls 也能读"),
+        ("web/js/views/flywheel.js", "读不到这个文件", "业务飞轮：文件引用失效给中文提示"),
+        ("web/js/views/flywheel.js", "选完立刻试读一次", "业务飞轮：选完文件当场试读"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

@@ -14,12 +14,26 @@ function phaseChip(phase) {
 
 // 文件原样以 base64 交给中台：CSV 和 .xlsx 都由后端按内容判断，前端不再猜编码
 // （之前在这里用 TextDecoder 解 Excel，二进制解不出来就抛出英文的 decode 报错）
+// 另外 File 只是「文件引用」，选完之后文件被改名/移动/覆盖，arrayBuffer() 会抛
+// NotReadableError（浏览器自带中文：请求的文件无法读取…），这里全换成能照着做的中文提示。
+const UNREADABLE = "读不到这个文件了：多半是选完之后文件被改名、移动或重新导出覆盖过。请在 Excel 里关掉它，然后点文件框重新选一次。";
+
 async function filePayload(file) {
   if (!file) return null;
   if (file.size > 2 * 1024 * 1024) {
     throw new Error("单个文件别超过 2 MB（上传上限 4 MB）：请只保留商品 ID 和匹配所需列");
   }
-  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!file.size) throw new Error("选的文件是空的（0 字节）：请确认导出成功后重新选一次");
+  let bytes = null;
+  for (let attempt = 0; attempt < 2 && !bytes; attempt += 1) {
+    try {
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } catch (error) {
+      // 文件刚被 Excel 写完/正在被占用时，第一次读可能失败；隔一下再试一次
+      if (attempt) throw new Error(UNREADABLE);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
   if (!bytes.length) throw new Error("选的文件是空的");
   let binary = "";
   for (let index = 0; index < bytes.length; index += 0x8000) {
@@ -28,10 +42,12 @@ async function filePayload(file) {
   return { name: file.name, base64: btoa(binary) };
 }
 
-function fileField(label, name, file, hint) {
+function fileField(label, name, draft, hint) {
+  const picked = draft.files?.[name];
+  const size = picked ? `${fmt.n(Math.max(1, Math.round(picked.size / 1024)))} KB` : "";
   return field(label, `
     <input type="file" accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" data-fw-file="${name}">
-    <small data-fw-name="${name}">${esc(file?.name || "尚未选择")}</small>`, hint);
+    <small data-fw-name="${name}">${esc(picked ? `${picked.name}（${size}）` : "尚未选择")}</small>`, hint);
 }
 
 function previewMarkup(preview) {
@@ -108,9 +124,9 @@ export async function render(root, ctx) {
             `<input type="date" data-fw-day max="${esc(status.day)}" value="${esc(draft.day)}">`,
             "GMV 使用窗口内（含当天）的统计日数据；预览会把当天 GMV 存进窗口，同一天再上传会整天覆盖。")}
           <div class="field-row">
-            ${fileField("商品 GMV（CSV 或 .xlsx）", "gmv", draft.files.gmv,
+            ${fileField("商品 GMV（CSV 或 .xlsx）", "gmv", draft,
               "需要商品 ID、商品 GMV 两列；老式 .xls / 网页导出的假 xls 读不了，请另存为 .xlsx 或 CSV；不传就用 data/flywheel/<店铺>/<日期>/gmv.csv")}
-            ${fileField("搜推坑位快照（可留空）", "slots", draft.files.slots,
+            ${fileField("搜推坑位快照（可留空）", "slots", draft,
               "一般不用传：点「拉坑位快照」自动生成。手动传需要 商品 ID + 空余坑位，或 已用坑位 + 坑位上限；不传就用当天目录的 slots.csv")}
           </div>
           <div class="toolbar">
@@ -137,6 +153,7 @@ export async function render(root, ctx) {
   const section = root.querySelector("[data-flywheel]");
   const previewHost = section.querySelector("[data-fw-preview]");
   let busy = false;
+  let notes = [];
 
   function syncControls() {
     const startedToday = status.runs?.some((run) => run.day === status.day);
@@ -154,15 +171,32 @@ export async function render(root, ctx) {
     syncControls();
   }
 
-  section.addEventListener("change", (event) => {
+  section.addEventListener("change", async (event) => {
     const input = event.target;
     if (input.matches("[data-fw-day]")) {
       draft.day = input.value;
     } else if (input.matches("[data-fw-file]")) {
       const name = input.dataset.fwFile;
-      draft.files[name] = input.files[0];
-      section.querySelector('[data-fw-name="' + name + '"]').textContent =
-        draft.files[name]?.name || "尚未选择";
+      const file = input.files[0] || null;
+      const label = section.querySelector('[data-fw-name="' + name + '"]');
+      draft.files[name] = file;
+      draft.read = draft.read || {};
+      delete draft.read[name];
+      if (file) {
+        // 选完立刻试读一次：文件权限/被改的问题当场暴露，别等到点预览才报错；
+        // 顺手把内容留在内存里，万一待会儿文件引用失效还能顶上
+        try {
+          draft.read[name] = await filePayload(file);
+          label.textContent = `${file.name}（${fmt.n(Math.max(1, Math.round(file.size / 1024)))} KB）`;
+        } catch (error) {
+          draft.files[name] = null;
+          input.value = "";
+          label.textContent = "尚未选择";
+          toast(error.message || "文件读取失败", "err");
+        }
+      } else {
+        label.textContent = "尚未选择";
+      }
     } else {
       return;
     }
@@ -170,10 +204,31 @@ export async function render(root, ctx) {
     paintPreview();
   });
 
-  async function payload(extra = {}) {
+  async function payload(extra = {}, keys = ["gmv", "slots"]) {
     const body = { shop, day: draft.day, ...extra };
-    if (draft.files.gmv) body.gmv_file = await filePayload(draft.files.gmv);
-    if (draft.files.slots) body.slots_file = await filePayload(draft.files.slots);
+    const read = draft.read || {};
+    for (const [key, field] of [["gmv", "gmv_file"], ["slots", "slots_file"]]) {
+      if (!keys.includes(key)) continue;
+      const file = draft.files[key];
+      if (!file) continue;
+      try {
+        body[field] = await filePayload(file);   // 能重读就用最新的内容
+      } catch (error) {
+        if (!String(error.message || "").includes("读不到这个文件")) throw error;
+        if (!read[key]) {
+          // 引用失效又没留底：把选择清掉，用户重新选一次即可（不用刷新页面）
+          draft.files[key] = null;
+          const input = section.querySelector(`[data-fw-file="${key}"]`);
+          const label = section.querySelector(`[data-fw-name="${key}"]`);
+          if (input) input.value = "";
+          if (label) label.textContent = "尚未选择";
+          throw error;
+        }
+        // 留底能顶上：用选它时读到的内容，并且明说
+        body[field] = read[key];
+        notes.push(`${read[key].name} 现在读不到了（被改名/移动/占用），用的是选它时读到的内容`);
+      }
+    }
     if (new TextEncoder().encode(JSON.stringify(body)).length > 4 * 1024 * 1024) {
       throw new Error("两份文件合计超出中台 4 MB 上传限制，请只保留商品 ID 和匹配所需列");
     }
@@ -193,13 +248,14 @@ export async function render(root, ctx) {
     if (!control || control.disabled || busy) return;
     const action = control.dataset.act;
     busy = true;
+    notes = [];
     syncControls();
     try {
       if (action === "fw-preview") {
         draft.preview = await api.post("/api/flywheel/plan", await payload());
       } else if (action === "fw-slots") {
-        const body = { shop, day: draft.day };
-        if (draft.files.gmv) body.gmv_file = await filePayload(draft.files.gmv);
+        // 只要 GMV（坑位快照是这条链路自己去读的），带上上传的 GMV 让中台算达标商品
+        const body = await payload({}, ["gmv"]);
         const result = await api.post("/api/flywheel/slots", body);
         toast(result.message || "已排队读取坑位快照", "ok");
         await refresh();
@@ -223,6 +279,7 @@ export async function render(root, ctx) {
       } else if (action === "fw-refresh") {
         await refresh();
       }
+      if (notes.length) toast(notes.join("；"), "warn");
     } catch (error) {
       if (action === "fw-start" && error.status === 409) draft.preview = null;
       toast(error.message || "操作失败", "err");
