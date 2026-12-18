@@ -155,21 +155,26 @@ def upload_reference(source, project=None, name="买家秀主图"):
 
 
 def generate(prompt, resource_id="", *, count=4, model=DEFAULT_MODEL, ratio=DEFAULT_RATIO,
-             resolution=DEFAULT_RESOLUTION, title="买家秀", project=None, timeout=300):
+             resolution=DEFAULT_RESOLUTION, title="买家秀", project=None, timeout=300, refs=None):
     """图生图一次出 count 张，返回 {resource_ids, max_credits, submit_id}。
 
     resource_id 为空时走**文生图**（t2i）：不给参考图，脸只由提示词决定。
-    （生图实验台用它回答「中模脸到底能不能靠文字控制」。）
+    refs：多个参考资源（A 管商品、B 管人物）。CLI 的 `--ref` 是可重复的 strings
+    （`dreamina-canvas node create image --help`：可重复传入），所以能传多个；
+    **效果没在真机验证过**，只由 buyershow 的 `buyershow_reference_mode=dual` 试产开关打开。
     """
     project = project or project_id()
     prompt = str(prompt or "").strip()
     if not prompt:
         raise JimengError("prompt 不能为空")
     resource_id = str(resource_id or "")
+    refs = [str(item) for item in (refs or []) if str(item or "")]
+    if resource_id and resource_id not in refs:
+        refs.insert(0, resource_id)
     arguments = [
         "node", "create", "image",
         "--project-id", project,
-        "--mode", "i2i" if resource_id else "t2i",
+        "--mode", "i2i" if refs else "t2i",
         "--model", model,
         "--title", str(title)[:60],
         "--prompt", prompt[:2000],
@@ -179,8 +184,8 @@ def generate(prompt, resource_id="", *, count=4, model=DEFAULT_MODEL, ratio=DEFA
         "--run", "--wait",
         "--timeout", f"{max(60, int(timeout))}s",
     ]
-    if resource_id:
-        arguments += ["--ref", f"res:{resource_id}"]
+    for ref in refs:
+        arguments += ["--ref", f"res:{ref}"]
     data = _cli(*arguments, timeout=int(timeout) + 60)
     submission = data.get("submission") or {}
     resources = [str(item.get("resourceId")) for item in (submission.get("resources") or [])

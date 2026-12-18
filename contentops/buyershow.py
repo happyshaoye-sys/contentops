@@ -153,7 +153,9 @@ def ensure_tables(connection):
                  "auto_fix", "soutui_sources",
                  # 「标记为不再处理（归档）」的时间：归档的篇不再计入看板「需要人工处理」，
                  # 也不出现在跨批次找篇的各类列表里（只在「已归档」那一档能看到）
-                 "archived_at"):
+                 "archived_at",
+                 # 这一篇分配到的人物设定（cn / eu）与参考图角色：任务书 §3，同一篇 4 张和补图复用
+                 "persona"):
         if name not in columns:
             connection.execute(f"ALTER TABLE buyershow_posts ADD COLUMN {name} TEXT DEFAULT ''")
     run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_runs)")}
@@ -169,6 +171,9 @@ def ensure_tables(connection):
     if "copy_meta" not in item_columns:
         # 文案来源/耗时/候选数/兜底原因/核心卖点/去重结果（JSON）：任务书 §4 要求能追清楚
         connection.execute("ALTER TABLE buyershow_items ADD COLUMN copy_meta TEXT DEFAULT ''")
+    if "reference" not in item_columns:
+        # 批次首次准备好参考图时锁定的 A / B / 同色备选（JSON）：任务书 §2
+        connection.execute("ALTER TABLE buyershow_items ADD COLUMN reference TEXT DEFAULT ''")
 
 
 def soutui_detail(status, payload, result):
@@ -267,6 +272,96 @@ def resolve_main_image(product_id, shop_id, *, reject_unusable=False, legacy=Fal
             return ""
     references = materials.get("browser_references") or {}
     return str(references.get(str(first)) or first)
+
+
+def reference_mode(connection) -> str:
+    """参考图喂法：product=A 单图（现状）｜model=B 单图+A 细节｜dual=A+B（试产开关，默认关）。"""
+    value = str(db.get_setting(connection, "buyershow_reference_mode", "product") or "product")
+    value = value.strip().lower()
+    return value if value in ("product", "model", "dual") else "product"
+
+
+def persona_weights(connection) -> list[tuple[str, int]]:
+    """无 B 时的人物设定权重，形如 "cn:70,eu:30"（只统计实际分配到的设定）。"""
+    raw = str(db.get_setting(connection, "buyershow_persona_style", "cn:70,eu:30") or "")
+    rows = []
+    for part in raw.replace("，", ",").split(","):
+        name, _, weight = part.strip().partition(":")
+        name = name.strip().lower()
+        if name not in ("cn", "eu"):
+            continue
+        try:
+            value = max(0, int(weight or 0))
+        except ValueError:
+            value = 0
+        if value:
+            rows.append((name, value))
+    return rows or [("cn", 100)]
+
+
+def persona_of(connection, run_id, product_id, idx) -> str:
+    """给这一篇定人物设定：按权重、按 run|product|idx 稳定散列，同一篇 4 张和补图都一样。"""
+    weights = persona_weights(connection)
+    total = sum(weight for _name, weight in weights)
+    seed = hashlib.sha256(f"{run_id}|{product_id}|{idx}".encode("utf-8")).hexdigest()
+    point = int(seed[:8], 16) % total
+    acc = 0
+    for name, weight in weights:
+        acc += weight
+        if point < acc:
+            return name
+    return weights[-1][0]
+
+
+def lock_reference(connection, run_id, product_id, shop_id, *, refresh=False):
+    """批次商品首次准备好参考图时锁定 A / B / 同色备选，之后首出、整篇重出、补图都用这一份。
+
+    存的是原图位置 + 文件摘要 + 颜色依据 + 选中原因（不放会过期的临时 URL）。
+    已经锁过就不再重选；旧批次没有这个字段时返回 None，调用方按老逻辑走。
+    """
+    from . import generation_reference
+
+    row = connection.execute(
+        "SELECT reference FROM buyershow_items WHERE run_id=? AND product_id=?",
+        (run_id, str(product_id))).fetchone()
+    if row is not None and not refresh:
+        try:
+            locked = json.loads(row["reference"] or "{}")
+        except (TypeError, ValueError):
+            locked = {}
+        if locked.get("a"):
+            return locked
+    try:
+        import workflow as flow
+        materials = flow.load_browser_materials(str(product_id), str(shop_id), all_main_images=True) or {}
+    except Exception:  # noqa: BLE001 - 采不到素材就按老路子选图
+        return None
+    images = list(materials.get("images") or [])[:10]
+    if not images:
+        return None
+    references = materials.get("browser_references") or {}
+    pair = generation_reference.choose_pair(images)
+    if not pair.get("a"):
+        return None
+    for entry in [pair["a"], pair.get("b"), *(pair.get("alternates") or [])]:
+        if not entry:
+            continue
+        # images 里是本地已下载的主图；browser_references 是 本地路径 → 原始 URL
+        entry["local"] = str(entry.get("path") or "")
+        entry["url"] = str(references.get(entry.get("path")) or "")
+    locked = dict(pair, source="browser_materials", scope="主图最多 10 张", locked_at=_now())
+    connection.execute(
+        "UPDATE buyershow_items SET reference=?, updated_at=? WHERE run_id=? AND product_id=?",
+        (json.dumps(locked, ensure_ascii=False), _now(), run_id, str(product_id)))
+    return locked
+
+
+def _item_reference(item_row):
+    try:
+        locked = json.loads((item_row["reference"] if item_row is not None else "") or "{}")
+    except (TypeError, ValueError, IndexError):
+        return {}
+    return locked if isinstance(locked, dict) and locked.get("a") else {}
 
 
 def provider_of(connection):
@@ -1028,6 +1123,11 @@ def _submit_jimeng(connection, run, item_row, post):
     """即梦模式：标记 generating + 起线程（生成 40s 级别，不能卡住调度线程）。"""
     import threading
     run_id, product_id, idx = run["run_id"], item_row["product_id"], int(post["idx"])
+    # 首次准备参考图时锁定 A / B / 同色备选（锁过就不再选；采不到素材时返回 None，走老逻辑）
+    try:
+        lock_reference(connection, run_id, product_id, str(run.get("shop_id") or ""))
+    except Exception:  # noqa: BLE001 - 锁参考图失败不能挡出图
+        LOGGER.warning("锁参考图失败，按原逻辑选图", exc_info=True)
     # 用户指定的图片走上传后的直链，自动选图从同批已采集的素材选择。
     ref_source = ""
     if not item_row.get("image_provided"):
@@ -1203,8 +1303,31 @@ def _features_for(item_row, product_id, shop_id=""):
     return features_en, features_zh
 
 
+PERSONA_SENTENCE = {
+    "cn": ("模特是 20 多岁、身材纤细匀称的年轻中国女性，不要丰腴、不要中年感。",
+           "Slim young Chinese woman in her twenties, unretouched skin with pores, "
+           "no skin smoothing or beauty filter. "),
+    "eu": ("模特是 20 多岁、身材纤细匀称的年轻欧美女性，不要丰腴、不要中年感。",
+           "Slim young European woman in her twenties, natural skin texture with visible pores, "
+           "no skin smoothing or beauty filter. "),
+    "from_reference": ("人物（脸、发型、体型、年龄）按参考图 B，不要换模特、不要改脸型发型。",
+                       "The person (face, hair, build, age) must match reference image B; do not swap the model. "),
+}
+# 场景层写死的「一位年轻中国女性」：用 B 定人物时要把人物那一段摘掉，只留动作和机位
+SCENE_PERSON_EN = re.compile(
+    r"a young Chinese woman in her twenties with [^.]*?\bvibe\b", re.IGNORECASE)
+SCENE_PERSON_ZH = re.compile(r"一位[^，。]*?风格的年轻女性")
+
+
+def scene_without_person(text: str) -> str:
+    """把场景里写死的人物描述换成「参考图 B 那位模特」，动作/机位/背景照旧。"""
+    text = SCENE_PERSON_EN.sub("the same model as reference image B", str(text or ""))
+    return SCENE_PERSON_ZH.sub("参考图 B 里那位模特", text)
+
+
 def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
-                 features_en="", features_zh="", wardrobe="", vest=False):
+                 features_en="", features_zh="", wardrobe="", vest=False,
+                 persona="cn", person_from_reference=False, dual_reference=False):
     """拼出发给即梦的那句 prompt（场景句 + 摄影说明/质感 + 否定清单 + style_extra）。
 
     单独抽出来是为了能**离线断言 prompt 由哪几块组成**（tools/verify_prompt.py）。
@@ -1213,6 +1336,8 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
 
     vest=True（冬季马甲）时，场景句和 style_extra 里的「无袖/裸臂/吊带」分句会被摘掉：
     那类指令和「长袖内搭、袖子盖住手臂」的穿搭约束互相打架。
+    person_from_reference=True（有合格 B）：人物按 B 定，场景层和拼接层里的固定人物描述全部摘掉；
+    persona（cn / eu）只在没有 B、靠提示词生成模特时才生效；dual_reference=True 时明确 A/B 分工。
     """
     prompt = str((scene or {}).get("en") or (scene or {}).get("zh") or "").strip()
     if not prompt:
@@ -1220,22 +1345,37 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     if vest:
         prompt = drop_sleeveless(prompt) or prompt
         style_extra = drop_sleeveless(style_extra)
+    if person_from_reference:
+        prompt = scene_without_person(prompt)
     if style == "model":
         # 质感词：和静物款同一套稳定散列，同一篇重启前后抽到同一条
         look_seed = hashlib.sha256(f"{run_id}|{product_id}".encode("utf-8")).hexdigest()
         look = MODEL_LOOKS[(int(look_seed[:8], 16) + max(0, idx - 1)) % len(MODEL_LOOKS)]
+        persona_zh, persona_en = PERSONA_SENTENCE[
+            "from_reference" if person_from_reference else (persona if persona in PERSONA_SENTENCE else "cn")]
+        reference_line = ""
+        if dual_reference:
+            reference_line = ("参考图 A 只管商品（款式、颜色、面料、工艺），参考图 B 只管人物（脸、发型、体型）；"
+                              "Reference A defines the garment only, reference B defines the person only. ")
+        elif person_from_reference:
+            reference_line = "人物按参考图 B，商品按参考图还原。"
         # 按最终场景文本打光。场景规划的原始轴可能和最终文本不同。
+        source_line = ("参考图只用于还原商品的版型、颜色、面料和工艺，"
+                       "不沿用参考图的人物、背景或灯光。"
+                       if not (person_from_reference or dual_reference) else
+                       "商品的版型、颜色、面料和工艺按参考图 A 还原；背景和灯光不沿用参考图；"
+                       "人物按参考图 B（脸、发型、体型、年龄）。")
         full_prompt = (
             "真人穿着参考款的生活照。"
             f"Look: {look}。"
-            "参考图只用于还原商品的版型、颜色、面料和工艺，"
-            "不沿用参考图的人物、背景或灯光。"
+            + source_line +
             "按下方场景描述的机位和取景拍摄，默认用手机主摄 1× 随手拍，"
             "保留自然景深、真实肤质和面料纹理。"
+            + reference_line +
             # 2026-12-17 运营反馈：模特太丰腴、有中年感；脸部磨皮严重
-            "模特是 20 多岁、身材纤细匀称的年轻中国女性，不要丰腴、不要中年感。"
+            persona_zh +
             "皮肤像原相机直出，看得到毛孔和细小瑕疵，不要磨皮、美颜、网红脸。"
-            "Slim young woman in her twenties, unretouched skin with pores, no skin smoothing or beauty filter. "
+            + persona_en +
             "用场景里已有的光源照亮人物和衣服，让脸、衣服和周围物件的受光方向、色温与阴影一致。"
             "阴天散射光下保留柔和阴影；如果场景有窗光，朝窗一侧较亮，背窗一侧自然暗下来。"
             "如果同时有暖色灯光，暖色集中在灯具附近。保留下巴、领口和褶皱的自然阴影，"
@@ -1351,9 +1491,25 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
     if str(run["style"] or "") == "model":
         wardrobe = wardrobe_rule(title)
     vest = winter_vest(title) if str(run["style"] or "") == "model" else False
+    # 参考图：批次锁定的 A（定商品）/ B（定人物）；旧批次没有 locked 就沿用老的单图。
+    locked = _item_reference(item)
+    mode = reference_mode(connection)
+    a_ref = (locked.get("a") or {})
+    b_ref = (locked.get("b") or {}) if locked else {}
+    reference_source = str(a_ref.get("local") or a_ref.get("url") or "") or input_source
+    person_source = str(b_ref.get("local") or b_ref.get("url") or "") if b_ref else ""
+    model_style = str(run["style"] or "") == "model"
+    use_dual = mode == "dual" and bool(person_source) and model_style
+    use_person_ref = (mode in ("model", "dual") and bool(person_source) and model_style)
+    persona = persona_of(connection, run_id, product_id, idx) if (model_style and not use_person_ref) else ""
+    if model_style:
+        connection.execute(
+            "UPDATE buyershow_posts SET persona=? WHERE run_id=? AND product_id=? AND idx=?",
+            (persona or "from_reference", run_id, product_id, idx))
     full_prompt = build_prompt(run_id, product_id, idx, run["style"], scene,
                                gen["style_extra"], features_en=features_en, features_zh=features_zh,
-                               wardrobe=wardrobe, vest=vest)
+                               wardrobe=wardrobe, vest=vest, persona=persona or "cn",
+                               person_from_reference=use_person_ref, dual_reference=use_dual)
     # 原样落库：核对/复现这张图到底用了哪句 prompt 时直接查库，不信手抄代码
     try:
         connection.execute(
@@ -1368,12 +1524,21 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
     def _series():
         """主图登记 → 图生图 → 逐张下载；整段在即梦锁里跑，避免状态冲突。"""
         project = imagegen_project_id(connection)
-        resource = jimeng_image.upload_reference(input_source, project=project,
-                                                 name=f"{product_id}-{idx}")
+        goods_source = reference_source or input_source
+        if use_dual and person_source:
+            # 试产开关（buyershow_reference_mode=dual）：A 管商品、B 管人物，两个资源都传
+            refs = [jimeng_image.upload_reference(goods_source, project=project, name=f"{product_id}-{idx}-A"),
+                    jimeng_image.upload_reference(person_source, project=project, name=f"{product_id}-{idx}-B")]
+        elif use_person_ref and person_source:
+            # 单图模式喂 B（人物按同款同色模特图，商品细节靠提示词里的商品锁定）
+            refs = [jimeng_image.upload_reference(person_source, project=project, name=f"{product_id}-{idx}-B")]
+        else:
+            refs = [jimeng_image.upload_reference(goods_source, project=project, name=f"{product_id}-{idx}")]
+        resource = refs[0]
         result = jimeng_image.generate(full_prompt, resource, count=len(slots),
                                        title=f"{product_id} p{idx}", project=project,
                                        model=gen["model"], ratio=gen["ratio"],
-                                       resolution=gen["resolution"])
+                                       resolution=gen["resolution"], refs=refs)
         resources = result["resource_ids"]
         if len(resources) != len(slots):
             raise RuntimeError(f"即梦产出 {len(resources)} 张（需要 {len(slots)} 张），未替换原图")

@@ -1,5 +1,6 @@
 """从生图中心采集的商品主图中选择图生图参考。"""
 
+import hashlib
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -110,29 +111,81 @@ def _candidate(path, stamp, *, pale_background=False, allow_full_span=False):
 
 
 def choose(paths):
-    """以最靠前的完整商品图推断主推色，同色完整图内优先无遮挡横幅的款式图。"""
+    """以最靠前的完整商品图推断主推色，同色完整图内优先无遮挡横幅的款式图。
+
+    （旧入口）只要 A 的路径；A 的挑法和 choose_pair 完全一致。
+    """
+    pair = choose_pair(paths)
+    return Path(pair["a"]["path"]) if pair["a"] else None
+
+
+def _sources(paths):
     sources = []
-    for path in paths:
+    for index, path in enumerate(paths, 1):
         path = Path(path)
         try:
             stat = path.stat()
         except OSError:
             continue
-        sources.append((path, (stat.st_mtime_ns, stat.st_size)))
-    candidates = [(path, candidate) for path, stamp in sources
-                  if (candidate := _candidate(path, stamp))]
+        sources.append((path, index, (stat.st_mtime_ns, stat.st_size)))
+    return sources
+
+
+def _candidates(sources):
+    for options in ({}, {"pale_background": True}, {"allow_full_span": True}):
+        found = [(path, index, candidate) for path, index, stamp in sources
+                 if (candidate := _candidate(path, stamp, **options))]
+        if found:
+            return found
+    return []
+
+
+def _digest(path):
+    try:
+        return "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def _describe(entry, role, reason):
+    path, index, candidate = entry
+    return {"role": role, "path": str(path), "index": index, "digest": _digest(path),
+            "color": [int(round(value)) for value in candidate.color],
+            "model": bool(candidate.model), "banner": bool(candidate.banner),
+            "detail": round(float(candidate.center_detail), 3), "reason": reason}
+
+
+def choose_pair(paths):
+    """选 A（定商品）和 B（定人物），并带上原图位置、文件摘要、颜色依据和选中原因。
+
+    A：最靠前的合格完整图定主推色 → 同色候选里挑正面完整、细节清楚、背景干净的那张；
+       暂缺白底图时，干净清晰的同款模特图也可以当 A。
+    B：同款同色的模特图（脸部清楚、无促销条），用来定人物；没有合格的就返回 None。
+    """
+    sources = _sources(paths)
+    candidates = _candidates(sources)
     if not candidates:
-        # 白衣和浅灰背景接近，只在常规选图无结果时复查无横幅的完整商品图。
-        candidates = [(path, candidate) for path, stamp in sources
-                      if (candidate := _candidate(path, stamp, pale_background=True))]
-    if not candidates:
-        # 长款（半身裙/连衣裙/长裤）的模特图上下顶边，最后再放宽一次「上下贴边」。
-        candidates = [(path, candidate) for path, stamp in sources
-                      if (candidate := _candidate(path, stamp, allow_full_span=True))]
-    if not candidates:
-        return None
-    anchor = candidates[0][1].color
-    same_color = [(path, candidate) for path, candidate in candidates
-                  if sum((a - b) ** 2 for a, b in zip(anchor, candidate.color)) <= 43 ** 2]
-    return max(same_color, key=lambda entry: (
-        not entry[1].banner, not entry[1].model, entry[1].center_detail))[0]
+        return {"a": None, "b": None, "candidates": 0, "anchor_color": [],
+                "reason": "没有能看清完整商品的图"}
+    anchor = candidates[0][2].color
+    same = [entry for entry in candidates
+            if sum((a - b) ** 2 for a, b in zip(anchor, entry[2].color)) <= 43 ** 2]
+    picked = max(same, key=lambda entry: (
+        not entry[2].banner, not entry[2].model, entry[2].center_detail))
+    notes = ["正面完整、细节清楚"]
+    if picked[2].model:
+        notes.append("暂无白底图，用干净清晰的同款模特图")
+    if picked[2].banner:
+        notes.append("同色候选都有促销条，取最清楚的那张")
+    a = _describe(picked, "A", "；".join(notes))
+    # B 必须和 A 同色、是模特图、且没有促销条（有字就有「换模特」的风险）
+    models = [entry for entry in same
+              if entry[2].model and not entry[2].banner and entry[0] != picked[0]]
+    b = None
+    if models:
+        best = max(models, key=lambda entry: (entry[2].center_detail, -entry[1]))
+        b = _describe(best, "B", "同款同色模特图，脸部清楚、无促销条")
+    alternates = [_describe(entry, "alt", "同色备选，串色或图片来源失效时切换")
+                  for entry in same if entry[0] not in (picked[0], (best[0] if b else None))]
+    return {"a": a, "b": b, "alternates": alternates[:4], "candidates": len(candidates),
+            "anchor_color": [int(round(value)) for value in anchor], "reason": ""}
