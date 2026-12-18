@@ -611,6 +611,13 @@ def overview():
         # 买家秀/搜推不走 tasks，单独汇总再并进去（否则看板永远是 0）
         buyershow_counts = _buyershow_counts(connection)
         buyershow_funnel = _content_funnel_v2(connection)
+        # 横幅里那 N 条「买家秀/搜推需要人工处理」到底由什么组成：
+        # needs_attention 全是搜推坑位已满（平台限制，重试没用），failed 是出图/上传失败。
+        # 以前只给一个合计，页面上对不上号（2026-12-17 用户反馈「100 条没办法定位」）。
+        buyershow_attention_detail = {
+            "slot_full": int(buyershow_counts.get("needs_attention", 0)),
+            "failed": int(buyershow_counts.get("failed", 0)),
+        }
         task_attention = sum(counts.get(code, 0) for code in
                              ("failed", "needs_attention", "circuit_open", "unknown"))
         for state_key, state_total in buyershow_counts.items():
@@ -710,6 +717,8 @@ def overview():
             "attention_buyershow": max(0, (counts.get("needs_attention", 0)
                                            + counts.get("failed", 0)
                                            + counts.get("circuit_open", 0)) - task_attention),
+            # 明细：坑位已满 / 出图失败各多少条（横幅直接写出来，并指明去「跨批次找篇」看）
+            "attention_buyershow_detail": buyershow_attention_detail,
             "rpa_online": engine.rpa_online(),
         },
         positions=position_rows,

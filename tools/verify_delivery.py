@@ -101,6 +101,8 @@ def main() -> int:
         ("web/js/views/buyershow.js", "parsePreviewText", "开批前实时解析预览（几套/几篇）"),
         ("web/js/views/buyershow.js", "真人穿着（模特上身，默认）", "风格默认真人穿着"),
         ("contentops/buyershow.py", "def count_of", "每个商品套数取值函数"),
+        ("contentops/api.py", "attention_buyershow_detail", "横幅「需要人工处理」按类型拆开"),
+        ("web/js/app.js", "跨批次找篇」点对应按钮看", "横幅指路到跨批次找篇"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

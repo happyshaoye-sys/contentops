@@ -119,9 +119,21 @@ function setBanner() {
     // 生产任务页只显示 tasks 那部分，所以必须把构成写出来，否则两边数字对不上
     const tasks = Number(kpi.attention_tasks || 0);
     const buyershow = Number(kpi.attention_buyershow || 0);
+    const detail = kpi.attention_buyershow_detail || {};
     const parts = [];
     if (tasks) parts.push(`视频成片任务 ${fmt.n(tasks)} 条（去「视频成片任务」页看）`);
-    if (buyershow) parts.push(`买家秀/搜推 ${fmt.n(buyershow)} 条（去「生图中心」或「内容任务」页看）`);
+    if (buyershow) {
+      // 明细写出来，不然页面上的数字对不上号（用户 2026-12-17 反馈「100 条没办法定位」）
+      const slotFull = Number(detail.slot_full || 0);
+      const genFailed = Number(detail.failed || 0);
+      const breakdown = [
+        slotFull ? `坑位已满 ${fmt.n(slotFull)}` : "",
+        genFailed ? `出图失败 ${fmt.n(genFailed)}` : "",
+      ].filter(Boolean).join(" + ");
+      parts.push(`买家秀/搜推 ${fmt.n(buyershow)} 条`
+        + (breakdown ? `（${breakdown}）` : "")
+        + "（去「生图中心 → 跨批次找篇」点对应按钮看）");
+    }
     messages.push(`有 ${fmt.n(kpi.attention)} 条需要人工处理${parts.length ? `：${parts.join(" · ")}` : ""}。`);
   }
   if (messages.length) {
