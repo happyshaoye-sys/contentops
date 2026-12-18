@@ -170,8 +170,10 @@ def _buyershow_counts(connection):
     这里映射成同一套状态词，直接并进 counts（排队/生成中/待发布/已发布/需人工）。
     """
     mapping = {}
+    # 归档（标记为不再处理）的篇不计入「需要人工处理」，否则横幅那个数永远降不下来
     for row in connection.execute(
             "SELECT status, publish, soutui_status, COUNT(*) AS total FROM buyershow_posts"
+            " WHERE COALESCE(archived_at,'')=''"
             " GROUP BY status, publish, soutui_status"):
         status = str(row["status"] or "")
         publish = str(row["publish"] or "")
@@ -2062,6 +2064,26 @@ def buyershow_find():
         data = buyershow.find_posts(connection, str(request.args.get("kind") or "soutui_failed"),
                                     str(request.args.get("q") or ""), days, limit)
     return jsonify(ok=True, **data)
+
+
+@bp.post("/api/buyershow/find/archive")
+def buyershow_find_archive():
+    """跨批次找篇 →「标记为不再处理（归档）」/「恢复处理」。
+
+    body: {rows: [{run_id, product_id, idx}], archive: true(默认) | false}
+    归档后这些篇不再计入看板「需要人工处理」，也不出现在找篇的其它分类里。
+    """
+    payload = json_payload()
+    selected = payload.get("rows")
+    if not isinstance(selected, list) or not selected:
+        return jsonify(error="rows 至少要有一项：{run_id, product_id, idx}。"), 400
+    archive = payload.get("archive")
+    archive = True if archive is None else bool(archive)
+    with db.connect() as connection:
+        result = buyershow.archive_posts(connection, selected, archive=archive)
+    return jsonify(ok=True, archive=archive, **result,
+                   message=(f"已标记为不再处理 {result['updated']} 篇" if archive
+                            else f"已恢复处理 {result['updated']} 篇"))
 
 
 @bp.post("/api/buyershow/rewrite-copy")

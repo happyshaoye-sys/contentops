@@ -144,7 +144,10 @@ def ensure_tables(connection):
                  # 原样存下发出去的出图提示词：以后核对"这张图是哪句 prompt 出的"不用再猜代码
                  "image_prompt",
                  # 搜推自动处理（去掉劣质图重发 / 重出坏图后重发 / 失败重发）的进度，JSON
-                 "auto_fix", "soutui_sources"):
+                 "auto_fix", "soutui_sources",
+                 # 「标记为不再处理（归档）」的时间：归档的篇不再计入看板「需要人工处理」，
+                 # 也不出现在跨批次找篇的各类列表里（只在「已归档」那一档能看到）
+                 "archived_at"):
         if name not in columns:
             connection.execute(f"ALTER TABLE buyershow_posts ADD COLUMN {name} TEXT DEFAULT ''")
     run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_runs)")}
@@ -2028,6 +2031,29 @@ def auto_fix_enabled(connection) -> bool:
     return str(db.get_setting(connection, "soutui_auto_fix", "1") or "1").strip() not in ("0", "false", "off")
 
 
+def soutui_slot_full(connection, *identity) -> bool:
+    """这个商品在搜推是不是「坑位已满」（同批同商品任意一篇标了 slot_full）。
+
+    平台里「坑位已满」是按商品算的：同一商品挂不上就是挂不上。所以判断一个商品的
+    自动重发该不该发，要看同批同商品的所有篇，而不只看当前这一篇。
+    调用方式：soutui_slot_full(connection, run_id, product_id, idx) 或
+              soutui_slot_full(connection, (run_id, product_id, idx))
+    """
+    parts = identity[0] if len(identity) == 1 and isinstance(identity[0], (tuple, list)) else identity
+    run_id = str(parts[0]) if len(parts) > 0 else ""
+    product_id = str(parts[1]) if len(parts) > 1 else ""
+    if not run_id or not product_id:
+        return False
+    try:
+        row = connection.execute(
+            "SELECT 1 FROM buyershow_posts WHERE run_id=? AND product_id=?"
+            " AND (soutui_status='slot_full' OR COALESCE(soutui_detail,'') LIKE '%坑位已满%')"
+            " LIMIT 1", (run_id, product_id)).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    return row is not None
+
+
 def _auto_state(row) -> dict:
     try:
         value = json.loads((dict(row).get("auto_fix") or "") or "{}")
@@ -2048,6 +2074,12 @@ def _auto_save(connection, identity, state, note=""):
 def _auto_republish(connection, identity, numbers, link_product_id, state, note):
     """用原图号 numbers（1 起）重新排一次搜推图文真提交。"""
     from . import engine
+    # 这个商品搜推坑位已满 → 再排一次发布也是白排（平台不让再挂这个商品），不自动重发
+    if soutui_slot_full(connection, *identity):
+        state["state"] = "manual"
+        _auto_save(connection, identity, state,
+                   "（坑位已满）不自动重发，等平台腾出坑位后自己点发布")
+        return False
     picks = sorted(n - 1 for n in numbers)
     rpa_id, error = engine.enqueue_soutui_image(
         connection, identity[0], identity[1], identity[2], dry_run=False,
@@ -2081,7 +2113,8 @@ def soutui_auto_after(connection, payload, result, status):
             state["state"] = "done"
             _auto_save(connection, identity, state, "自动处理后发布成功")
         return "done" if state else ""
-    if status != "failed":          # slot_full（坑位已满）/ selfcheck 不处理
+    # slot_full（坑位已满）也进来：坑位满 + 被判劣质图时还要「重出坏图」，只是不自动重发（2026-12-18 需求）
+    if status not in ("failed", "slot_full"):      # selfcheck 不处理
         return ""
     for key in ("drops", "regens", "retries"):
         state[key] = int(state.get(key) or 0)
@@ -2098,10 +2131,12 @@ def soutui_auto_after(connection, payload, result, status):
     quality_hit = bool(quality.get("flagged") or quality.get("textHits")) or bool(
         re.search(r"劣质\s*AI", str((result or {}).get("message") or ""), re.I))
     label = lambda numbers: "、".join(str(n) for n in numbers)   # noqa: E731
+    # 坑位已满（按商品算）：还能重出坏图，但自动重发没意义（平台不让这个商品再挂素材）
+    slot_full = status == "slot_full" or soutui_slot_full(connection, identity)
     if bad and used:
         bad_used = [n for n in bad if n in used]
         good = [n for n in used if n not in bad]
-        if len(good) >= SOUTUI_MIN_IMAGES and state["drops"] < AUTO_MAX_DROP:
+        if not slot_full and len(good) >= SOUTUI_MIN_IMAGES and state["drops"] < AUTO_MAX_DROP:
             state["drops"] += 1
             ok = _auto_republish(connection, identity, good, link, state,
                                  f"第 {label(bad_used)} 张被标劣质 AI，去掉后用剩下 {len(good)} 张重发")
@@ -2126,14 +2161,20 @@ def soutui_auto_after(connection, payload, result, status):
         state["state"] = "regen"
         state["numbers"] = used
         state["link"] = link
+        state["no_republish"] = bool(slot_full)
         _auto_save(connection, identity, state,
-                   f"第 {label(bad_used)} 张被标劣质 AI，剩 {len(good)} 张不够 {SOUTUI_MIN_IMAGES} 张，"
-                   f"重出这 {len(bad_used)} 张，出完自动重发")
+                   (f"第 {label(bad_used)} 张被标劣质 AI，但该商品搜推坑位已满："
+                    f"只重出这 {len(bad_used)} 张，不自动重发" if slot_full else
+                    f"第 {label(bad_used)} 张被标劣质 AI，剩 {len(good)} 张不够 {SOUTUI_MIN_IMAGES} 张，"
+                    f"重出这 {len(bad_used)} 张，出完自动重发"))
         return "regen"
     if quality_hit:
         state["state"] = "manual"
         _auto_save(connection, identity, state, "平台提示劣质 AI，但没定位到是哪几张，需人工挑图")
         return "manual"
+    if slot_full:
+        # 只是坑位已满（跟劣质图无关）：不自动重发（重发也挂不上），等平台腾坑后人工发
+        return ""
     names = " ".join(str(step.get("name") or "") for step in facts.get("steps") or [] if isinstance(step, dict))
     clicked = bool(re.search(r"点「确[认定]」|提交结果|提交-补点", names))
     if clicked:
@@ -2164,6 +2205,14 @@ def soutui_auto_tick(connection) -> bool:
         if state.get("state") != "regen":
             continue
         if row["status"] == "generated" and not row["regen_plan"]:
+            if state.get("no_republish") or soutui_slot_full(connection, identity):
+                # 坑位已满：坏图重出完了也不自动重发（平台不让这个商品再挂素材），等腾坑后人工发
+                state["state"] = "manual"
+                state.pop("no_republish", None)
+                _auto_save(connection, identity, state,
+                           "重新生图完成；该商品搜推坑位已满，未自动重发（腾坑后自己点发布）")
+                moved = True
+                continue
             _auto_republish(connection, identity, state.get("numbers") or [1, 2, 3, 4], state.get("link") or "",
                             state, "重新生图完成，自动重发搜推")
             moved = True
@@ -2185,7 +2234,34 @@ FIND_KINDS = {
     "gen_failed": ("出图失败", "p.status IN ('failed','unconfirmed')"),
     "unsent": ("出完图没发", "p.status='generated' AND COALESCE(p.soutui_status,'')='' AND p.publish<>'published'"),
     "copy": ("面料不符", "p.status='generated' AND COALESCE(p.soutui_status,'')<>'published' AND p.publish<>'published'"),
+    # 「标记为不再处理（归档）」：只看归档过的篇（其它档默认把归档的藏起来）
+    "archived": ("已归档（不再处理）", "COALESCE(p.archived_at,'')<>''"),
 }
+
+
+def archive_posts(connection, rows, archive=True):
+    """把选中的篇标记为「不再处理（归档）」/取消归档。
+
+    rows: [{run_id, product_id, idx}]。归档的篇不计入看板「需要人工处理」，
+    也不再出现在跨批次找篇的其它分类里（例如 88 篇「坑位已满」归档后横幅就降下来）。
+    """
+    ensure_tables(connection)
+    stamp = _now() if archive else ""
+    done, skipped = [], []
+    for item in rows or []:
+        if not isinstance(item, dict):
+            continue
+        identity = (str(item.get("run_id") or ""), str(item.get("product_id") or ""),
+                    int(item.get("idx") or 0))
+        if not identity[0] or not identity[1] or identity[2] <= 0:
+            continue
+        changed = connection.execute(
+            "UPDATE buyershow_posts SET archived_at=?, updated_at=?"
+            " WHERE run_id=? AND product_id=? AND idx=?",
+            (stamp, _now(), *identity)).rowcount
+        (done if changed else skipped).append(identity)
+    return {"archived": len(done) if archive else 0, "restored": 0 if archive else len(done),
+            "updated": len(done), "skipped": len(skipped)}
 
 
 def _last_soutui_messages(connection):
@@ -2222,8 +2298,16 @@ def find_posts(connection, kind="soutui_failed", query="", days=0, limit=300):
         where.append("p.updated_at>=?")
         args.append((datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat(timespec="seconds"))
     base = " AND ".join(where) or "1=1"
-    sql = ("SELECT p.*, r.provider, r.created_at AS run_created, r.shop_id FROM buyershow_posts p"
-           " JOIN buyershow_runs r USING(run_id) WHERE {cond} AND " + base)
+    # 归档（标记为不再处理）的篇不进各类列表，只在「已归档」那一档里能看到
+    active = base + " AND COALESCE(p.archived_at,'')=''"
+    template = ("SELECT p.*, r.provider, r.created_at AS run_created, r.shop_id FROM buyershow_posts p"
+                " JOIN buyershow_runs r USING(run_id) WHERE {cond} AND ")
+    sql = template + active
+    sql_all = template + base
+
+    def query_for(key):
+        """「已归档」这一档要看全部（含归档），其它档只看没归档的。"""
+        return (sql_all if key == "archived" else sql)
 
     def with_copy(rows):
         out = []
@@ -2240,14 +2324,16 @@ def find_posts(connection, kind="soutui_failed", query="", days=0, limit=300):
 
     kinds = []
     for key, (label, cond) in FIND_KINDS.items():
+        statement = query_for(key)
         if key == "copy":
-            count = len(with_copy(connection.execute(sql.format(cond=cond), args).fetchall()))
+            count = len(with_copy(connection.execute(statement.format(cond=cond), args).fetchall()))
         else:
             count = connection.execute(
-                "SELECT COUNT(*) FROM (" + sql.format(cond=cond) + ")", args).fetchone()[0]
+                "SELECT COUNT(*) FROM (" + statement.format(cond=cond) + ")", args).fetchone()[0]
         kinds.append({"key": key, "label": label, "count": int(count)})
     cond = FIND_KINDS[kind][1]
-    raw = connection.execute(sql.format(cond=cond) + " ORDER BY p.updated_at DESC", args).fetchall()
+    raw = connection.execute(query_for(kind).format(cond=cond) + " ORDER BY p.updated_at DESC",
+                             args).fetchall()
     pairs = with_copy(raw) if kind == "copy" else [(row, "") for row in raw]
     total = len(pairs)
     pairs = pairs[:max(1, min(int(limit or 300), 1000))]

@@ -143,6 +143,8 @@ export const ws = {
   buyershowRewriteCopy: (body) => api.post("/api/buyershow/rewrite-copy", body),
   buyershowFind: (opts = {}) => api.get(`/api/buyershow/find?${new URLSearchParams({
     kind: opts.kind || "soutui_failed", q: opts.q || "", days: String(opts.days || 0) })}`),
+  // 跨批次找篇 →「标记为不再处理（归档）」/「恢复处理」：{rows:[{run_id,product_id,idx}], archive}
+  buyershowFindArchive: (body) => api.post("/api/buyershow/find/archive", body),
   buyershowTodo: () => api.get("/api/buyershow/todo"),
   buyershowProvider: () => api.get("/api/buyershow/provider"),
   buyershowSetProvider: (provider) => api.post("/api/buyershow/provider", { provider }),

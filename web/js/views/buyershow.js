@@ -227,6 +227,9 @@ function findCard(found) {
           <button class="btn btn-sm" data-act="bs-find-regen">批量重出坏图 / 重排出图失败</button>
           <button class="btn btn-sm" data-act="bs-find-rewrite">批量按商品标题重写文案</button>
           <button class="btn btn-sm" data-act="bs-find-copyids">复制商品 ID</button>
+          <button class="btn btn-sm" data-act="bs-find-archive"
+            title="归档的篇不再计入看板「需要人工处理」，也不出现在找篇的其它分类里（在「已归档」那一档能找回来）">标记为不再处理（归档）</button>
+          ${current === "archived" ? '<button class="btn btn-sm" data-act="bs-find-restore">恢复处理（取消归档）</button>' : ""}
         </div>
         ${data.error ? `<div class="hint" style="color:#dc2626">${esc(data.error)}（重启中台后再试）</div>` : ""}
       </div>
@@ -1238,6 +1241,31 @@ function bind(root, ctx, info = {}) {
         return;
       }
       if (action.startsWith("bs-find-")) {
+        // 归档 / 恢复：直接按勾选框操作，不需要先把整页行字典捞回来
+        if (action === "bs-find-archive" || action === "bs-find-restore") {
+          const archive = action === "bs-find-archive";
+          const boxes = [...root.querySelectorAll("input[data-bs-find]:checked")];
+          if (!boxes.length) {
+            toast("先勾选要处理的篇（可以点「全选本页」）", "err");
+            return;
+          }
+          const rows = boxes.map((box) => ({
+            run_id: box.dataset.id, product_id: box.dataset.pid, idx: Number(box.dataset.idx),
+          }));
+          const ok = await confirmAction(
+            archive
+              ? `把这 ${rows.length} 篇标记为「不再处理（归档）」？归档后不再计入看板「需要人工处理」，`
+                + "也不出现在找篇的其它分类里（可在「已归档」那一档找回来）。"
+              : `把这 ${rows.length} 篇恢复处理（取消归档）？`,
+            { okText: archive ? "归档" : "恢复" });
+          if (!ok) return;
+          view.busy = true;
+          const result = await ws.buyershowFindArchive({ rows, archive });
+          view.busy = false;
+          toast(result.message || `已处理 ${result.updated ?? rows.length} 篇`, "ok");
+          await ctx.reload();
+          return;
+        }
         const found = await ws.buyershowFind(view.find);
         const byKey = new Map((found.rows || []).map((row) => [`${row.run_id}|${row.product_id}|${row.idx}`, row]));
         const chosen = [...root.querySelectorAll("input[data-bs-find]:checked")]

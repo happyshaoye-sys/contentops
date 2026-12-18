@@ -103,6 +103,10 @@ def main() -> int:
         ("contentops/buyershow.py", "def count_of", "每个商品套数取值函数"),
         ("contentops/api.py", "attention_buyershow_detail", "横幅「需要人工处理」按类型拆开"),
         ("web/js/app.js", "跨批次找篇」点对应按钮看", "横幅指路到跨批次找篇"),
+        ("contentops/buyershow.py", "soutui_slot_full", "坑位已满判定（只重出不自动重发）"),
+        ("contentops/buyershow.py", "def archive_posts", "归档（标记为不再处理）"),
+        ("web/js/views/buyershow.js", "bs-find-archive", "跨批次找篇的归档按钮"),
+        ("contentops/scene_planner.py", "RACK_PLACE_WORDS", "衣架动作只能落在有衣架的地点"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

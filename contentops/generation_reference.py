@@ -34,7 +34,14 @@ def _main_component(mask):
 
 
 @lru_cache(maxsize=1024)
-def _candidate(path, stamp, *, pale_background=False):
+def _candidate(path, stamp, *, pale_background=False, allow_full_span=False):
+    """给一张主图打分；过不了「完整商品图」规则就返回 None。
+
+    allow_full_span（2026-12-18 加）：半身裙 / 连衣裙 / 长裤这类长款，模特图里裙摆一直顶到
+    画面上下边（`top<2`、`bottom>height-3`），原来会被「贴边=裁切了商品」整批拒掉
+    （商品 975558897072 的 6 张全拒 → 8 篇「未找到能看清完整商品的参考图」）。
+    这一档只放宽「上下贴边」，**左右仍要留边**（否则就是衣袖/领口特写，那类必须继续拒）。
+    """
     try:
         with Image.open(path) as source:
             image = ImageOps.exif_transpose(source).convert("RGB")
@@ -82,8 +89,10 @@ def _candidate(path, stamp, *, pale_background=False):
     if pale_background and (banner or model):
         return None
     # 肩袖、领口等近摄通常贴着画面边缘。排除这种裁切和狭长的品牌文字。
+    full_length = allow_full_span and span_y >= height * .8 and span_x >= width * .25
     if (span_x < width * .28 or span_y < height * .34 or left < 2 or right > width - 3
-            or top < 2 or (not banner and not model and bottom > height - 3)):
+            or (top < 2 and not full_length)
+            or (not banner and not model and not full_length and bottom > height - 3)):
         return None
 
     torso_top, torso_bottom = (.23, .45) if model else (.32, .60)
@@ -116,6 +125,10 @@ def choose(paths):
         # 白衣和浅灰背景接近，只在常规选图无结果时复查无横幅的完整商品图。
         candidates = [(path, candidate) for path, stamp in sources
                       if (candidate := _candidate(path, stamp, pale_background=True))]
+    if not candidates:
+        # 长款（半身裙/连衣裙/长裤）的模特图上下顶边，最后再放宽一次「上下贴边」。
+        candidates = [(path, candidate) for path, stamp in sources
+                      if (candidate := _candidate(path, stamp, allow_full_span=True))]
     if not candidates:
         return None
     anchor = candidates[0][1].color

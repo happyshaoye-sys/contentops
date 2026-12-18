@@ -400,10 +400,15 @@ def profile_from_title(title: str, wearer: str = "women") -> dict:
     if detail:
         features_en += f" with {detail[2]}"
     features_zh = "".join(zh_bits) + category_zh if zh_bits else category_zh
-    # 句子里的短名：材质+品类，太长的主体句会显得像参数播报
-    short_zh = ((material[1] if material else "") + category_zh) or category_zh
+    # 句子里的短名：材质+品类，太长的主体句会显得像参数播报。
+    # 材质词已经包含在品类里就别重复（针织 + 针织衫 → 别写成「针织针织衫」/「knit knit top」）
+    material_zh = material[1] if material else ""
+    material_en = material[2] if material else ""
+    short_zh = category_zh if material_zh and material_zh in category_zh else (
+        f"{material_zh}{category_zh}" or category_zh)
     short_en = " ".join([row for row in [
-        (material[2] if material else ""), category_en] if row])
+        (material_en if material_en and material_en.lower() not in category_en.lower() else ""),
+        category_en] if row])
     return {
         "title": text,
         "category_zh": category_zh,
@@ -542,6 +547,10 @@ def _action_fits(action_zh: str, indoor: bool, location_zh: str = "") -> bool:
     text = str(action_zh)
     if any(word in text for word in PLACE_NEUTRAL_ACTIONS):
         return True
+    if any(word in text for word in RACK_ACTION_WORDS):
+        # 「整理衣架上的外套」得现场真有衣架：公交车后排/地铁/电梯/图书馆里不可能有
+        # （2026-12-18 出过「公交车后排…tidies the coat on the rack」→ 模型在车厢里画了一排衣架）
+        return any(key in str(location_zh) for key in RACK_PLACE_WORDS)
     if any(word in text for word in MIRROR_ACTIONS):
         # 「对着镜子转身」得现场真有镜子：小区快递柜旁没有
         return any(key in str(location_zh) for key in ("镜", "卫生间", "衣柜", "试衣间"))
@@ -653,6 +662,9 @@ MIRROR_CAMERAS = ("镜面自拍",)
 MIRROR_PLACE_WORDS = ("镜", "卫生间", "衣柜", "试衣间", "电梯", "玄关", "更衣")
 VEHICLE_WORDS = ("车厢", "公交车", "出租车", "网约车")
 FIXTURE_LIGHT_WORDS = ("落地灯", "台灯", "射灯", "镜前灯", "灯带", "柜台")
+# 「整理衣架上的外套」这类动作要求现场有衣架/衣柜，不能落在公交车、地铁、图书馆这种地方
+RACK_ACTION_WORDS = ("衣架",)
+RACK_PLACE_WORDS = ("衣柜", "晾衣杆", "试衣间", "更衣", "玄关", "卧室", "阳台")
 
 
 def camera_fits(camera_zh: str, location_zh: str) -> bool:
