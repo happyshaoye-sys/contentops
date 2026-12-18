@@ -14,6 +14,8 @@ if str(ROOT) not in sys.path:
 from contentops import buyershow, scene_planner  # noqa: E402
 
 VEST_TITLES = (
+    # 任务书 §1 点名的回归商品（真实标题，2026-12-18）
+    "Basic House/百家好复古立领毛茸茸马甲女装无袖百搭抽绳收腰上衣",
     "百家好90白鸭绒圆领短款羽绒马甲女宽松云朵泡芙保暖马夹",
     "Basic House加厚夹棉马甲女冬季外穿保暖坎肩",
     "羊羔绒毛绒马甲女秋冬外穿宽松背心",
