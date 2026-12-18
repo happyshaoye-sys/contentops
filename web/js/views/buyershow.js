@@ -389,6 +389,8 @@ function detailCard(detail) {
   const liveCount = posts.filter((post) => ["new", "submitted", "generating"].includes(post.status)).length;
   // 被「终止这批」取消掉的篇：可以原地恢复（暂停 → 继续）
   const cancelledCount = posts.filter((post) => post.status === "cancelled").length;
+  // 已归档（标记为不再处理）的篇：不计入看板「需要人工处理」，行里给「恢复」按钮
+  const archivedCount = posts.filter((post) => post.archived_at).length;
   const preview = items.map((item) => {
     const scenes = Array.isArray(item.scenes) ? item.scenes : [];
     const copies = Array.isArray(item.copies) ? item.copies : [];
@@ -462,6 +464,9 @@ function detailCard(detail) {
             data-id="${esc(run.run_id)}" data-cancelled="${fmt.n(cancelledCount)}">恢复这批（${fmt.n(cancelledCount)} 篇已取消）</button>` : ""}
           ${copyIssueCount ? `<button class="btn btn-sm" data-act="bs-rewrite" data-id="${esc(run.run_id)}"
             style="color:#dc2626" title="这些篇的文案面料和商品标题对不上，发布时会被拦下">按商品标题重写面料不符的文案（${fmt.n(copyIssueCount)} 篇）</button>` : ""}
+          ${archivedCount ? `<span class="chip plain" title="归档的篇不计入看板「需要人工处理」">已归档 ${fmt.n(archivedCount)} 篇</span>` : ""}
+          <button class="btn btn-sm" data-act="bs-batch-archive" data-id="${esc(run.run_id)}"
+            title="把勾选的篇标记为不再处理：不再计入看板「需要人工处理」，也不出现在跨批次找篇的各类列表里（可在行内点「恢复」拿回来）">标记为不再处理（归档）</button>
           <button class="btn btn-sm" data-act="bs-refresh">刷新</button>
         </div>
       </div>
@@ -503,6 +508,11 @@ function detailCard(detail) {
               data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
               title="按商品标题重写这一篇的标题、正文和话题（面料只用商品标题里的词）">按商品标题重写文案</button>` : ""}` },
         { label: "发布", render: (row) => `${PUBLISH_LABEL[row.publish] || esc(row.publish)}
+          ${row.archived_at ? `<div class="hint">
+            <span class="chip plain">已归档（不再处理）</span>
+            <button class="hint" data-act="bs-unarchive" data-id="${esc(row.run_id)}"
+              data-pid="${esc(row.product_id)}" data-idx="${fmt.n(row.idx)}"
+              style="border:0;background:none;padding:0;margin-left:4px;cursor:pointer">恢复</button></div>` : ""}
           ${row.soutui_status ? `<div class="hint">搜推
             <span class="chip ${row.soutui_status === "published" ? "pass"
               : (row.soutui_status === "failed" ? "err" : "warn")}">${
@@ -1094,6 +1104,38 @@ function bind(root, ctx, info = {}) {
         } finally {
           view.busy = false;
         }
+        return;
+      }
+      if (action === "bs-batch-archive") {
+        // 批次详情里勾选几篇 → 标记为不再处理（归档）
+        const boxes = [...root.querySelectorAll("input[data-bs-pick]:checked")];
+        if (!boxes.length) {
+          toast("先勾选要归档的篇（左边的复选框）", "err");
+          return;
+        }
+        const rows = boxes.map((box) => ({
+          run_id: data.id, product_id: box.dataset.pid, idx: Number(box.dataset.idx),
+        }));
+        const ok = await confirmAction(
+          `把这 ${rows.length} 篇标记为「不再处理（归档）」？归档后不再计入看板「需要人工处理」，`
+          + "也不出现在跨批次找篇的各类列表里（行内点「恢复」可以拿回来）。",
+          { okText: "归档" });
+        if (!ok) return;
+        view.busy = true;
+        const result = await ws.buyershowFindArchive({ rows, archive: true });
+        view.busy = false;
+        toast(result.message || `已归档 ${result.updated ?? rows.length} 篇`, "ok");
+        await ctx.reload();
+        return;
+      }
+      if (action === "bs-unarchive") {
+        view.busy = true;
+        const result = await ws.buyershowFindArchive({
+          rows: [{ run_id: data.id, product_id: data.pid, idx: Number(data.idx) }], archive: false,
+        });
+        view.busy = false;
+        toast(result.message || "已恢复处理", "ok");
+        await ctx.reload();
         return;
       }
       if (action === "bs-batch-soutui") {
