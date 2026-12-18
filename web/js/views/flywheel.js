@@ -12,19 +12,25 @@ function phaseChip(phase) {
   return chip(kind, label);
 }
 
-async function decodeCsv(file) {
-  if (file.size > 4 * 1024 * 1024) throw new Error("单个 CSV 超过 4 MB");
-  const buffer = await file.arrayBuffer();
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
-  } catch {
-    return new TextDecoder("gb18030", { fatal: true }).decode(buffer);
+// 文件原样以 base64 交给中台：CSV 和 .xlsx 都由后端按内容判断，前端不再猜编码
+// （之前在这里用 TextDecoder 解 Excel，二进制解不出来就抛出英文的 decode 报错）
+async function filePayload(file) {
+  if (!file) return null;
+  if (file.size > 2 * 1024 * 1024) {
+    throw new Error("单个文件别超过 2 MB（上传上限 4 MB）：请只保留商品 ID 和匹配所需列");
   }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!bytes.length) throw new Error("选的文件是空的");
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000));
+  }
+  return { name: file.name, base64: btoa(binary) };
 }
 
 function fileField(label, name, file, hint) {
   return field(label, `
-    <input type="file" accept=".csv,text/csv" data-fw-file="${name}">
+    <input type="file" accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" data-fw-file="${name}">
     <small data-fw-name="${name}">${esc(file?.name || "尚未选择")}</small>`, hint);
 }
 
@@ -102,8 +108,10 @@ export async function render(root, ctx) {
             `<input type="date" data-fw-day max="${esc(status.day)}" value="${esc(draft.day)}">`,
             "GMV 使用窗口内（含当天）的统计日数据；预览会把当天 GMV 存进窗口，同一天再上传会整天覆盖。")}
           <div class="field-row">
-            ${fileField("商品 GMV CSV / Excel", "gmv", draft.files.gmv, "需要商品 ID、商品 GMV 两列；不传就用 data/flywheel/<店铺>/<日期>/gmv.csv")}
-            ${fileField("搜推坑位 CSV（可留空）", "slots", draft.files.slots, "需要商品 ID 和空余坑位，或已占及上限；不传就用当天目录的 slots.csv")}
+            ${fileField("商品 GMV（CSV 或 .xlsx）", "gmv", draft.files.gmv,
+              "需要商品 ID、商品 GMV 两列；老式 .xls / 网页导出的假 xls 读不了，请另存为 .xlsx 或 CSV；不传就用 data/flywheel/<店铺>/<日期>/gmv.csv")}
+            ${fileField("搜推坑位快照（可留空）", "slots", draft.files.slots,
+              "一般不用传：点「拉坑位快照」自动生成。手动传需要 商品 ID + 空余坑位，或 已用坑位 + 坑位上限；不传就用当天目录的 slots.csv")}
           </div>
           <div class="toolbar">
             <button class="btn" type="button" data-act="fw-slots">拉坑位快照</button>
@@ -162,12 +170,12 @@ export async function render(root, ctx) {
     paintPreview();
   });
 
-  async function payload() {
-    const body = { shop, day: draft.day };
-    if (draft.files.gmv) body.gmv_csv = await decodeCsv(draft.files.gmv);
-    if (draft.files.slots) body.slots_csv = await decodeCsv(draft.files.slots);
+  async function payload(extra = {}) {
+    const body = { shop, day: draft.day, ...extra };
+    if (draft.files.gmv) body.gmv_file = await filePayload(draft.files.gmv);
+    if (draft.files.slots) body.slots_file = await filePayload(draft.files.slots);
     if (new TextEncoder().encode(JSON.stringify(body)).length > 4 * 1024 * 1024) {
-      throw new Error("两份 CSV 合计超出中台 4 MB 上传限制，请只保留商品 ID 和匹配所需列");
+      throw new Error("两份文件合计超出中台 4 MB 上传限制，请只保留商品 ID 和匹配所需列");
     }
     return body;
   }
@@ -191,7 +199,7 @@ export async function render(root, ctx) {
         draft.preview = await api.post("/api/flywheel/plan", await payload());
       } else if (action === "fw-slots") {
         const body = { shop, day: draft.day };
-        if (draft.files.gmv) body.gmv_csv = await decodeCsv(draft.files.gmv);
+        if (draft.files.gmv) body.gmv_file = await filePayload(draft.files.gmv);
         const result = await api.post("/api/flywheel/slots", body);
         toast(result.message || "已排队读取坑位快照", "ok");
         await refresh();

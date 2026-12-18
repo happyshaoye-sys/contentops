@@ -23,8 +23,13 @@ _SHOP_NAME = ("shop_name", "店铺名称")
 def _text(value):
     if value is None:
         return ""
+    if isinstance(value, bool):
+        return str(value)
     if isinstance(value, datetime) and value.time() == datetime.min.time():
         return value.date().isoformat()
+    # Excel 里的数字/prod ID 常以浮点给出（100001.0），照原样 str 会变成 100001.0 过不了校验
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
     return str(value).strip()
 
 
@@ -172,52 +177,135 @@ def read_slots(text: str, *, day=None, shop=None, shop_name=None, platform_shop_
 
 
 def _csv_text(path):
-    data = path.read_bytes()
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        try:
-            return data.decode("gb18030")
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"{path.name} 必须使用 UTF-8 或 GB18030 编码") from exc
+    return _decoded(path.read_bytes(), path.name)
 
 
-def _workbook_gmv(path, **scope):
+def _workbook_products(source, name, kind, **scope):
+    """从 Excel（路径或 BytesIO）读一张表；表名优先 data，其次唯一工作表。"""
     try:
         from openpyxl import load_workbook
     except ImportError as exc:
-        raise ValueError("读取 gmv.xlsx 需要 openpyxl，也可以另存为 gmv.csv") from exc
+        raise ValueError("读取 Excel 需要 openpyxl，也可以另存为 CSV") from exc
     try:
-        workbook = load_workbook(path, read_only=True, data_only=True)
+        workbook = load_workbook(source, read_only=True, data_only=True)
     except Exception as exc:
-        raise ValueError(f"无法打开 {path.name}") from exc
+        raise ValueError(f"无法打开 {name}：不是有效的 .xlsx 工作簿") from exc
     try:
         if "data" in workbook.sheetnames:
             sheet = workbook["data"]
         elif len(workbook.worksheets) == 1:
             sheet = workbook.worksheets[0]
         else:
-            raise ValueError("GMV 工作簿需要 data 工作表或仅有一个工作表")
-        return _products(sheet.values, "gmv", **scope)
+            raise ValueError(f"{name} 需要名为 data 的工作表，或仅有一个工作表")
+        return _products(sheet.values, kind, **scope)
     finally:
         workbook.close()
 
 
-def read_gmv_file(path, *, day=None, days=1, shop=None, shop_name=None,
-                  platform_shop_id=None) -> list[tuple[str | None, dict[str, Decimal]]]:
-    """读磁盘上的 gmv.csv / gmv.xlsx（落地的每日文件）。"""
-    path = Path(path)
+def _xls_products(data, name, kind, **scope):
+    """老式 .xls（Excel 97-2003，OLE2）：用 xlrd 读。"""
+    try:
+        import xlrd
+    except ImportError as exc:
+        raise ValueError(f"{name} 是老式 .xls（Excel 97-2003），中台没装 xlrd 读不了：请另存为 .xlsx 或 CSV") from exc
+    try:
+        book = xlrd.open_workbook(file_contents=data)
+    except Exception as exc:
+        raise ValueError(f"无法打开 {name}：不是有效的 .xls（可能是网页导出的假 Excel）") from exc
+    if "data" in book.sheet_names():
+        sheet = book.sheet_by_name("data")
+    elif book.nsheets == 1:
+        sheet = book.sheet_by_index(0)
+    else:
+        raise ValueError(f"{name} 需要名为 data 的工作表，或仅有一个工作表")
+
+    def rows():
+        for index in range(sheet.nrows):
+            cells = sheet.row(index)
+            out = []
+            for cell in cells:
+                if cell.ctype == xlrd.XL_CELL_DATE:
+                    out.append(xlrd.xldate_as_datetime(cell.value, book.datemode).date().isoformat())
+                elif cell.ctype == xlrd.XL_CELL_NUMBER and float(cell.value).is_integer():
+                    out.append(int(cell.value))
+                else:
+                    out.append(cell.value)
+            yield out
+
+    return _products(rows(), kind, **scope)
+
+
+def _workbook_gmv(path, **scope):
+    return _workbook_products(path, path.name, "gmv", **scope)
+
+
+def _sniff(data, name):
+    """按内容判断是 xlsx、老的 xls，还是文本 CSV。"""
+    if data[:2] == b"PK":
+        return "xlsx"
+    if data[:4] == b"\xd0\xcf\x11\xe0":
+        return "xls"
+    return "text"
+
+
+def _decoded(data, name):
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if text.lstrip()[:1] == "<":
+            raise ValueError(f"{name} 是网页/HTML 导出的假 Excel，中台读不了：请另存为 CSV 或 .xlsx")
+        return text
+    raise ValueError(f"{name} 既不是 CSV 文本也不是 .xlsx：请另存为 CSV（UTF-8 或 GB18030）")
+
+
+def _parse_source(kind, *, data=None, path=None, name="", **scope):
+    """CSV / .xlsx / .xls 三选一 → (by_product, by_day)。"""
+    if path is not None:
+        path = Path(path)
+        name = name or path.name
+        suffix = path.suffix.lower()
+        if suffix == ".xlsx":
+            return _workbook_products(path, name, kind, **scope)
+        if suffix == ".xls":
+            return _xls_products(path.read_bytes(), name, kind, **scope)
+        return _read_csv(_csv_text(path), kind, **scope)
+    file_kind = _sniff(data, name)
+    if file_kind == "xlsx":
+        return _workbook_products(io.BytesIO(data), name, kind, **scope)
+    if file_kind == "xls":
+        return _xls_products(data, name, kind, **scope)
+    return _read_csv(_decoded(data, name), kind, **scope)
+
+
+def read_gmv_bytes(data, name="gmv.csv", *, day=None, days=1, shop=None, shop_name=None,
+                   platform_shop_id=None):
+    """上传上来的 GMV 文件（CSV / xlsx / xls 都行）→ [(统计日期 or None, {商品ID: GMV})]。"""
     scope = {"day": day, "days": days, "shop": shop, "shop_name": shop_name,
              "platform_shop_id": platform_shop_id}
-    if path.suffix.lower() == ".xlsx":
-        return list(_workbook_gmv(path, **scope)[1].items())
-    return read_gmv_document(_csv_text(path), **scope)
+    return list(_parse_source("gmv", data=data, name=name, **scope)[1].items())
+
+
+def read_slots_bytes(data, name="slots.csv", *, day=None, shop=None, shop_name=None,
+                     platform_shop_id=None):
+    """上传上来的坑位文件（CSV / xlsx / xls 都行）→ {商品ID: 空余坑位}。"""
+    scope = {"day": day, "shop": shop, "shop_name": shop_name, "platform_shop_id": platform_shop_id}
+    return _parse_source("slots", data=data, name=name, **scope)[0]
+
+
+def read_gmv_file(path, *, day=None, days=1, shop=None, shop_name=None,
+                  platform_shop_id=None) -> list[tuple[str | None, dict[str, Decimal]]]:
+    """读磁盘上的 gmv.csv / gmv.xlsx / gmv.xls（落地的每日文件）。"""
+    scope = {"day": day, "days": days, "shop": shop, "shop_name": shop_name,
+             "platform_shop_id": platform_shop_id}
+    return list(_parse_source("gmv", path=path, **scope)[1].items())
 
 
 def read_slots_file(path, *, day=None, shop=None, shop_name=None, platform_shop_id=None):
-    """读磁盘上的 slots.csv（手工上传的、或扩展回执写进来的坑位快照）。"""
-    return read_slots(_csv_text(Path(path)), day=day, shop=shop, shop_name=shop_name,
-                      platform_shop_id=platform_shop_id)
+    """读磁盘上的 slots.csv / slots.xlsx（手工上传的、或扩展回执写进来的坑位快照）。"""
+    scope = {"day": day, "shop": shop, "shop_name": shop_name, "platform_shop_id": platform_shop_id}
+    return _parse_source("slots", path=path, **scope)[0]
 
 
 def daily_paths(root, shop, day):
@@ -229,9 +317,13 @@ def daily_paths(root, shop, day):
     date.fromisoformat(day)
     directory = Path(root).resolve() / shop / day
     gmv_path = directory / "gmv.csv"
-    if not gmv_path.exists() and (directory / "gmv.xlsx").exists():
-        gmv_path = directory / "gmv.xlsx"
-    return gmv_path, directory / "slots.csv"
+    for suffix in (".xlsx", ".xls"):
+        if not gmv_path.exists() and (directory / f"gmv{suffix}").exists():
+            gmv_path = directory / f"gmv{suffix}"
+    slot_path = directory / "slots.csv"
+    if not slot_path.exists() and (directory / "slots.xlsx").exists():
+        slot_path = directory / "slots.xlsx"
+    return gmv_path, slot_path
 
 
 def read_daily_inputs(

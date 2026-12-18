@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import csv
 import io
 import json
@@ -1141,6 +1142,54 @@ def flywheel_status():
             return jsonify(error=str(error)), 400
 
 
+def _flywheel_upload(payload, key):
+    """前端传上来的文件：{name, base64}；CSV 和 .xlsx 都走这一条。"""
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("上传格式不正确：需要 {name, base64}")
+    name = str(value.get("name") or "").strip()[:120] or "上传文件"
+    text = value.get("base64")
+    if not isinstance(text, str) or not text:
+        raise ValueError(f"{name} 内容为空")
+    if len(text) > 5 * 1024 * 1024:
+        raise ValueError(f"{name} 太大（上限约 3 MB），请只保留商品 ID 和匹配所需列")
+    try:
+        return base64.b64decode(text, validate=True), name
+    except (binascii.Error, ValueError) as error:
+        raise ValueError(f"{name} 上传内容解码失败") from error
+
+
+def _flywheel_gmv(payload, connection, shop, day, scope):
+    """GMV：优先用上传的文件（CSV/xlsx），其次读当天落地文件。"""
+    days = flywheel.gmv_options(connection)["days"]
+    upload = _flywheel_upload(payload, "gmv_file")
+    if upload:
+        return flywheel_inputs.read_gmv_bytes(upload[0], upload[1], day=day, days=days, shop=shop, **scope)
+    text = payload.get("gmv_csv")
+    if isinstance(text, str) and text.strip():
+        return flywheel_inputs.read_gmv_document(text, day=day, days=days, shop=shop, **scope)
+    gmv_path, _ = flywheel_inputs.daily_paths(db.DATA / "flywheel", shop, day)
+    if not gmv_path.exists():
+        raise ValueError("需要 GMV 文件：选一个 CSV 或 .xlsx 上传，或放到 data/flywheel/<店铺>/<日期>/ 下")
+    return flywheel_inputs.read_gmv_file(gmv_path, day=day, days=days, shop=shop, **scope)
+
+
+def _flywheel_slots(payload, connection, shop, day, scope):
+    """坑位快照：优先用上传的文件（CSV/xlsx），其次读当天目录的 slots.csv。"""
+    upload = _flywheel_upload(payload, "slots_file")
+    if upload:
+        return flywheel_inputs.read_slots_bytes(upload[0], upload[1], day=day, shop=shop, **scope)
+    text = payload.get("slots_csv")
+    if isinstance(text, str) and text.strip():
+        return flywheel_inputs.read_slots(text, day=day, shop=shop, **scope)
+    _, slot_path = flywheel_inputs.daily_paths(db.DATA / "flywheel", shop, day)
+    if not slot_path.exists():
+        raise ValueError("还没有坑位快照：点「拉坑位快照」让扩展读，或上传 slots.csv")
+    return flywheel_inputs.read_slots_file(slot_path, day=day, shop=shop, **scope)
+
+
 @bp.post("/api/flywheel/plan")
 @bp.post("/api/flywheel/start")
 def flywheel_plan():
@@ -1151,23 +1200,8 @@ def flywheel_plan():
         try:
             scope = flywheel.validate_shop(connection, shop)
             day = flywheel.validate_day(payload.get("day"))
-            gmv_csv, slots_csv = payload.get("gmv_csv"), payload.get("slots_csv")
-            gmv_csv = gmv_csv if isinstance(gmv_csv, str) and gmv_csv.strip() else ""
-            slots_csv = slots_csv if isinstance(slots_csv, str) and slots_csv.strip() else ""
-            days = flywheel.gmv_options(connection)["days"]
-            gmv_path, slot_path = flywheel_inputs.daily_paths(db.DATA / "flywheel", shop, day)
-            if gmv_csv:
-                gmv = flywheel_inputs.read_gmv_document(gmv_csv, day=day, days=days, shop=shop, **scope)
-            else:
-                if not gmv_path.exists():
-                    raise ValueError("需要 GMV 文件：上传 gmv.csv，或放到 data/flywheel/<店铺>/<日期>/ 下")
-                gmv = flywheel_inputs.read_gmv_file(gmv_path, day=day, days=days, shop=shop, **scope)
-            if slots_csv:
-                slots = flywheel_inputs.read_slots(slots_csv, day=day, shop=shop, **scope)
-            else:
-                if not slot_path.exists():
-                    raise ValueError("还没有坑位快照：点「拉坑位快照」让扩展读，或上传 slots.csv")
-                slots = flywheel_inputs.read_slots_file(slot_path, day=day, shop=shop, **scope)
+            gmv = _flywheel_gmv(payload, connection, shop, day, scope)
+            slots = _flywheel_slots(payload, connection, shop, day, scope)
             if not starting:
                 return jsonify(flywheel.make_plan(connection, shop, day, gmv, slots))
             plan_id = payload.get("plan_id")
@@ -1205,11 +1239,9 @@ def flywheel_slots():
         try:
             scope = flywheel.validate_shop(connection, shop)
             day = flywheel.validate_day(payload.get("day"))
-            gmv_csv = payload.get("gmv_csv")
             gmv = None
-            if isinstance(gmv_csv, str) and gmv_csv.strip():
-                days = flywheel.gmv_options(connection)["days"]
-                gmv = flywheel_inputs.read_gmv_document(gmv_csv, day=day, days=days, shop=shop, **scope)
+            if payload.get("gmv_file") is not None or payload.get("gmv_csv"):
+                gmv = _flywheel_gmv(payload, connection, shop, day, scope)
             product_ids, total = flywheel.slot_candidates(connection, shop, day, gmv)
             if not product_ids:
                 raise ValueError("滚动 GMV 窗口里没有超过门槛的商品：先上传当天 GMV，或在设置里调低门槛")

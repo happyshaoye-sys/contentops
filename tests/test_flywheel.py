@@ -1,9 +1,11 @@
 """业务飞轮：滚动 GMV 窗口、空位 1:1、坑位快照落文件。内存库，不连店铺。"""
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -104,6 +106,51 @@ class FlywheelTests(unittest.TestCase):
             flywheel.write_slots(SHOP, self.day, [{"product_id": "abc", "used_slots": 1, "max_slots": 3}])
         with self.assertRaises(ValueError):
             flywheel.write_slots(SHOP, self.day, [{"product_id": "100001"}])
+
+    def test_uploaded_excel_and_csv(self):
+        try:
+            from openpyxl import Workbook
+        except ImportError:
+            self.skipTest("没装 openpyxl")
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "data"
+        sheet.append(["商品ID", "商品GMV", "统计日期"])
+        sheet.append(["100001", 600, self.day])
+        gmv_book = io.BytesIO()
+        workbook.save(gmv_book)
+        self.assertEqual(
+            flywheel_inputs.read_gmv_bytes(gmv_book.getvalue(), "商品_整体.xlsx",
+                                           day=self.day, days=7, shop=SHOP),
+            [(self.day, {"100001": Decimal("600")})])
+        slots_book = Workbook()
+        slots_sheet = slots_book.active
+        slots_sheet.title = "data"
+        slots_sheet.append(["商品ID", "已用坑位", "坑位上限"])
+        slots_sheet.append(["100001", 1, 3])
+        buffer = io.BytesIO()
+        slots_book.save(buffer)
+        self.assertEqual(
+            flywheel_inputs.read_slots_bytes(buffer.getvalue(), "slots.xlsx", day=self.day, shop=SHOP),
+            {"100001": 2})
+        # GB18030 的 CSV 也认
+        gbk = f"商品ID,商品GMV,统计日期\n100001,700,{self.day}\n".encode("gb18030")
+        self.assertEqual(flywheel_inputs.read_gmv_bytes(gbk, "gmv.csv", day=self.day, days=7, shop=SHOP),
+                         [(self.day, {"100001": Decimal("700")})])
+        # 后缀写成 .xls 但内容其实是 xlsx（生意参谋导出常见）：按内容认，照样能读
+        self.assertEqual(
+            flywheel_inputs.read_gmv_bytes(gmv_book.getvalue(), "商品_整体.xls",
+                                           day=self.day, days=7, shop=SHOP),
+            [(self.day, {"100001": Decimal("600")})])
+        # 真读不了的：.xls 乱码 / HTML 假 Excel 都要给中文提示，不能抛英文解码错误
+        with self.assertRaises(ValueError) as caught:
+            flywheel_inputs.read_gmv_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1rest", "整体.xls",
+                                           day=self.day, shop=SHOP)
+        self.assertIn(".xls", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            flywheel_inputs.read_gmv_bytes("<html><table><tr><td>1</td></tr></table></html>".encode("utf-8"),
+                                           "整体.xls", day=self.day, shop=SHOP)
+        self.assertIn("HTML", str(caught.exception))
 
     def test_slot_candidates_follow_threshold(self):
         db.set_setting(self.c, "flywheel_min_gmv", 500)
