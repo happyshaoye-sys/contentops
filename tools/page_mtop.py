@@ -28,7 +28,20 @@ def main():
         print(__doc__)
         return 1
     api = sys.argv[1]
-    data = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+    data = {}
+    if len(sys.argv) > 2:
+        raw = sys.argv[2]
+        if raw.startswith("@"):
+            raw = Path(raw[1:]).read_text(encoding="utf-8")
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise SystemExit(
+                "data 不是合法 JSON。PowerShell 会把双引号吃掉，改用文件：\n"
+                "  先把 data 存成文件（UTF-8），再写：python tools/page_mtop.py <api> @data.json\n"
+                f"  收到的参数是：{raw!r}")
+        if not isinstance(data, dict):
+            raise SystemExit("data 必须是 JSON 对象")
     with db.connect() as connection:
         rpa_id = engine.enqueue_page_mtop(connection, SHOP, api, data)
     engine.wake()
