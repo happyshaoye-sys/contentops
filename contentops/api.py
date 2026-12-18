@@ -1121,21 +1121,29 @@ def content_attach_video():
 
 @bp.post("/api/buyershow/start")
 def buyershow_start():
-    """开一批买家秀：中台直接调平台后端出图（不经过浏览器）。"""
+    """开一批买家秀：中台直接调平台后端出图（不经过浏览器）。
+
+    body: {products:[{product_id, image, count?}], counts?{商品ID:篇数}, count?, style?, ...}
+    counts 可以不传（所有商品用 count 这个默认套数）；传了就是不同商品不同套数。
+    """
     payload = json_payload()
     shop = payload.get("shop") or const.DEFAULT_SHOP
     products = payload.get("products") or []
     if not isinstance(products, list) or not products:
         return jsonify(error="products 至少要有一项：{product_id, image}。"), 400
+    counts = payload.get("counts")
+    if counts is not None and not isinstance(counts, (dict, list)):
+        return jsonify(error="counts 必须是 {商品ID: 篇数} 或 [{product_id, count}]。"), 400
     with db.connect() as connection:
         try:
             result = buyershow.create_run(
                 connection, shop, products,
                 count=int(payload.get("count") or 4),
-                style=str(payload.get("style") or "product"),
+                style=str(payload.get("style") or "model"),
                 publish_mode=str(payload.get("publish_mode") or "review"),
                 prompts=payload.get("prompts") or [],
-                mode=str(payload.get("mode") or "free"))
+                mode=str(payload.get("mode") or "free"),
+                counts=counts)
         except ValueError as error:
             return jsonify(error=str(error)), 400
     engine.wake()
@@ -1148,7 +1156,7 @@ def buyershow_state():
     with db.connect() as connection:
         if not run_id:
             rows = [dict(row) for row in connection.execute(
-                "SELECT run_id, status, mode, style, publish_mode, count, points, provider,"
+                "SELECT run_id, status, mode, style, publish_mode, count, counts, points, provider,"
                 " product_ids, created_at, updated_at FROM buyershow_runs"
                 " ORDER BY created_at DESC LIMIT 20")]
             return jsonify(ok=True, runs=rows)

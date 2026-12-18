@@ -150,6 +150,10 @@ def ensure_tables(connection):
     run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_runs)")}
     if "provider" not in run_columns:
         connection.execute("ALTER TABLE buyershow_runs ADD COLUMN provider TEXT DEFAULT 'platform'")
+    if "counts" not in run_columns:
+        # 每个商品各自的套数（JSON：{"商品ID": 篇数}）。空 / 没这个键 = 用 run.count 这个默认套数。
+        # 2026-12-18 需求：以前整批只有一个套数，现在「不同商品ID 可以配不同套数」。
+        connection.execute("ALTER TABLE buyershow_runs ADD COLUMN counts TEXT DEFAULT ''")
     item_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_items)")}
     if "image_provided" not in item_columns:
         connection.execute("ALTER TABLE buyershow_items ADD COLUMN image_provided INTEGER DEFAULT 0")
@@ -399,9 +403,62 @@ def _as_jpeg(path, quality=92):
     return target
 
 
-def create_run(connection, shop_id, product_inputs, count=4, style="product", publish_mode="review",
-               prompts=None, mode="free"):
-    """product_inputs: [{product_id, image}] —— image 是本地路径或 http(s) URL。"""
+def normalize_counts(product_inputs, count, counts=None):
+    """把「每个商品各自的套数」理成 {商品ID: 篇数}；没单独给的就不进这个字典。
+
+    counts 可以是 {商品ID: 3} 这样的字典，也可以是 [{product_id, count}] 这种列表；
+    值超范围（1~MAX_COUNT）就夹到范围内，读不出来就当没给（退回默认套数）。
+    """
+    table = {}
+    if isinstance(counts, dict):
+        pairs = list(counts.items())
+    elif isinstance(counts, (list, tuple)):
+        pairs = [(str(item.get("product_id") or item.get("product") or ""), item.get("count"))
+                 for item in counts if isinstance(item, dict)]
+    else:
+        pairs = []
+    wanted = {str(item.get("product_id")) for item in product_inputs}
+    for key, value in pairs:
+        product_id = str(key or "").strip()
+        if product_id not in wanted:
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        table[product_id] = max(1, min(MAX_COUNT, number))
+    return table
+
+
+def count_of(run, product_id, counts=None):
+    """这一篇所属商品要出几篇：counts 里单独配了就用它，否则用 run["count"] 这个默认套数。"""
+    fallback = 4
+    try:
+        fallback = max(1, min(MAX_COUNT, int(run["count"] or 4)))
+    except (KeyError, IndexError, TypeError, ValueError):
+        fallback = 4
+    table = counts
+    if table is None:
+        try:
+            table = json.loads(run["counts"] or "{}")
+        except (KeyError, IndexError, TypeError, ValueError):
+            table = {}
+    if not isinstance(table, dict):
+        return fallback
+    try:
+        number = int(table.get(str(product_id)) or 0)
+    except (TypeError, ValueError):
+        return fallback
+    return max(1, min(MAX_COUNT, number)) if number else fallback
+
+
+def create_run(connection, shop_id, product_inputs, count=4, style="model", publish_mode="review",
+               prompts=None, mode="free", counts=None):
+    """product_inputs: [{product_id, image}] —— image 是本地路径或 http(s) URL。
+
+    counts：可选，{商品ID: 篇数} 或 [{product_id, count}] —— 不同商品可以出不同套数；
+    没配的商品用 count（默认套数）。
+    """
     ensure_tables(connection)
     if mode not in ("free", "replica"):
         raise ValueError("mode 只能是 free 或 replica")
@@ -410,6 +467,7 @@ def create_run(connection, shop_id, product_inputs, count=4, style="product", pu
         raise ValueError("至少给一个商品")
     if len(product_inputs) > MAX_PRODUCTS:
         raise ValueError(f"单批最多 {MAX_PRODUCTS} 个商品")
+    counts = normalize_counts(product_inputs, count, counts)
     if mode == "free" and style not in ("product", "model"):
         raise ValueError("style 只能是 product 或 model")
     origin, token = _origin_token(connection)
@@ -425,10 +483,12 @@ def create_run(connection, shop_id, product_inputs, count=4, style="product", pu
     products = [str(item["product_id"]) for item in product_inputs]
     connection.execute(
         "INSERT INTO buyershow_runs (run_id, shop_id, status, mode, style, publish_mode, count,"
-        " aspect_ratio, unit_points, prompts, product_ids, points, provider, created_at, updated_at)"
-        " VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        " aspect_ratio, unit_points, prompts, product_ids, points, provider, counts,"
+        " created_at, updated_at)"
+        " VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
         (run_id, shop_id, mode, style, publish_mode, count, ASPECT, unit,
-         json.dumps(prompts or [], ensure_ascii=False), json.dumps(products), provider, now, now))
+         json.dumps(prompts or [], ensure_ascii=False), json.dumps(products), provider,
+         json.dumps(counts, ensure_ascii=False) if counts else "", now, now))
 
     uploaded = []
     collecting = []
@@ -463,7 +523,8 @@ def create_run(connection, shop_id, product_inputs, count=4, style="product", pu
             "INSERT INTO buyershow_items (run_id, product_id, input_oss_key, image_provided, error, updated_at)"
             " VALUES (?, ?, ?, ?, ?, ?)",
             (run_id, product_id, key, bool(image), row_error, now))
-        for idx in range(1, count + 1):
+        # 这个商品自己的套数（counts 里没配就用默认套数）
+        for idx in range(1, counts.get(product_id, count) + 1):
             req_id = f"{run_id}:{product_id}:p{idx}:a1"
             connection.execute(
                 "INSERT INTO buyershow_posts (run_id, product_id, idx, req_id, status,"
@@ -475,13 +536,20 @@ def create_run(connection, shop_id, product_inputs, count=4, style="product", pu
                 connection.execute(
                     "UPDATE buyershow_posts SET error=? WHERE run_id=? AND product_id=? AND idx=?",
                     (row_error, run_id, product_id, idx))
+    total_posts = sum(counts.get(product_id, count) for product_id in products)
+    plan_note = (f"{len(products)} 个商品共 {total_posts} 篇"
+                 f"（默认 {count} 篇/商品"
+                 + ("，其中 " + str(len(counts)) + " 个单独配了套数"
+                    if counts else "")
+                 + "）")
     db.log(connection, shop_id, "rpa", "买家秀 · 开跑", "排队",
-           detail=f"{len(products)} 个商品 × {count} 篇｜{mode}/{style}/{publish_mode}｜{run_id}"
+           detail=f"{plan_note}｜{mode}/{style}/{publish_mode}｜{run_id}"
                   + (f"｜{len(collecting)} 个商品缺主图，已自动派采集" if collecting else ""))
     return {"run_id": run_id, "uploaded": uploaded, "collecting": collecting,
-            "count": count, "unit_points": unit,
+            "count": count, "counts": counts, "total_posts": total_posts,
+            "unit_points": unit,
             "provider": provider,
-            "quote_points": len(products) * count * unit}
+            "quote_points": total_posts * unit}
 
 
 # ------------------------------------------------------------------ 流水线推进
@@ -499,7 +567,6 @@ def _plan_scenes(connection, origin, token, run, item_row):
     from . import scene_planner
 
     product_id = item_row["product_id"]
-    count = int(run["count"] or 1)
     prompts = json.loads(run["prompts"] or "[]") or []
     profile = _local_profile(product_id, run.get("shop_id") or "")
     season = scene_planner.season_of(profile.get("title") or "", when=run.get("created_at"))
@@ -507,19 +574,33 @@ def _plan_scenes(connection, origin, token, run, item_row):
     siblings = [str(row["product_id"]) for row in connection.execute(
         "SELECT DISTINCT product_id FROM buyershow_items WHERE run_id=? ORDER BY product_id",
         (run["run_id"],))]
+    # 每个商品各自的套数（2026-12-18）：counts 里单独配了就用它，没配用默认套数。
+    # 批内偏移要按「前面那些商品的实际篇数」累加，不能再用 slot * count 了。
+    try:
+        counts = json.loads(run["counts"] or "{}")
+    except (KeyError, IndexError, TypeError, ValueError):
+        counts = {}
+    counts = counts if isinstance(counts, dict) else {}
+    per_product = [count_of(run, pid, counts) for pid in siblings]
+    count = count_of(run, product_id, counts)
     try:
         slot = siblings.index(str(product_id))
     except ValueError:
         slot = 0
-    axes = scene_planner.batch_axes(len(siblings) * count, count=count, style=run["style"],
+    offset = sum(per_product[:slot])
+    total_axes = sum(per_product)
+    # 机位「同款第 1 篇远景、最后一篇近景」的槽位宽度还是按默认套数算（各商品套数不同，
+    # 批次内 (地点, 动作) 唯一这条不受影响，它靠的是全局 index）
+    default_count = max(1, min(MAX_COUNT, int(run["count"] or 4)))
+    axes = scene_planner.batch_axes(total_axes, count=default_count, style=run["style"],
                                     season=season, seed=f"{run['run_id']}|axes",
                                     outerwear_ok=allows_outerwear(profile.get("title") or ""),
                                     heavy_outer=scene_planner.is_heavy_outerwear(profile=profile))
-    mine = axes[slot * count:(slot + 1) * count]
+    mine = axes[offset:offset + count]
     if text_provider_of(connection) == "local":
         # 中台自建规划器：不调素材大师，画像来自商品标题
         plan = scene_planner.plan(profile, count, style=run["style"], prompts=prompts,
-                                  seed=f"{run['run_id']}|{product_id}", offset=slot * count,
+                                  seed=f"{run['run_id']}|{product_id}", offset=offset,
                                   axes=mine)
         plan["unit_points"] = 0
     else:
@@ -587,7 +668,7 @@ def _plan_copy(connection, origin, token, run, item_row):
     from . import copy_writer
 
     run_id, product_id = run["run_id"], item_row["product_id"]
-    count = int(run["count"] or 1)
+    count = count_of(run, product_id)
     upstream = []
     if copy_provider_of(connection) == "beicai":
         upstream = _poll_copy_request(origin, token, run_id, product_id, item_row["input_oss_key"])

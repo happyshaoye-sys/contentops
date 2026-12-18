@@ -74,7 +74,7 @@ export async function render(root, ctx) {
     .catch((error) => ({ kinds: [], rows: [], total: 0, error: error.message || "查询失败" }));
 
   root.innerHTML = `
-    ${notice(`买家秀出图流程：场景规划 → 一单固定 4 张套图 + 文案 → 落「待审核」，人工确认后才发。
+    ${notice(`生图流程：场景规划 → 每个商品出 N 套（每套 4 张图）+ 文案 → 落「待审核」，人工确认后才发。
       <strong>当前通道：${provider === "jimeng"
         ? "即梦图生图（走即梦积分，不扣中台点数）"
         : `平台后端（单篇 ${unitPoints} 点，余额 ${balance} 点，失败自动退点）`}</strong>；
@@ -82,19 +82,21 @@ export async function render(root, ctx) {
 
     <div class="card">
       <div class="card-head">
-        <div><h3>开一批买家秀</h3><p>主图可以是本地路径或 http(s) 图片地址；每篇固定出 4 张</p></div>
+        <div><h3>开一批生图</h3>
+          <p>每行一个商品：<code>商品ID [套数] [主图地址]</code>（空格/逗号/制表符都行，可直接整列粘贴）；
+            套数不写就用下面的默认套数；主图留空会自动从已采集的素材库里取</p></div>
       </div>
       <div class="card-body">
         <div class="field-row">
           <label class="field">
-            <span>商品 ID（每行一个；主图可留空，会自动从已采集的素材库里取）
-              格式：<code>商品ID</code> 或 <code>商品ID 主图地址</code></span>
-            <textarea id="bs-products" rows="3"
-              placeholder="1068905091417 https://img.alicdn.com/...jpg&#10;1082163925154"></textarea>
+            <span>商品 ID（每行一个，可带这个商品自己的套数与主图）
+              格式：<code>商品ID</code> / <code>商品ID 3</code> / <code>商品ID 3 主图地址</code></span>
+            <textarea id="bs-products" rows="6"
+              placeholder="1068905091417 3&#10;1082163925154 2 https://img.alicdn.com/...jpg&#10;1097022831204"></textarea>
           </label>
         </div>
         <div class="field-row three">
-          <label class="field"><span>套数（每商品篇数）</span>
+          <label class="field"><span>默认套数（每商品出几套；没单独写套数的商品用这个）</span>
             <input id="bs-count" type="number" min="1" max="20" value="4" />
           </label>
           <label class="field"><span>生图通道</span>
@@ -105,8 +107,8 @@ export async function render(root, ctx) {
           </label>
           <label class="field"><span>风格</span>
             <select id="bs-style">
-              <option value="product">产品买家秀（只拍商品）</option>
-              <option value="model">模特买家秀（真人穿着）</option>
+              <option value="model" selected>真人穿着（模特上身，默认）</option>
+              <option value="product">静物（只拍商品，不出人）</option>
             </select>
           </label>
           <label class="field"><span>每套提示词（可选，中英文均可，逗号分隔；英文会原样交给模型）</span>
@@ -139,7 +141,8 @@ export async function render(root, ctx) {
           </label>
         </div>
         <div class="toolbar mt-12">
-          <span class="hint">新用户先点「读平台 token」：中台要用它才能直连后端出图。</span>
+          <span class="hint">开批时会用「平台 token」把主图登记到素材库（素材大师）——没读过就点一次「读平台 token」；
+            即梦出图本身不用 token，也不扣中台点数。</span>
           <div class="spacer"></div>
           <button class="btn btn-sm" data-act="bs-token" type="button">读平台 token</button>
           <button class="btn btn-primary btn-sm" data-act="bs-start" type="button">开跑（出图）</button>
@@ -269,8 +272,8 @@ function runsCard(runs) {
               · ${row.provider === "jimeng" ? "即梦" : "平台后端"}</div>`,
         },
         { label: "商品", render: (row) => esc(parseIds(row.product_ids).join(" / ")) },
-        { label: "套数", render: (row) => `${fmt.n(row.count)} 套` },
-          { label: "总篇数", align: "right", render: (row) => `${fmt.n(Number(row.count || 0) * parseIds(row.product_ids).length)} 篇` },
+        { label: "套数", render: (row) => esc(countLabelOf(row)) },
+          { label: "总篇数", align: "right", render: (row) => `${fmt.n(totalPostsOf(row))} 篇` },
         { label: "点数", render: (row) => (Number(row.points) ? `${fmt.n(row.points)} 点`
           : (row.provider === "jimeng" ? '<span class="dim">即梦</span>' : "0 点")) },
         { label: "状态", render: (row) => statusChip(row.status) },
@@ -280,7 +283,7 @@ function runsCard(runs) {
           render: (row) => `<button class="btn btn-sm" data-act="bs-open"
             data-id="${esc(row.run_id)}">查看</button>`,
         },
-      ], runs, { onEmpty: "还没有买家秀批次：在上面填商品后点「开跑（出图）」。" })}
+      ], runs, { onEmpty: "还没有生图批次：在上面填商品后点「开跑（出图）」。" })}
     </div>`;
 }
 
@@ -610,16 +613,65 @@ function parseIds(raw) {
   }
 }
 
+/** 解析商品输入：每行 `商品ID [套数] [主图地址]`（空格/制表符/逗号/分号分隔都认）。
+ *  第一个数字 token = 商品ID；后面纯数字（1~20）= 该商品自己的套数；http(s)/路径 = 主图。
+ *  同一行写多个商品也行（逗号/分号隔开），但套数只跟在自己那个商品 ID 后面。 */
 function parseProducts(text) {
   const rows = [];
   String(text || "").split(/\n+/).forEach((line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    const [productId, image] = trimmed.split(/\s+/);
-    if (!/^[0-9]{6,20}$/.test(productId)) return;
-    rows.push({ product_id: productId, image: image || "" });
+    const tokens = trimmed.split(/[\s,，;；]+/).filter(Boolean);
+    let index = 0;
+    while (index < tokens.length) {
+      const token = tokens[index];
+      if (!/^[0-9]{6,20}$/.test(token)) { index += 1; continue; }
+      const row = { product_id: token, image: "", count: 0 };
+      let cursor = index + 1;
+      while (cursor < tokens.length) {
+        const next = tokens[cursor];
+        if (/^[0-9]{6,20}$/.test(next)) break;                        // 下一个商品 ID
+        if (/^https?:\/\//i.test(next) || /[\\/]/.test(next)) {        // 主图地址 / 本地路径
+          row.image = next;
+        } else if (/^[0-9]{1,2}$/.test(next) && Number(next) >= 1) {   // 这个商品的套数
+          row.count = Math.min(20, Number(next));
+        }
+        cursor += 1;
+      }
+      rows.push(row);
+      index = cursor;
+    }
   });
   return rows;
+}
+
+/** 批次里的每个商品套数（JSON 存在 buyershow_runs.counts）：{"商品ID": 篇数}。 */
+function parseCounts(value) {
+  if (value && typeof value === "object") return value;
+  try {
+    const parsed = JSON.parse(String(value || "{}"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 这个批次总共多少篇：每个商品自己的套数相加（没配的用 run.count）。 */
+function totalPostsOf(row) {
+  const ids = parseIds(row.product_ids);
+  const counts = parseCounts(row.counts);
+  const fallback = Number(row.count) || 0;
+  return ids.reduce((sum, pid) => sum + (Number(counts[pid]) || fallback), 0);
+}
+
+/** 套数列的展示：大家一样就写「4 套」，不一样就列出来（1097022831204×3）。 */
+function countLabelOf(row) {
+  const ids = parseIds(row.product_ids);
+  const counts = parseCounts(row.counts);
+  const used = ids.map((pid) => Number(counts[pid]) || Number(row.count) || 0);
+  const unique = [...new Set(used)];
+  if (unique.length <= 1) return `${fmt.n(unique[0] || 0)} 套`;
+  return ids.map((pid, i) => `${pid}×${used[i]}`).join(" ");
 }
 
 function bind(root, ctx, info = {}) {
@@ -680,12 +732,18 @@ function bind(root, ctx, info = {}) {
         return;
       }
       if (action === "bs-start") {
-        const products = parseProducts(root.querySelector("#bs-products").value);
-        if (!products.length) {
+        const parsed = parseProducts(root.querySelector("#bs-products").value);
+        if (!parsed.length) {
           toast("请填商品 ID（主图可留空）", "err");
           return;
         }
         const count = Number(root.querySelector("#bs-count").value) || 4;
+        // 每个商品自己的套数：输入里写了就用它，没写的落到默认套数
+        const counts = {};
+        parsed.forEach((row) => { if (row.count) counts[row.product_id] = row.count; });
+        const products = parsed.map((row) => ({ product_id: row.product_id, image: row.image }));
+        const totalPosts = parsed.reduce((sum, row) => sum + (row.count || count), 0);
+        const perProduct = parsed.map((row) => `${row.product_id}×${row.count || count}`).join("、");
         const style = root.querySelector("#bs-style").value;
         const prompts = root.querySelector("#bs-prompts").value
           .split(/[,，]/).map((item) => item.trim()).filter(Boolean);
@@ -693,9 +751,10 @@ function bind(root, ctx, info = {}) {
         const chosen = (providerChoice || {}).value || currentProvider;
         const quote = chosen === "jimeng"
           ? "消耗即梦积分，不扣中台点数"
-          : `按 ${unitPoints} 点/篇，预计 ${products.length * count * unitPoints} 点（余额 ${balance} 点）`;
+          : `按 ${unitPoints} 点/篇，预计 ${totalPosts * unitPoints} 点（余额 ${balance} 点）`;
         const ok = await confirmAction(
-          `给 ${products.length} 个商品各出 ${count} 篇（每篇 4 张）？${quote}。`,
+          `给 ${parsed.length} 个商品共出 ${totalPosts} 篇（每篇 4 张，${style === "model" ? "真人穿着" : "静物"}）？`
+          + `${quote}。\n${perProduct}`,
           { okText: "开始出图" });
         if (!ok) return;
         view.busy = true;
@@ -704,6 +763,7 @@ function bind(root, ctx, info = {}) {
         }
         const started = await ws.buyershowStart({
           products, count, style, prompts, publish_mode: "review", mode: "free",
+          counts: Object.keys(counts).length ? counts : null,
           shop: (ctx && ctx.state && ctx.state.shop) || "",
         });
         view.busy = false;
