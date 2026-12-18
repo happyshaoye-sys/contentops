@@ -9090,11 +9090,18 @@ async function runSoutuiRecord(item, config, payload) {
       api = "";
     }
     if (calls.length < 300) {
+      // data 参数单独解出来存全：URL 只留 500 字会被截断，condition 这些关键参数就看不见了
+      let dataParam = "";
+      try {
+        const raw = new URL(requestUrl).searchParams.get("data");
+        if (raw) dataParam = raw.slice(0, 4000);
+      } catch (error) { dataParam = ""; }
       calls.push({
         api: api || "",
         method: request.method || "GET",
         url: requestUrl.slice(0, 500),
-        body: String(request.postData || "").slice(0, 1500),
+        data: dataParam,
+        body: String(request.postData || "").slice(0, 3000),
         at: new Date().toISOString(),
       });
     }
