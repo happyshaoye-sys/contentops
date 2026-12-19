@@ -61,8 +61,8 @@ IMPLIES = {
 FAKE_PREFIXES = ("仿", "人造", "仿真")
 
 # 搭配语境：这些词后面紧跟的面料说的是别的衣服（「配阔腿牛仔裤」「内搭针织衫」「天冷套件羽绒服」）
-PAIRING_CUES = ("搭配", "内搭", "外搭", "叠穿", "搭", "配", "换成", "加一件", "套上", "套条", "套件", "套个",
-                "套大衣", "天冷套", "外面套", "罩上", "摆脱", "告别")
+PAIRING_CUES = ("搭配", "内搭", "外搭", "叠穿", "搭", "配", "换成", "换", "加一件", "套上", "套条",
+                "套件", "套个", "套大衣", "天冷套", "外面套", "罩上", "摆脱", "告别")
 PAIRING_WINDOW = 16
 # 句子边界：搭配语境只在同一个小句里往回找（顿号不算边界：「搭配针织裤、牛仔裤或半裙」是一句）
 _CLAUSE_END = re.compile(r"[，,。！!？?；;\n#|｜]")
@@ -78,6 +78,25 @@ GARMENT_FAMILIES = (
 # 「采到的标题」是页面文字而不是商品名时，当成没有标题（素材库里真出现过）
 _JUNK_TITLE = re.compile(r"^(用户评价|商品详情|宝贝详情|累计评价|问大家)")
 
+# ------------------------------------------------------------------ 品类词表
+# 2026-12-19：素材大师的文案是「看主图写话」。1101705636250（90 鹅绒羽绒服）的主图里模特是
+# 法式微卷短发 → 上游直接写成假发文案（「法式微卷层次短发 减龄修颜利器」「轻薄透气微卷发套
+# 打造高颅顶轮廓」加 #假发推荐），而它一个面料词都不含，原来的面料校验全放过去了。
+# 规则：文案在讲「商品标题里完全没有的品类」→ 拦下（面料/品类各查一遍）。
+# 商品名词（假发/发套…）一出现就拦；属性词（卷发/刘海/颅顶…）出现在标题或话题里就拦，
+# 只在正文里出现时要求至少 2 个不同属性词才算（正文提一句模特发型不算跑题）。
+CATEGORY_FAMILIES = (
+    # (类别名, 商品名词, 属性词, 搭配语境豁免)
+    ("发品", ("假发", "假发套", "发套", "发片", "接发", "补发", "发帘"), (
+        "卷发", "直发", "短发", "长发", "微卷", "刘海", "发丝", "发质", "头皮", "颅顶", "头型",
+        "发型", "染发", "蓬松发"), False),
+    ("美妆", ("美瞳", "口红", "唇釉", "粉底", "眼影", "睫毛膏", "指甲油", "美甲", "香水", "面膜",
+              "护肤品"), (), True),
+    ("配镜", ("墨镜", "太阳镜", "眼镜", "镜片", "镜框"), (), True),
+)
+_CATALOG_WORDS = sorted({word for _name, nouns, attrs, _ok in CATEGORY_FAMILIES
+                         for word in (*nouns, *attrs)}, key=len, reverse=True)
+
 
 def usable_title(title: str) -> str:
     text = re.sub(r"\s+", "", str(title or ""))
@@ -86,11 +105,12 @@ def usable_title(title: str) -> str:
     return text
 
 
-def _scan(text: str):
+def _scan(text: str, words=None):
     """按「长词优先」找出文本里的面料词，返回 [(词, 起点, 终点)]。"""
+    words = _BY_LENGTH if words is None else words
     found, index = [], 0
     while index < len(text):
-        hit = next((word for word in _BY_LENGTH if text.startswith(word, index)), None)
+        hit = next((word for word in words if text.startswith(word, index)), None)
         if hit:
             found.append((hit, index, index + len(hit)))
             index += len(hit)
@@ -181,14 +201,56 @@ def problems(product_title: str, title: str = "", body: str = "", topics=()) -> 
                     if key not in seen:
                         seen.add(key)
                         out.append(f"{where}写了「{word}」，商品是「仿{word}」，不能漏掉「仿」字")
+    out.extend(_category_problems(product, parts, seen))
     return out
+
+
+def _category_problems(product: str, parts, seen: set) -> list[str]:
+    """文案在讲「商品标题里没有的品类」（假发/美妆/配镜）→ 说的是别的商品。"""
+    found = []
+    for name, nouns, attrs, pairing_ok in CATEGORY_FAMILIES:
+        words = (*nouns, *attrs)
+        if product and any(word in product for word in words):
+            continue                      # 拿到标题且标题里有这个品类 → 商品就是这类，放行
+        noun_hits, head_hits, body_attrs = [], [], []
+        for where, text in parts:
+            for word, start, _end in _scan(text, _CATALOG_WORDS):
+                if word not in words:
+                    continue
+                if where == "正文" and pairing_ok and _in_pairing(text, start):
+                    continue              # 「配一副黑框眼镜」说的是搭配，不是商品
+                if word in nouns:
+                    noun_hits.append((where, word))
+                elif where == "正文":
+                    body_attrs.append(word)
+                else:
+                    head_hits.append((where, word))
+        if not (noun_hits or head_hits or len(set(body_attrs)) >= 2):
+            continue
+        if noun_hits:
+            where, word = noun_hits[0]
+            detail = f"{where}写了「{word}」"
+        elif head_hits:
+            where, word = head_hits[0]
+            detail = f"{where}写了「{word}」"
+        else:
+            detail = "正文写了「" + "」「".join(dict.fromkeys(body_attrs)) + "」"
+        key = ("category", name)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not product:
+            found.append(f"{detail}（{name}），但商品标题没采到，没法核对品类（先去素材中心重新采集这个商品）")
+        else:
+            found.append(f"{detail}（{name}），商品标题里没有这个品类，文案在讲别的商品")
+    return found
 
 
 def reason(found: list[str]) -> str:
     if not found:
         return ""
     head = "；".join(found[:3]) + (f"；另有 {len(found) - 3} 处" if len(found) > 3 else "")
-    return f"文案面料和商品不符，已拦下不发布：{head}。可以点「按商品标题重写文案」修正"
+    return f"文案和商品不符，已拦下不发布：{head}。可以点「按商品标题重写文案」修正"
 
 
 # ------------------------------------------------------------------ 取商品标题

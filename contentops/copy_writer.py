@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import random
+import re
 from typing import Iterable
 
 # 2026-12-19 运营反馈「文案太 low」：把「氛围感拉满 / 一眼心动 / 穿到哭」这类堆词钩子换成
@@ -62,9 +63,12 @@ BOTTOM_CATEGORIES = ("长裤", "半身裙")
 FAMILY_LINES = {
     "down": (("一上身就知道是{material}，轻，但真的不冷，", "捏一把会回弹，{material}锁温这块我信了☁️",
               "怕冷星人放心，{material}一点不笨重，", "站在风口试了一下，{material}挡风是够的，",
-              "{material}蓬得很均匀，不是那种一压就塌的，"),
+              "{material}蓬得很均匀，不是那种一压就塌的，", "{material}轻到像没穿，出门是真不冷，",
+              "挤地铁也不闷，{material}上身不压身，", "零下的风也扛住了，{material}没吹牛，",
+              "南方湿冷也顶得住，{material}给的安全感，"),
              ("一上身就知道是羽绒，轻，但真的不冷，", "捏一把会回弹，锁温这块我信了☁️",
-              "站风口试了一下，挡风是够的", "蓬得很均匀，不是那种一压就塌的")),
+              "站风口试了一下，挡风是够的", "蓬得很均匀，不是那种一压就塌的",
+              "轻到像没穿，出门是真不冷，", "挤地铁也不闷，上身不压身，")),
     "padded": (("填充挺实在，挡风是够用的，", "厚薄刚好，穿上不显得鼓，"),
                ("填充挺实在，挡风是够用的，", "厚薄刚好，穿上不显得鼓，")),
     "wool": (("{material}呢面细腻，有垂感还压得住风", "{material}摸一下就知道不廉价，挺括顺滑，"),
@@ -164,7 +168,7 @@ def material_family(profile: dict, material: str) -> str:
     return "generic"
 
 
-def material_line(rng: random.Random, profile: dict, material: str) -> str:
+def material_line(rng: random.Random, profile: dict, material: str, avoid=()) -> str:
     family = material_family(profile, material)
     if family == "knit":
         material = material or "针织"   # 针织族本来就是针织，沿用原来的句子
@@ -172,7 +176,7 @@ def material_line(rng: random.Random, profile: dict, material: str) -> str:
     else:
         with_name, without_name = FAMILY_LINES[family]
         bank = with_name if material else without_name
-    return _pick(rng, bank).format(material=material)
+    return _avoid_pick(rng, bank, avoid, material=material)
 # ------------------------------------------------ 卖点词：从商品标题里原样取，放进标题和第二句
 # (标题里的写法, 文案里的叫法)；越靠前越优先，标题最多放 2 个
 SELLING_POINTS = (
@@ -223,6 +227,11 @@ PLAIN_DETAIL_LINES = (
     "版型和做工都扎实，翻过来看内里也整齐。",
     "接缝处理得干净，没有多余线头。",
     "肩缝和下摆都收得平整，不硌人。",
+    # 2026-12-19：只有一个商品一次要 8 篇时，4 句细节句必然反复撞 → 补到 8 句
+    "整件翻来覆去看了几遍，做工没得挑。",
+    "内里收得整齐，没有多余的浮线。",
+    "下单前还担心做工，到手发现是想多了。",
+    "缝线走得匀，边角也收得利落。",
 )
 PLAIN_COLLAR_LINES = (
     "{collar}把颈线修饰得很干净，整件利落不拖沓。",
@@ -296,20 +305,21 @@ def compose_title(rng: random.Random, profile: dict, material: str, hook_pool: l
     return title if len(title) <= TITLE_LIMIT else core[:TITLE_LIMIT]
 
 
-def detail_line(rng: random.Random, profile: dict, collar: str, has_collar: bool, detail: str) -> str:
+def detail_line(rng: random.Random, profile: dict, collar: str, has_collar: bool, detail: str,
+                avoid=()) -> str:
     points = [point for point in selling_points(profile.get("title") or "")
               if point not in STYLE_POINTS]      # 风格词不当「细节」写
     if points:
         point = points[0]
         if has_collar and rng.random() < 0.5:
-            return _pick(rng, POINT_COLLAR_LINES).format(collar=collar, point=point)
-        return _pick(rng, POINT_LINES).format(point=point)
+            return _avoid_pick(rng, POINT_COLLAR_LINES, avoid, collar=collar, point=point)
+        return _avoid_pick(rng, POINT_LINES, avoid, point=point)
     if detail not in GENERIC_DETAILS:
         bank = DETAIL_LINES if has_collar else DETAIL_LINES_NO_COLLAR
-        return _pick(rng, bank).format(collar=collar, detail=detail)
+        return _avoid_pick(rng, bank, avoid, collar=collar, detail=detail)
     if has_collar:
-        return _pick(rng, PLAIN_COLLAR_LINES).format(collar=collar)
-    return _pick(rng, PLAIN_DETAIL_LINES)
+        return _avoid_pick(rng, PLAIN_COLLAR_LINES, avoid, collar=collar)
+    return _avoid_pick(rng, PLAIN_DETAIL_LINES, avoid)
 
 
 DETAIL_LINES = (
@@ -336,6 +346,10 @@ FIT_LINES = (
     "{fit}，抬手弯腰都不受限，{effect}。",
     "{fit}的余量刚够，里面加一件也不挤，{effect}。",
     "一上身就是{fit}的轮廓，不堆料，{effect}。",
+    # 2026-12-19 补 3 句：一个商品 8 篇时版型句不够用
+    "{fit}，穿一天也不塌，{effect}。",
+    "身上是{fit}的余量，藏肉又不空荡，{effect}。",
+    "{fit}，坐下起身都不勒，{effect}。",
 )
 EFFECTS = ("显瘦一圈", "比例看着更挺", "侧面很利落", "下摆不鼓包", "腰线出来了",
            "视觉上瘦半码", "遮住小肚腩")
@@ -387,6 +401,30 @@ AUTUMN_HOOKS = ("秋冬自带松弛感", "秋日衣橱必备", "一眼心动的�
 def _pick(rng: random.Random, table: Iterable[str]) -> str:
     table = list(table)
     return table[rng.randrange(len(table))]
+
+
+def _template_used(template: str, avoid: Iterable[str]) -> bool:
+    """这句句式写出来的样子，在 avoid（已用过的整句）里出现过吗？
+
+    按句式里的静态片段判断（「{fit}，微胖也能穿，{effect}。」看「，微胖也能穿，」），
+    这样外面已经写过的句子不会被同款句式再写一遍。
+    """
+    fragments = [part for part in re.split(r"\{[^}]*\}", template) if len(part) >= 3]
+    if not fragments:
+        return False
+    return any(fragment in line for fragment in fragments for line in avoid)
+
+
+def _avoid_pick(rng: random.Random, bank: Iterable[str], avoid, **fields) -> str:
+    """从池子里挑一句还没被用过的（全都撞过了才随机挑），拼好字段再返回。
+
+    2026-12-19：只重写几篇时，别的篇（已发布）用过的句子要避开——原来只有
+    版型句和场景句走「避开」，面料句和细节句纯随机，8 篇同一个商品必然撞句。
+    """
+    avoid = {str(line) for line in (avoid or ()) if str(line).strip()}
+    bank = list(bank)
+    options = [line for line in bank if line.format(**fields) not in avoid] or bank
+    return _pick(rng, options).format(**fields)
 
 
 WARM_WORDS = ("羽绒", "鸭绒", "鹅绒", "棉服", "棉衣", "毛呢", "呢子", "加绒", "加厚", "保暖", "冬")
@@ -446,19 +484,27 @@ def _tags(profile: dict, scene: dict | None, offset: int = 0) -> list[str]:
     return out[:5]
 
 
-def write(profile: dict, scenes: Iterable[dict] = (), count: int = 3, seed: str = "") -> list[dict]:
+def write(profile: dict, scenes: Iterable[dict] = (), count: int = 3, seed: str = "",
+          avoid_lines: Iterable[str] = (), avoid_titles: Iterable[str] = ()) -> list[dict]:
     """生成 count 条 {title, body, topics} 文案变体（逐条换词，避免撞句）。
 
     同一次写入里，各篇尽量不再共用同一句（`used_lines`）：以前 4 篇共用 4 条池子，
     两篇会一字不差地撞「细节比路人款高级一档」那种句子，读起来像模板批量生成。
+    avoid_lines / avoid_titles（2026-12-19 加）：外面已经用过的句子和标题也避开——
+    只重写其中几篇时（rewrite_copy），别的篇是旧稿，不传进来就会撞。
     """
     count = max(1, int(count))
-    used_lines: set[str] = set()
+    used_lines: set[str] = {str(line) for line in (avoid_lines or ()) if str(line).strip()}
     used_templates: set[str] = set()
 
     def pick_line(bank, rng):
-        """从池子里挑一条还没用过的句式（都用过了再随机）。"""
-        options = [line for line in bank if line not in used_templates] or list(bank)
+        """从池子里挑一条还没用过的句式（都用过了再随机）。
+
+        外面已经写好的句子（avoid_lines，比如已发布的旧稿）用过同一个句式时也让开：
+        8 篇同一个商品，「一上身就是…的轮廓，不堆料…」这种句子撞了很显眼。
+        """
+        fresh = [line for line in bank if line not in used_templates]
+        options = [line for line in fresh if not _template_used(line, used_lines)] or fresh or list(bank)
         chosen = rng.choice(options)
         used_templates.add(chosen)
         return chosen
@@ -500,7 +546,7 @@ def write(profile: dict, scenes: Iterable[dict] = (), count: int = 3, seed: str 
     tag_profile = dict(profile, material_zh=material, season_zh=_season_of(profile),
                        points=selling_points(profile.get("title") or ""))
     short_hooks = list(SHORT_HOOKS_SUMMER if season == "春夏" else SHORT_HOOKS)
-    used_titles = set()
+    used_titles = {str(title) for title in (avoid_titles or ()) if str(title).strip()}
     title_base = rng.randrange(97)
     for index in range(count):
         hook = hooks[index % len(hooks)] if index < len(hooks) else rng.choice(hooks)
@@ -519,15 +565,15 @@ def write(profile: dict, scenes: Iterable[dict] = (), count: int = 3, seed: str 
         lines = []
         for _attempt in range(6):
             if is_bottom:
-                second = (_pick(rng, BOTTOM_PLAIN_LINES) if detail in GENERIC_DETAILS + ("走线",)
-                          else _pick(rng, detail_bank).format(collar=collar, detail=detail))
+                second = (_avoid_pick(rng, BOTTOM_PLAIN_LINES, used_lines) if detail in GENERIC_DETAILS + ("走线",)
+                          else _avoid_pick(rng, detail_bank, used_lines, collar=collar, detail=detail))
                 points = selling_points(profile.get("title") or "")
                 if points and rng.random() < 0.6:
-                    second = _pick(rng, POINT_LINES).format(point=points[0])
+                    second = _avoid_pick(rng, POINT_LINES, used_lines, point=points[0])
             else:
-                second = detail_line(rng, profile, collar, has_collar, detail)
+                second = detail_line(rng, profile, collar, has_collar, detail, used_lines)
             lines = [
-                material_line(rng, profile, material),
+                material_line(rng, profile, material, used_lines),
                 second,
                 pick_line(fit_bank, rng).format(fit=fit, effect=_pick_fresh(rng, effects, used_lines)),
                 pick_line(scene_bank, rng).format(lower=_pick(rng, pairings), style=style),

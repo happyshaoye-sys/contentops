@@ -2252,14 +2252,54 @@ def rewrite_copy(connection, run_id, product_id="", idx=None, only_issues=True):
                 skipped.append({"product_id": pid, "idx": post["idx"],
                                 "reason": "商品标题没采到，先去素材中心重新采集这个商品"})
             continue
-        item = connection.execute("SELECT scenes FROM buyershow_items WHERE run_id=? AND product_id=?",
-                                  (run_id, pid)).fetchone()
+        item = connection.execute(
+            "SELECT scenes, copies FROM buyershow_items WHERE run_id=? AND product_id=?",
+            (run_id, pid)).fetchone()
         try:
             scenes = json.loads(item["scenes"] or "[]") if item is not None else []
         except (TypeError, ValueError):
             scenes = []
+        # 别的篇是旧稿：把它们用过的标题和句子传进去，只重写坏的那几篇也不会撞句
+        keep_titles, keep_lines = [], []
+        for post in group:
+            try:
+                post_topics = json.loads(post.get("topics") or "[]")
+            except (TypeError, ValueError):
+                post_topics = []
+            if copy_guard.problems(title, post.get("title") or "", post.get("body") or "", post_topics):
+                continue
+            keep_titles.append(post.get("title") or "")
+            keep_lines.extend((post.get("body") or "").split("\n"))
         variants = copy_writer.write(scene_planner.profile_from_title(title), scenes,
-                                     max(3, len(group)), seed=f"{run_id}|{pid}|rewrite|{stamp}")
+                                     max(3, len(group)), seed=f"{run_id}|{pid}|rewrite|{stamp}",
+                                     avoid_lines=keep_lines, avoid_titles=keep_titles)
+        # 候选池里的坏文案也要换掉：重排本篇会按 copies[(idx-1)] 取稿，
+        # 只改 posts 不改 copies，一重排假发文案又回来了（1101705636250 就是这么来的）。
+        try:
+            pool = json.loads(item["copies"] or "[]") if item is not None else []
+        except (TypeError, ValueError):
+            pool = []
+        fixed_pool, pool_changed, spare = [], False, 0
+        for entry in pool:
+            topics = entry.get("topics") or []
+            if not copy_guard.problems(title, entry.get("title") or "", entry.get("body") or "", topics):
+                fixed_pool.append(entry)
+                continue
+            replacement = None
+            while spare < len(variants) * 2 and replacement is None:
+                candidate = variants[spare % len(variants)]
+                spare += 1
+                if not copy_guard.problems(title, candidate["title"], candidate["body"],
+                                           candidate["topics"]):
+                    replacement = dict(entry, title=candidate["title"], body=candidate["body"],
+                                       topics=candidate["topics"], source="local",
+                                       replaced=entry.get("title") or "")
+            pool_changed = True
+            fixed_pool.append(replacement or entry)
+        if pool_changed:
+            connection.execute(
+                "UPDATE buyershow_items SET copies=?, updated_at=? WHERE run_id=? AND product_id=?",
+                (json.dumps(fixed_pool, ensure_ascii=False), _now(), run_id, pid))
         for post in group:
             if post.get("publish") == "published" or post.get("soutui_status") == "published":
                 skipped.append({"product_id": pid, "idx": post["idx"], "reason": "已经发布过，不改"})

@@ -222,6 +222,22 @@ class CopyDedupeTest(CopyCase):
         self.assertIn("elapsed_ms", meta)
         self.assertTrue(meta["points"])
 
+    def test_upstream_copy_about_another_category_is_dropped(self):
+        """素材大师看图写话会把「微卷短发」的主图写成假发文案（1101705636250 实测），不能入库。"""
+        self.submit.return_value = self.upstream(
+            variant("法式微卷层次短发 减龄修颜利器",
+                    "慵懒又高级的微卷弧度，轻松修饰脸型线条。轻薄透气的自然刘海，佩戴服帖无痕。"),
+            variant("复古格纹羊毛外套", "格纹羊毛混纺，立领门襟干净。"))
+        run_id = self.start_run(count=2)
+        buyershow.tick(self.connection)
+        copies, meta = self.item(run_id)
+        self.assertEqual(len(copies), 2)
+        self.assertNotIn("微卷", copies[0]["title"])
+        self.assertEqual(copies[0]["title"], "复古格纹羊毛外套")
+        self.assertEqual(copies[0]["source"], "beicai")
+        self.assertEqual(copies[1]["source"], "local")
+        self.assertGreaterEqual(meta["dropped"]["guard"], 1)
+
 
 class ChannelCopyTest(CopyCase):
     def test_soutui_copy_has_no_topic_tags(self):
