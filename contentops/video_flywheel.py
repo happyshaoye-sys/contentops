@@ -26,7 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from . import copy_guard, const, db, flywheel, localfiles, videos
+from . import copy_guard, const, db, flywheel, localfiles, style_catalog, videos
 
 CHINA_TZ = timezone(timedelta(hours=8))
 DEFAULT_TIME = "23:00"
@@ -302,6 +302,17 @@ def _already_processed(connection, path):
     return row
 
 
+def sync_catalog(connection, shop, *, force=False):
+    """同步款号目录（聚水潭商品资料 + 生意参谋商品表）。失败不影响扫描，只记一条日志。"""
+    try:
+        return style_catalog.sync(connection, shop, force=force)
+    except (style_catalog.StyleCatalogError, OSError, ValueError) as error:
+        db.log(connection, shop, "local", "视频飞轮 · 同步款号目录", "警告",
+               detail=f"{type(error).__name__}：{error}"[:300])
+        return {"skipped": True, "error": str(error)[:200], "codes": 0, "products": 0,
+                "titles": 0, "new_mappings": 0, "sycm_day": "", "synced_at": ""}
+
+
 def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
     """只算不发：返回今天每个视频的判定（款号/商品 ID/GMV/是否补标题）。
 
@@ -310,6 +321,9 @@ def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
     settings = policy(connection, shop)
     lookback = int(lookback_days or settings["lookback_days"])
     folders = _clean_dirs(dirs) if dirs is not None else settings["dirs"]
+    # 款号映射（聚水潭商品资料）+ 商品标题（生意参谋）过期就同步一次：视频里一半款号
+    # 原来匹配不到商品，靠这份目录补上（12 小时一次，文件没变就跳过，读 18MB CSV 也不贵）。
+    catalog = sync_catalog(connection, shop)
     mapping = style_map(connection)
     totals, window = gmv_window(connection, shop, day, GMV_DAYS)
     files, problems = scan_files(folders, day, lookback)
@@ -362,15 +376,27 @@ def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
         "no_title": sum(1 for item in items if item["action"] == "publish" and not item["has_title"]),
         "gmv_window": window,
         "newest": newest,
+        "catalog": catalog,
         "files": items,
     }
     return summary
 
 
 def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, rescan=False,
-        automatic=False):
-    """扫一遍并把匹配到的视频登记进视频仓库，然后排队发光合（dry_run=只填不发）。"""
+        automatic=False, paths=None):
+    """扫一遍并把匹配到的视频登记进视频仓库，然后排队发光合（dry_run=只填不发）。
+
+    paths：只发这几个文件（页面勾选后传进来）。不给就是能发的全发。
+    """
     summary = plan(connection, shop, day, lookback_days=lookback_days, dirs=dirs, rescan=rescan)
+    wanted = {str(item) for item in (paths or []) if str(item or "").strip()}
+    if wanted:
+        for item in summary["files"]:
+            if item["action"] == "publish" and item["path"] not in wanted:
+                item["action"] = "skip"
+                item["reason"] = "没勾选，本次不发"
+        summary["matched"] = sum(1 for item in summary["files"] if item["action"] == "publish")
+        summary["skipped"] = sum(1 for item in summary["files"] if item["action"] != "publish")
     queued, failed = [], []
     for item in summary["files"]:
         if item["action"] != "publish":
@@ -482,6 +508,13 @@ def tick():
         ensure_tables(connection)
         shops = [row["shop_id"] for row in connection.execute(
             "SELECT shop_id FROM video_flywheel_policy WHERE auto=1")]
+        # 款号目录（聚水潭商品资料 + 生意参谋商品表）每天也跟着刷一次：运营改了款号/上了新品
+        # 不用手动点，12 小时一次，文件没变直接跳过。
+        for shop in [row["shop_id"] for row in connection.execute("SELECT shop_id FROM shops")]:
+            try:
+                sync_catalog(connection, shop)   # 失败会在 sync_catalog 里记日志，不影响跑批
+            except Exception:  # noqa: BLE001
+                pass
     for shop in shops:
         try:
             with db.connect() as connection:
@@ -517,6 +550,7 @@ def status(connection, shop):
         "shop": shop, "day": day, "policy": settings,
         "next_run_at": settings["at_time"],
         "latest_gmv_day": latest_gmv or "",
+        "catalog": style_catalog.status(connection, shop),
         "ran_today": run_row is not None,
         "run": dict(run_row) if run_row is not None else None,
         "recent": files,

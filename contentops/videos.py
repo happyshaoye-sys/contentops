@@ -321,7 +321,14 @@ def _product_title(connection, product_id, shop_id=""):
     row = connection.execute(
         "SELECT title FROM tasks WHERE product_id=? AND COALESCE(title,'')<>''"
         " ORDER BY updated_at DESC LIMIT 1", (str(product_id),)).fetchone()
-    return str(row["title"] or "") if row is not None else ""
+    if row is not None and str(row["title"] or "").strip():
+        return str(row["title"] or "")
+    # 2026-12-19：素材库没采过的商品，用款号目录（聚水潭/生意参谋）同步来的标题兜底
+    try:
+        from . import style_catalog
+        return style_catalog.title_of(connection, product_id)
+    except Exception:  # noqa: BLE001 - 兜底失败就当没有标题
+        return ""
 
 
 def _auto_copy(connection, product_id, shop_id, index=0):

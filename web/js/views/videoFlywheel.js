@@ -2,7 +2,21 @@
 import { api } from "../api.js";
 import { chip, confirmAction, esc, field, fmt, notice, table, toast } from "../ui.js";
 
-let cached = null;   // { status, plan }
+let cached = null;   // { status, plan, picked: Set }
+
+function catalogLine(state) {
+  const catalog = state.catalog || {};
+  const synced = String(catalog.synced_at || "").slice(5, 16).replace("T", " ");
+  const pieces = [
+    `款号映射 ${fmt.n(catalog.mappings || 0)} 条 / ${fmt.n(catalog.codes || 0)} 个款号`,
+    `商品标题 ${fmt.n(catalog.titles || 0)} 条`,
+    `生意参谋 ${esc(catalog.sycm_day || "没读到")}`,
+    synced ? `上次同步 ${esc(synced)}` : "还没同步过",
+  ];
+  const warn = (!catalog.jst_ok ? "聚水潭商品资料读不到；" : "")
+    + (!catalog.sycm_ok ? "生意参谋商品表读不到；" : "");
+  return `<small class="hint">${pieces.join(" · ")}${warn ? `　⚠️ ${esc(warn)}` : ""}</small>`;
+}
 
 const RESULT_CHIP = {
   queued: ["pass", "已发光合"], checked: ["plain", "只填不发"], publish: ["pass", "待发"],
@@ -67,6 +81,8 @@ function settingsMarkup(state) {
           <button class="btn" type="button" data-act="vf-plan">预览（只扫不发）</button>
           <button class="btn btn-sm" type="button" data-act="vf-plan7"
             title="按最近 7 天扫一遍（会跟着把上面的回溯天数改成 7）">看最近 7 天</button>
+          <button class="btn btn-sm" type="button" data-act="vf-catalog"
+            title="从聚水潭商品资料 + 生意参谋商品表重读款号↔商品ID 和商品标题">刷新款号映射</button>
           <button class="btn" type="button" data-act="vf-save">保存设置</button>
           <button class="btn btn-primary" type="button" data-act="vf-run">立即跑一次</button>
           <button class="btn" type="button" data-act="vf-policy">${policy.auto ? "暂停自动" : "开启自动"}</button>
@@ -75,7 +91,8 @@ function settingsMarkup(state) {
           </button>
         </div>
         <small class="hint">预览只算不发，能看到每个视频认出的款号、匹配到的商品 ID、近 7 日 GMV 和跳过原因。
-          「立即跑一次」会真的登记进视频仓库并排队发光合（除非开了「只填不发」）。</small>
+          预览里可以勾选要发的条目，「发布勾选」只发勾中的那几条。</small>
+        ${catalogLine(state)}
       </div>
     </div>`;
 }
@@ -102,7 +119,16 @@ function planMarkup(plan) {
           "没发出去的：" + (plan.failed || []).slice(0, 5).map(
             (row) => `${esc(String(row.path || "").split(/[\\/]/).pop())} → ${esc(row.reason)}`).join("；"),
           "warn") : ""}
+        ${publishable(plan).length ? `<div class="toolbar">
+          <button class="btn btn-sm" type="button" data-act="vf-pick-all">全选可发（${fmt.n(publishable(plan).length)}）</button>
+          <button class="btn btn-sm" type="button" data-act="vf-pick-none">清空勾选</button>
+          <button class="btn btn-primary btn-sm" type="button" data-act="vf-run-picked">发布勾选</button>
+          <span class="hint" data-vf-picked>已勾选 ${fmt.n(pickedOf(plan).length)} 条</span>
+        </div>` : ""}
         ${table([
+          { label: "选", render: (row) => (row.action === "publish"
+            ? `<input type="checkbox" data-vf-pick value="${esc(row.path)}"${(cached.picked || new Set()).has(row.path) ? " checked" : ""}>`
+            : "") },
           { label: "时间", key: "mtime_text" },
           { label: "文件名", render: (row) => `<span class="truncate" title="${esc(row.path)}">${esc(row.name)}</span>` },
           { label: "款号", render: (row) => esc(row.style_code || "—") },
@@ -113,6 +139,15 @@ function planMarkup(plan) {
         ], plan.files, { empty: "这段时间里没有视频文件" })}
       </div>
     </div>`;
+}
+
+function publishable(plan) {
+  return (plan?.files || []).filter((row) => row.action === "publish");
+}
+
+function pickedOf(plan) {
+  const picked = cached?.picked || new Set();
+  return publishable(plan).filter((row) => picked.has(row.path)).map((row) => row.path);
 }
 
 function recentMarkup(state) {
@@ -146,7 +181,7 @@ export async function render(root, ctx) {
     return;
   }
   const url = "/api/video-flywheel?shop=" + encodeURIComponent(shop);
-  cached = { status: await api.get(url), plan: null };
+  cached = { status: await api.get(url), plan: null, picked: new Set() };
   if (ctx.state.route !== "video-flywheel" || ctx.state.shop !== shop) return;
   if (cached.status?.error) {
     root.innerHTML = notice(esc(cached.status.error), "warn");
@@ -171,6 +206,13 @@ export async function render(root, ctx) {
   const refresh = async () => {
     cached.status = await api.get(url);
     paint();
+  };
+  const syncPicked = () => {
+    if (!cached) return;
+    const boxes = [...root.querySelectorAll("[data-vf-pick]")];
+    cached.picked = new Set(boxes.filter((box) => box.checked).map((box) => box.value));
+    const label = root.querySelector("[data-vf-picked]");
+    if (label) label.textContent = `已勾选 ${fmt.n(cached.picked.size)} 条`;
   };
 
   // 事件绑在最外层（重画不会丢监听）：用 root 委托，切换菜单后 root 会被换掉
@@ -201,19 +243,40 @@ export async function render(root, ctx) {
           cached.plan = await api.post("/api/video-flywheel/plan", {
             shop, lookback_days: readLookback(), dirs: readDirs(),
           });
+          cached.picked = new Set();
           paint();
           toast(`扫到 ${fmt.n(cached.plan.scanned)} 个视频，能发 ${fmt.n(cached.plan.matched)} 条`, "ok");
-        } else if (action === "vf-run") {
+        } else if (action === "vf-catalog") {
+          const result = await api.post("/api/video-flywheel/catalog", { shop });
+          const catalog = result.catalog || {};
+          toast(`款号映射 ${fmt.n(catalog.codes || 0)} 个款号 / 新增 ${fmt.n(catalog.new_mappings || 0)} 条`
+            + `${catalog.sycm_day ? ` · 生意参谋 ${catalog.sycm_day}` : ""}`, "ok");
+          await refresh();
+        } else if (action === "vf-pick-all") {
+          for (const box of root.querySelectorAll("[data-vf-pick]")) box.checked = true;
+          syncPicked();
+        } else if (action === "vf-pick-none") {
+          for (const box of root.querySelectorAll("[data-vf-pick]")) box.checked = false;
+          syncPicked();
+        } else if (action === "vf-run" || action === "vf-run-picked") {
+          const picked = action === "vf-run-picked" ? pickedOf(cached.plan) : [];
+          if (action === "vf-run-picked" && !picked.length) {
+            toast("先在预览表里勾选要发的视频", "warn");
+            return;
+          }
           const dry = Boolean(cached.status?.policy?.dry_run);
+          const scope = picked.length ? `勾选的 ${fmt.n(picked.length)} 条` : "能匹配到的全部";
           const accepted = await confirmAction(
-            dry ? "现在扫一遍：匹配到的视频会登记进视频仓库并排队（只填不发，不真提交）。"
-                : "现在扫一遍：匹配到的视频会登记进视频仓库并**真发到光合**。要继续吗？",
+            dry ? `把${scope}登记进视频仓库并排队（只填不发，不真提交）。`
+                : `把${scope}登记进视频仓库并**真发到光合**。要继续吗？`,
             { okText: dry ? "只填不发" : "发光合" });
           if (!accepted || ctx.state.route !== "video-flywheel") return;
           const result = await api.post("/api/video-flywheel/run", {
             shop, dry_run: dry, lookback_days: readLookback(), dirs: readDirs(), rescan: true,
+            ...(picked.length ? { paths: picked } : {}),
           });
           cached.plan = { ...result, ran: true };
+          cached.picked = new Set();
           toast(`已排队 ${fmt.n((result.queued || []).length)} 条，跳过 ${fmt.n(result.skipped)}，`
             + `失败 ${fmt.n((result.failed || []).length)}`, "ok");
           await refresh();
@@ -235,6 +298,9 @@ export async function render(root, ctx) {
       } catch (error) {
         toast(error.message || "操作失败", "err");
       }
+    });
+    root.addEventListener("change", (event) => {
+      if (event.target.matches?.("[data-vf-pick]")) syncPicked();
     });
   }
 }

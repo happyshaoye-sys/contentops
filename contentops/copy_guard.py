@@ -260,7 +260,11 @@ MISS_TTL = 120
 
 
 def product_title(product_id: str, shop_id: str = "", connection=None, fresh: bool = False) -> str:
-    """商品标题：素材库采集的标题 → 生产任务里的标题。都不像商品名就返回空串。"""
+    """商品标题：素材库采集的标题 → 生产任务里的标题 → 聚水潭/生意参谋的标题。
+
+    最后那一档是 2026-12-19 加的：视频飞轮里有一批商品没在素材库采过，
+    以前一律「没标题 → 文案校验拦下」；现在从款号目录同步来的 product_titles 兜底。
+    """
     key = (str(product_id or ""), str(shop_id or ""))
     if key in _TITLE_CACHE:
         return _TITLE_CACHE[key]
@@ -280,6 +284,12 @@ def product_title(product_id: str, shop_id: str = "", connection=None, fresh: bo
                 title = usable_title(row["title"])
                 if title:
                     break
+        except Exception:  # noqa: BLE001
+            title = ""
+    if not title and connection is not None:
+        try:
+            from . import style_catalog
+            title = usable_title(style_catalog.title_of(connection, key[0]))
         except Exception:  # noqa: BLE001
             title = ""
     if title:

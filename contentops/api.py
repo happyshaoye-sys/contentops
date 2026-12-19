@@ -1396,11 +1396,13 @@ def video_flywheel_plan():
 def video_flywheel_run():
     """手动跑一次：登记进视频仓库并排队发光合（dry_run=true 时只填不发）。
 
-    body: {shop?, day?, dry_run?, lookback_days?, dirs?}
+    body: {shop?, day?, dry_run?, lookback_days?, dirs?, paths?}
+    paths 只发这几个文件（页面勾选后传），不传就是能发的全发。
     """
     payload = json_payload()
     shop = payload.get("shop") or const.DEFAULT_SHOP
     dry_run = payload.get("dry_run")
+    paths = payload.get("paths")
     with db.connect() as connection:
         try:
             flywheel.validate_shop(connection, shop)
@@ -1411,11 +1413,30 @@ def video_flywheel_run():
                 connection, shop, day, dry_run=bool(dry_run),
                 lookback_days=payload.get("lookback_days"),
                 dirs=payload.get("dirs"),
-                rescan=bool(payload.get("rescan")))
+                rescan=bool(payload.get("rescan")),
+                paths=paths if isinstance(paths, list) else None)
         except ValueError as error:
             return jsonify(error=str(error)), 400
     engine.wake()
     return jsonify(ok=True, **result)
+
+
+@bp.post("/api/video-flywheel/catalog")
+def video_flywheel_catalog():
+    """把款号目录（聚水潭商品资料 + 生意参谋商品表）同步一次。
+
+    body: {shop?}
+    """
+    payload = json_payload()
+    shop = payload.get("shop") or const.DEFAULT_SHOP
+    with db.connect() as connection:
+        try:
+            flywheel.validate_shop(connection, shop)
+            result = video_flywheel.sync_catalog(connection, shop, force=True)
+            catalog = video_flywheel.status(connection, shop)["catalog"]
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    return jsonify(ok=True, catalog=result, status=catalog)
 
 
 @bp.post("/api/buyershow/start")
