@@ -151,6 +151,11 @@ def main() -> int:
         ("web/js/app.js", 'code: "video-flywheel"', "视频飞轮：一级菜单（生产下）"),
         ("web/js/views/videoFlywheel.js", "data-video-flywheel", "视频飞轮：独立页面"),
         ("web/js/views/videoFlywheel.js", "vf-run", "视频飞轮：「立即跑一次」按钮"),
+        ("web/js/views/videoFlywheel.js", "guard(root", "视频飞轮：交互走 ui.guard（点完按钮会还原）"),
+        ("web/js/views/videoFlywheel.js", "vf-run-picked", "视频飞轮：「发布勾选」按钮"),
+        ("contentops/style_catalog.py", "def read_jst", "款号目录：读聚水潭商品资料"),
+        ("contentops/style_catalog.py", "def read_sycm", "款号目录：读生意参谋商品表"),
+        ("contentops/video_flywheel.py", "paths=None", "视频飞轮：只发勾选的文件"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

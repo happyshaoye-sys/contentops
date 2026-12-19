@@ -1,6 +1,9 @@
 // 视频飞轮（一级菜单）：每天到点扫视频目录 → 款号匹配商品 ID（一对多取近 7 日 GMV 最高）→ 自动发光合。
+// 交互一律走 ui.js 的 guard()：它管「一个 #view 只挂一个 listener + 用最新 handler」，
+// 并且每次点完都会把按钮 disabled 还原（自己写 addEventListener 时忘了还原，
+// 按钮点一下之后就永远是灰的，再点「没反应」——2026-12-19 真实踩过）。
 import { api } from "../api.js";
-import { chip, confirmAction, esc, field, fmt, notice, table, toast } from "../ui.js";
+import { chip, confirmAction, esc, field, fmt, guard, notice, table, toast } from "../ui.js";
 
 let cached = null;   // { status, plan, picked: Set }
 
@@ -217,109 +220,106 @@ export async function render(root, ctx) {
     if (label) label.textContent = `已勾选 ${fmt.n(cached.picked.size)} 条`;
   };
 
-  // 事件绑在最外层（重画不会丢监听）：用 root 委托，切换菜单后 root 会被换掉
-  if (!root.dataset.vfBound) {
-    root.dataset.vfBound = "1";
-    root.addEventListener("click", async (event) => {
-      const control = event.target.closest("[data-act]");
-      if (!control || control.disabled || !cached) return;
-      const action = control.dataset.act;
-      if (!String(action || "").startsWith("vf-")) return;
-      control.disabled = true;
-      try {
-        if (action === "vf-refresh") {
-          await refresh();
-        } else if (action === "vf-save") {
-          await api.post("/api/video-flywheel/policy", {
-            shop, dirs: readDirs(), lookback_days: readLookback(),
-            at_time: section().querySelector("[data-vf-time]").value.trim() || "23:00",
-          });
-          toast("视频飞轮设置已保存", "ok");
-          await refresh();
-        } else if (action === "vf-plan" || action === "vf-plan7") {
-          // 「看最近 7 天」= 把回溯天数顺手改成 7 再预览（页面上那个输入框也跟着变）
-          if (action === "vf-plan7") {
-            const box = section().querySelector("[data-vf-lookback]");
-            if (box) box.value = "7";
-          }
-          cached.plan = await api.post("/api/video-flywheel/plan", {
-            shop, lookback_days: readLookback(), dirs: readDirs(),
-          });
-          cached.picked = new Set();
-          paint();
-          if (cached.plan.scanned === 0) {
-            const newest = cached.plan.newest || {};
-            toast(`这 ${fmt.n(cached.plan.lookback_days)} 天里没有扫到视频`
-              + (newest.name ? `（最新一条是 ${newest.mtime_text} 的「${newest.name}」，`
-                + `回溯天数调到 ${fmt.n(newest.days_back)} 以上才扫得到）` : "")
-              + "。点「看最近 7 天」可以直接按 7 天再扫一次。", "warn");
-          } else {
-            toast(`扫到 ${fmt.n(cached.plan.scanned)} 个视频，能发 ${fmt.n(cached.plan.matched)} 条`, "ok");
-          }
-        } else if (action === "vf-catalog") {
-          const result = await api.post("/api/video-flywheel/catalog", { shop });
-          const catalog = result.catalog || {};
-          toast(`款号映射 ${fmt.n(catalog.codes || 0)} 个款号 / 新增 ${fmt.n(catalog.new_mappings || 0)} 条`
-            + `${catalog.sycm_day ? ` · 生意参谋 ${catalog.sycm_day}` : ""}`, "ok");
-          await refresh();
-        } else if (action === "vf-pick-all") {
-          for (const box of root.querySelectorAll("[data-vf-pick]")) box.checked = true;
-          syncPicked();
-        } else if (action === "vf-pick-none") {
-          for (const box of root.querySelectorAll("[data-vf-pick]")) box.checked = false;
-          syncPicked();
-        } else if (action === "vf-run" || action === "vf-run-picked") {
-          const picked = action === "vf-run-picked" ? pickedOf(cached.plan) : [];
-          if (action === "vf-run-picked" && !picked.length) {
-            toast("先在预览表里勾选要发的视频", "warn");
-            return;
-          }
-          const dry = Boolean(cached.status?.policy?.dry_run);
-          const scope = picked.length ? `勾选的 ${fmt.n(picked.length)} 条` : "能匹配到的全部";
-          const accepted = await confirmAction(
-            dry ? `把${scope}登记进视频仓库并排队（只填不发，不真提交）。`
-                : `把${scope}登记进视频仓库并**真发到光合**。要继续吗？`,
-            { okText: dry ? "只填不发" : "发光合" });
-          if (!accepted || ctx.state.route !== "video-flywheel") return;
-          const result = await api.post("/api/video-flywheel/run", {
-            shop, dry_run: dry, lookback_days: readLookback(), dirs: readDirs(), rescan: true,
-            ...(picked.length ? { paths: picked } : {}),
-          });
-          cached.plan = { ...result, ran: true };
-          cached.picked = new Set();
-          if (result.scanned === 0) {
-            // 扫到 0 个时别只说「已排队 0 条」：说清楚是回溯天数窗口内没有新片，并给出下一步
-            const newest = result.newest || {};
-            toast(`这 ${fmt.n(result.lookback_days)} 天里没有扫到视频`
-              + (newest.name ? `（目录里最新一条是 ${newest.mtime_text} 的「${newest.name}」`
-                + `，把「回溯天数」调到 ${fmt.n(newest.days_back)} 以上才扫得到）` : "")
-              + "。要看以前的成片，把回溯天数调大再点「预览」。", "warn");
-          } else {
-            toast(`已排队 ${fmt.n((result.queued || []).length)} 条，跳过 ${fmt.n(result.skipped)}，`
-              + `失败 ${fmt.n((result.failed || []).length)}`, "ok");
-          }
-          await refresh();
-        } else if (action === "vf-policy") {
-          const auto = !cached.status?.policy?.auto;
-          if (auto) {
-            const accepted = await confirmAction(
-              "开启后，中台每天到点自动扫这些文件夹，匹配到的视频会直接发到光合。", { okText: "开启自动" });
-            if (!accepted || ctx.state.route !== "video-flywheel") return;
-          }
-          await api.post("/api/video-flywheel/policy", { shop, auto });
-          await refresh();
-        } else if (action === "vf-dry") {
-          const dry_run = !cached.status?.policy?.dry_run;
-          await api.post("/api/video-flywheel/policy", { shop, dry_run });
-          toast(dry_run ? "已切到「只填不发」" : "已切到「真发光合」", "ok");
-          await refresh();
-        }
-      } catch (error) {
-        toast(error.message || "操作失败", "err");
-      }
-    });
+  // 点「发布勾选」→ 发布表里勾中的那几条；没有勾就先提示（以前这里会把按钮留在 disabled，
+  // 再点就没反应了，所以统一交给 guard()：它一定会在 finally 里把按钮还原）。
+  if (!root.dataset.vfChangeBound) {
+    root.dataset.vfChangeBound = "1";
     root.addEventListener("change", (event) => {
       if (event.target.matches?.("[data-vf-pick]")) syncPicked();
     });
   }
+  guard(root, async (action) => {
+    if (!String(action || "").startsWith("vf-") || !cached) return;
+    try {
+      if (action === "vf-refresh") {
+        await refresh();
+      } else if (action === "vf-save") {
+        await api.post("/api/video-flywheel/policy", {
+          shop, dirs: readDirs(), lookback_days: readLookback(),
+          at_time: section().querySelector("[data-vf-time]").value.trim() || "23:00",
+        });
+        toast("视频飞轮设置已保存", "ok");
+        await refresh();
+      } else if (action === "vf-plan" || action === "vf-plan7") {
+        // 「看最近 7 天」= 把回溯天数顺手改成 7 再预览（页面上那个输入框也跟着变）
+        if (action === "vf-plan7") {
+          const box = section().querySelector("[data-vf-lookback]");
+          if (box) box.value = "7";
+        }
+        cached.plan = await api.post("/api/video-flywheel/plan", {
+          shop, lookback_days: readLookback(), dirs: readDirs(),
+        });
+        cached.picked = new Set();
+        paint();
+        if (cached.plan.scanned === 0) {
+          const newest = cached.plan.newest || {};
+          toast(`这 ${fmt.n(cached.plan.lookback_days)} 天里没有扫到视频`
+            + (newest.name ? `（最新一条是 ${newest.mtime_text} 的「${newest.name}」，`
+              + `回溯天数调到 ${fmt.n(newest.days_back)} 以上才扫得到）` : "")
+            + "。点「看最近 7 天」可以直接按 7 天再扫一次。", "warn");
+        } else {
+          toast(`扫到 ${fmt.n(cached.plan.scanned)} 个视频，能发 ${fmt.n(cached.plan.matched)} 条`, "ok");
+        }
+      } else if (action === "vf-catalog") {
+        const result = await api.post("/api/video-flywheel/catalog", { shop });
+        const catalog = result.catalog || {};
+        toast(`款号映射 ${fmt.n(catalog.codes || 0)} 个款号 / 新增 ${fmt.n(catalog.new_mappings || 0)} 条`
+          + `${catalog.sycm_day ? ` · 生意参谋 ${catalog.sycm_day}` : ""}`, "ok");
+        await refresh();
+      } else if (action === "vf-pick-all") {
+        for (const box of root.querySelectorAll("[data-vf-pick]")) box.checked = true;
+        syncPicked();
+      } else if (action === "vf-pick-none") {
+        for (const box of root.querySelectorAll("[data-vf-pick]")) box.checked = false;
+        syncPicked();
+      } else if (action === "vf-run" || action === "vf-run-picked") {
+        const picked = action === "vf-run-picked" ? pickedOf(cached.plan) : [];
+        if (action === "vf-run-picked" && !picked.length) {
+          toast("先在预览表里勾选要发的视频", "warn");
+          return;
+        }
+        const dry = Boolean(cached.status?.policy?.dry_run);
+        const scope = picked.length ? `勾选的 ${fmt.n(picked.length)} 条` : "能匹配到的全部";
+        const accepted = await confirmAction(
+          dry ? `把${scope}登记进视频仓库并排队（只填不发，不真提交）。`
+              : `把${scope}登记进视频仓库，并真的发到光合（每条会排一个光合发布任务）。要继续吗？`,
+          { okText: dry ? "只填不发" : "发光合" });
+        if (!accepted || ctx.state.route !== "video-flywheel") return;
+        const result = await api.post("/api/video-flywheel/run", {
+          shop, dry_run: dry, lookback_days: readLookback(), dirs: readDirs(), rescan: true,
+          ...(picked.length ? { paths: picked } : {}),
+        });
+        cached.plan = { ...result, ran: true };
+        cached.picked = new Set();
+        if (result.scanned === 0) {
+          // 扫到 0 个时别只说「已排队 0 条」：说清楚是回溯天数窗口内没有新片，并给出下一步
+          const newest = result.newest || {};
+          toast(`这 ${fmt.n(result.lookback_days)} 天里没有扫到视频`
+            + (newest.name ? `（目录里最新一条是 ${newest.mtime_text} 的「${newest.name}」`
+              + `，把「回溯天数」调到 ${fmt.n(newest.days_back)} 以上才扫得到）` : "")
+            + "。要看以前的成片，把回溯天数调大再点「预览」。", "warn");
+        } else {
+          toast(`已排队 ${fmt.n((result.queued || []).length)} 条，跳过 ${fmt.n(result.skipped)}，`
+            + `失败 ${fmt.n((result.failed || []).length)}`, "ok");
+        }
+        await refresh();
+      } else if (action === "vf-policy") {
+        const auto = !cached.status?.policy?.auto;
+        if (auto) {
+          const accepted = await confirmAction(
+            "开启后，中台每天到点自动扫这些文件夹，匹配到的视频会直接发到光合。", { okText: "开启自动" });
+          if (!accepted || ctx.state.route !== "video-flywheel") return;
+        }
+        await api.post("/api/video-flywheel/policy", { shop, auto });
+        await refresh();
+      } else if (action === "vf-dry") {
+        const dry_run = !cached.status?.policy?.dry_run;
+        await api.post("/api/video-flywheel/policy", { shop, dry_run });
+        toast(dry_run ? "已切到「只填不发」" : "已切到「真发光合」", "ok");
+        await refresh();
+      }
+    } catch (error) {
+      toast(error.message || "操作失败", "err");
+    }
+  });
 }
