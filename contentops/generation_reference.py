@@ -15,7 +15,7 @@ class Candidate:
     banner: bool
     model: bool
     center_detail: float
-    crop_top: float = 0.0          # 模特图底部促销条被裁掉的比例（0 = 没裁）
+    crop_top: float = 0.0          # 模特图**保留比例**（上方 X%，去掉底部促销条；0 = 没裁）
     people: int = 1               # 画面里几个模特（搭配图/合影 > 1，不能当正片参考）
 
 
@@ -208,7 +208,7 @@ def _portrait(path, stamp):
 
     底部带促销条（双12狂欢节 279.9……）的模特图：**先裁掉促销条再用**（脸和上半身都在上面），
     否则即梦会照着参考图把促销条一起画出来（1085102977848 实测）。
-    crop_top 记录裁掉的比例（0 = 没裁）。
+    crop_top 记录**保留比例**（= 促销条上沿 / 画面高，约 0.85；0 = 没裁）。
     """
     try:
         with Image.open(path) as source:
@@ -315,14 +315,19 @@ def _describe(entry, role, reason):
 
 
 def _cropped_portrait(path, crop_top):
-    """把底部促销条裁掉存成可上传的参考图；返回新路径（裁不出来就返回 None）。"""
+    """把底部促销条裁掉存成可上传的参考图；返回新路径（裁不出来就返回 None）。
+
+    2026-12-19 修：crop_top 是**保留比例**（`_portrait` 里 = 促销条上沿 / 画面高，约 0.85），
+    这里原来算成 `height * (1 - crop_top)`（只留上方 15% = 一条头发丝的横条），传去即梦的
+    参考图就只剩头顶 → 1101705636250 整批 8 篇出的图完全不对（浅蓝棒球领棉服画成棕色面包羽绒服）。
+    """
     if crop_top <= 0:
         return None
     try:
         with Image.open(path) as source:
             image = ImageOps.exif_transpose(source).convert("RGB")
             width, height = image.size
-            box = (0, 0, width, max(1, int(height * (1 - crop_top))))
+            box = (0, 0, width, max(1, int(height * crop_top)))
             cropped = image.crop(box)
             folder = Path(__file__).resolve().parents[1] / "data" / "tmp" / "refcrop"
             folder.mkdir(parents=True, exist_ok=True)

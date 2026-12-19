@@ -90,6 +90,14 @@ class PortraitFallbackTest(TempCase):
         self.assertIn("已裁掉", pair["b"]["reason"])
         with Image.open(pair["b"]["path"]) as cropped:
             self.assertLess(cropped.height, 500)          # 裁掉底部 14% 的条幅
+            # 2026-12-19 修：crop_top 是保留比例，裁完必须留下大半张图（原来算成 1-crop_top，
+            # 只剩顶部 15% 的横条 → 1101705636250 整批出图完全不对）
+            self.assertGreater(cropped.height, 400)
+            self.assertGreater(cropped.width, 380)
+            bottom = [cropped.getpixel((x, cropped.height - 1)) for x in range(0, cropped.width, 8)]
+            red = [pixel for pixel in bottom
+                   if pixel[0] > 90 and pixel[0] - pixel[2] > 60 and pixel[1] < 60]
+            self.assertLess(len(red) / len(bottom), 0.5, "裁完底部不该还是促销条")
 
 
 class ChoosePairTest(TempCase):
