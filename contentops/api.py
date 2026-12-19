@@ -1161,9 +1161,9 @@ def _flywheel_upload(payload, key):
         raise ValueError(f"{name} 上传内容解码失败") from error
 
 
-def _flywheel_gmv(payload, connection, shop, day, scope):
+def _flywheel_gmv(payload, connection, shop, day, scope, *, daily=False):
     """GMV：优先用上传的文件（CSV/xlsx），其次读当天落地文件。"""
-    days = flywheel.gmv_options(connection)["days"]
+    days = 1 if daily else flywheel.gmv_options(connection)["days"]
     upload = _flywheel_upload(payload, "gmv_file")
     if upload:
         return flywheel_inputs.read_gmv_bytes(upload[0], upload[1], day=day, days=days, shop=shop, **scope)
@@ -1173,14 +1173,18 @@ def _flywheel_gmv(payload, connection, shop, day, scope):
     gmv_path, _ = flywheel_inputs.daily_paths(db.DATA / "flywheel", shop, day)
     if not gmv_path.exists():
         # 窗口里已经存过 GMV（上传过一次就会落库）：不用每次都重传
-        totals, _ = flywheel.window_totals(connection, shop, day)
-        if totals:
+        if daily:
+            available = connection.execute("SELECT 1 FROM flywheel_gmv WHERE shop_id=? AND day=? LIMIT 1",
+                                           (shop, day)).fetchone()
+        else:
+            available, _ = flywheel.window_totals(connection, shop, day)
+        if available:
             return []
         raise ValueError("需要 GMV 文件：选一个 CSV 或 .xlsx 上传，或放到 data/flywheel/<店铺>/<日期>/ 下")
     return flywheel_inputs.read_gmv_file(gmv_path, day=day, days=days, shop=shop, **scope)
 
 
-def _flywheel_slots(payload, connection, shop, day, scope):
+def _flywheel_slots(payload, shop, day, scope, category_text=None):
     """坑位快照：优先用上传的文件（CSV/xlsx），其次读当天目录的 slots.csv。"""
     upload = _flywheel_upload(payload, "slots_file")
     if upload:
@@ -1188,10 +1192,57 @@ def _flywheel_slots(payload, connection, shop, day, scope):
     text = payload.get("slots_csv")
     if isinstance(text, str) and text.strip():
         return flywheel_inputs.read_slots(text, day=day, shop=shop, **scope)
+    category_slots = {}
+    if category_text is not None and flywheel_inputs.read_categories(category_text):
+        category_slots = flywheel_inputs.read_slots(category_text, day=day, shop=shop, allow_same_slots=True, **scope)
     _, slot_path = flywheel_inputs.daily_paths(db.DATA / "flywheel", shop, day)
     if not slot_path.exists():
+        if category_text is not None:
+            return category_slots
         raise ValueError("还没有坑位快照：点「拉坑位快照」让扩展读，或上传 slots.csv")
-    return flywheel_inputs.read_slots_file(slot_path, day=day, shop=shop, **scope)
+    return {**category_slots, **flywheel_inputs.read_slots_file(slot_path, day=day, shop=shop, **scope)}
+
+
+def _flywheel_category_text(payload, shop, day):
+    upload = _flywheel_upload(payload, "categories_file")
+    if upload:
+        data, name = upload
+        return flywheel_inputs._decoded(data, name)
+    path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, day)
+    if path.exists():
+        return path.read_text(encoding="utf-8-sig")
+    if payload.get("gmv_day") is not None:
+        raise ValueError("请先拉取素材中心分类，或上传商品分类 CSV")
+    return None
+
+
+@bp.post("/api/flywheel/categories")
+def flywheel_categories():
+    payload = json_payload()
+    shop = payload.get("shop")
+    with db.connect() as connection:
+        try:
+            scope = flywheel.validate_shop(connection, shop)
+            day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
+            if day != flywheel.business_day():
+                raise ValueError("素材中心只能读取当前分类快照")
+            rpa_id = engine.enqueue_flywheel_categories(connection, shop, day, **scope, automatic=False)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    engine.wake()
+    return jsonify(ok=True, rpa_id=rpa_id, message="已排队读取素材中心的四类商品")
+
+
+@bp.get("/api/flywheel/categories/<rpa_id>")
+def flywheel_categories_result(rpa_id):
+    shop = request.args.get("shop")
+    with db.connect() as connection:
+        row = connection.execute("SELECT status,result FROM rpa_queue WHERE shop_id=? AND rpa_id=?"
+                                 " AND action='flywheel_categories'", (shop, rpa_id)).fetchone()
+    if not row:
+        return jsonify(error="找不到分类读取任务"), 404
+    receipt = json.loads(row["result"])
+    return jsonify(status=row["status"], message=receipt.get("message"), counts=receipt.get("counts"))
 
 
 @bp.post("/api/flywheel/plan")
@@ -1204,14 +1255,20 @@ def flywheel_plan():
         try:
             scope = flywheel.validate_shop(connection, shop)
             day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
-            gmv = _flywheel_gmv(payload, connection, shop, day, scope)
-            slots = _flywheel_slots(payload, connection, shop, day, scope)
+            category_text = _flywheel_category_text(payload, shop, day)
+            tagged = category_text is not None
+            categories = flywheel_inputs.read_categories(category_text) if tagged else None
+            gmv_day = flywheel.validate_day(payload.get("gmv_day") or day) if tagged else day
+            gmv = _flywheel_gmv(payload, connection, shop, gmv_day, scope, daily=tagged)
+            slots = _flywheel_slots(payload, shop, day, scope, category_text)
             if not starting:
-                return jsonify(flywheel.make_plan(connection, shop, day, gmv, slots))
+                return jsonify(flywheel.make_plan(connection, shop, day, gmv, slots,
+                                                   categories=categories, gmv_day=gmv_day))
             plan_id = payload.get("plan_id")
             if not isinstance(plan_id, str) or not re.fullmatch(r"[a-f0-9]{64}", plan_id):
                 raise ValueError("请先预览排期再启动")
-            result = flywheel.queue_day(connection, shop, day, gmv, slots, expected_plan=plan_id)
+            result = flywheel.queue_day(connection, shop, day, gmv, slots, expected_plan=plan_id,
+                                        categories=categories, gmv_day=gmv_day)
         except ValueError as error:
             return jsonify(error=str(error)), 400
     if result is None:
@@ -1243,12 +1300,15 @@ def flywheel_slots():
         try:
             scope = flywheel.validate_shop(connection, shop)
             day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
-            gmv = None
-            if payload.get("gmv_file") is not None or payload.get("gmv_csv"):
-                gmv = _flywheel_gmv(payload, connection, shop, day, scope)
-            product_ids, total = flywheel.slot_candidates(connection, shop, day, gmv)
+            category_text = _flywheel_category_text(payload, shop, day)
+            tagged = category_text is not None
+            categories = flywheel_inputs.read_categories(category_text) if tagged else None
+            gmv_day = flywheel.validate_day(payload.get("gmv_day") or day) if tagged else day
+            gmv = _flywheel_gmv(payload, connection, shop, gmv_day, scope, daily=tagged)
+            product_ids, total = flywheel.slot_candidates(connection, shop, day, gmv,
+                                                         categories=categories, gmv_day=gmv_day)
             if not product_ids:
-                raise ValueError("滚动 GMV 窗口里没有超过门槛的商品：先上传当天 GMV，或在设置里调低门槛")
+                raise ValueError("没有匹配到 GMV 达标的候选商品，请核对统计日和分类快照")
             rpa_id = engine.enqueue_flywheel_slots(connection, shop, product_ids, day)
         except ValueError as error:
             return jsonify(error=str(error)), 400

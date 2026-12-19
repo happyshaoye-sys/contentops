@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tempfile
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from . import buyershow, const, db, flywheel_inputs
 
@@ -16,6 +18,8 @@ CHINA_TZ = timezone(timedelta(hours=8))
 PUBLISH_MODE = "flywheel_soutui"
 GMV_DAYS_LIMIT = 90
 SLOT_PROBE_MAX = 300
+DAILY_MIN_GMV = Decimal("500")
+SLOT_CHECK_MAX_AGE = timedelta(minutes=5)
 _next_intake = 0.0
 _source_errors = {}
 
@@ -105,7 +109,7 @@ def window_totals(connection, shop, day):
     return _gmv_window(connection, shop, day, options["days"])
 
 
-def _reservations(connection, shop, day):
+def _reservations(connection, shop, day, *, exclude_day=None):
     # 快照未带采集时刻时，保守地扣掉当天已提交的篇，防止旧快照叠加占位。
     start = datetime.fromisoformat(day).replace(tzinfo=CHINA_TZ).astimezone(timezone.utc).isoformat()
     reservations = Counter(row[0] for row in connection.execute(
@@ -122,19 +126,38 @@ def _reservations(connection, shop, day):
         " WHERE q.shop_id IN (?, ?) AND q.action IN ('soutui_image','soutui_video')"
         " AND q.status IN ('queued','claimed') AND json_valid(q.payload)"
         " AND json_extract(q.payload,'$.confirm')=1", (shop, const.DEFAULT_SHOP)))
-    for row in connection.execute("SELECT plan FROM flywheel_days WHERE shop_id=? AND phase='queued'", (shop,)):
+    for row in connection.execute(
+            "SELECT plan FROM flywheel_days WHERE shop_id=? AND phase='queued' AND day<>?",
+            (shop, exclude_day or "")):
         reservations.update({item["product_id"]: item["count"] for item in json.loads(row[0])["products"]})
     return reservations
 
 
-def make_plan(connection, shop, day, document, slots):
-    """GMV 先按统计日落库，再按滚动窗口求和；一个空位排一套图（1:1，单商品封顶 MAX_COUNT）。"""
+def _candidate_totals(connection, shop, day, document, categories, gmv_day):
     options = gmv_options(connection)
-    _store_gmv(connection, shop, day, document)
-    totals, window = _gmv_window(connection, shop, day, options["days"])
-    window["min_gmv"] = _money_text(options["min_gmv"])
+    if categories is None:
+        _store_gmv(connection, shop, day, document)
+        totals, window = _gmv_window(connection, shop, day, options["days"])
+        return totals, window, options["min_gmv"]
+    gmv_day = validate_day(gmv_day)
+    if gmv_day > day:
+        raise ValueError("GMV 统计日不能晚于坑位快照日")
+    if any(stats_day and stats_day != gmv_day for stats_day, _ in _as_document(document)):
+        raise ValueError("请提供所选统计日的商品 GMV")
+    _store_gmv(connection, shop, gmv_day, document)
+    totals, window = _gmv_window(connection, shop, gmv_day, 1)
+    if not window["covered_days"]:
+        raise ValueError(f"还没有 {gmv_day} 的商品 GMV")
+    window.update(tagged_products=len(categories), matched_gmv=len(totals.keys() & categories.keys()))
+    return {pid: totals[pid] for pid in categories if pid in totals}, window, DAILY_MIN_GMV
+
+
+def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_day=None):
+    """GMV 先按统计日落库，再按滚动窗口求和；一个空位排一套图（1:1，单商品封顶 MAX_COUNT）。"""
+    totals, window, minimum = _candidate_totals(connection, shop, day, document, categories, gmv_day)
+    window["min_gmv"] = _money_text(minimum)
     reservations = _reservations(connection, shop, day)
-    eligible = sorted((pid for pid in totals if totals[pid] > options["min_gmv"]),
+    eligible = sorted((pid for pid in totals if totals[pid] > minimum),
                       key=lambda pid: (-totals[pid], pid))
     products = []
     missing = 0
@@ -148,6 +171,8 @@ def make_plan(connection, shop, day, document, slots):
         if count:
             products.append({"product_id": product_id, "gmv": str(totals[product_id]), "available": available,
                              "reserved": reserved, "count": count})
+            if categories is not None:
+                products[-1]["tags"] = categories[product_id]
     selected = products[:buyershow.MAX_PRODUCTS]
     plan = {"day": day, "products": selected, "total": sum(row["count"] for row in selected),
             "matched": len(eligible) - missing, "missing_slots": missing,
@@ -156,7 +181,8 @@ def make_plan(connection, shop, day, document, slots):
     return plan
 
 
-def queue_day(connection, shop, day, gmv, slots, *, expected_plan=None, automatic=False):
+def queue_day(connection, shop, day, gmv, slots, *, expected_plan=None, automatic=False,
+              categories=None, gmv_day=None):
     if day != business_day():
         raise ValueError("只可执行当前业务日的坑位快照")
     connection.execute("BEGIN IMMEDIATE")
@@ -166,7 +192,7 @@ def queue_day(connection, shop, day, gmv, slots, *, expected_plan=None, automati
     if automatic and not connection.execute(
             "SELECT 1 FROM flywheel_policy WHERE shop_id=? AND auto=1", (shop,)).fetchone():
         return None
-    plan = make_plan(connection, shop, day, gmv, slots)
+    plan = make_plan(connection, shop, day, gmv, slots, categories=categories, gmv_day=gmv_day)
     if expected_plan is not None and expected_plan != plan["plan_id"]:
         return None
     phase = "queued" if plan["total"] else "skipped"
@@ -195,7 +221,10 @@ def status(connection, shop):
     runs = connection.execute("SELECT * FROM flywheel_days WHERE shop_id=? ORDER BY day DESC LIMIT 14", (shop,))
     options = gmv_options(connection)
     totals, window = window_totals(connection, shop, day)
-    return {"shop": shop, "day": day, "policy": {"auto": bool(policy and policy[0])},
+    recent = connection.execute("SELECT MAX(day) FROM flywheel_gmv WHERE shop_id=? AND day<=?",
+                                (shop, day)).fetchone()[0]
+    return {"shop": shop, "day": day, "latest_gmv_day": recent,
+            "policy": {"auto": bool(policy and policy[0])},
             "runs": [_summary(connection, row) for row in runs],
             "options": {"min_gmv": _money_text(options["min_gmv"]), "gmv_days": options["days"]},
             "gmv": {**window, "products": len(totals),
@@ -228,10 +257,25 @@ def intake():
         try:
             with db.connect() as connection:
                 scope = validate_shop(connection, shop)
-                options = gmv_options(connection)
-                gmv, slots = flywheel_inputs.read_daily_inputs(
-                    db.DATA / "flywheel", shop, day, days=options["days"], **scope)
-                moved = bool(queue_day(connection, shop, day, gmv, slots, automatic=True)) or moved
+                root = db.DATA / "flywheel"
+                gmv_day = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+                gmv_path, _ = flywheel_inputs.daily_paths(root, shop, gmv_day)
+                if not gmv_path.exists() and not _gmv_window(connection, shop, gmv_day, 1)[1]["covered_days"]:
+                    raise ValueError(f"等待 {gmv_day} 的商品 GMV")
+                gmv = flywheel_inputs.read_gmv_file(gmv_path, day=gmv_day, days=1, shop=shop, **scope) if gmv_path.exists() else []
+                path = flywheel_inputs.categories_path(root, shop, day)
+                if not path.exists():
+                    from . import engine
+
+                    engine.enqueue_flywheel_categories(connection, shop, day, **scope)
+                    _source_errors[shop, day] = "等待扩展读取素材中心的商品分类"
+                    continue
+                text = path.read_text(encoding="utf-8-sig")
+                categories = flywheel_inputs.read_categories(text)
+                slots = (flywheel_inputs.read_slots(text, day=day, shop=shop, allow_same_slots=True, **scope)
+                         if categories else {})
+                moved = bool(queue_day(connection, shop, day, gmv, slots, automatic=True,
+                                       categories=categories, gmv_day=gmv_day)) or moved
         except (ValueError, OSError) as error:
             _source_errors[shop, day] = str(error) if isinstance(error, ValueError) else "等待当天的 GMV 和坑位快照"
         else:
@@ -245,10 +289,55 @@ def _update(connection, row, phase, detail, run_id=None):
 
 
 def _start_batch(connection, row):
+    from . import engine
+
     if row["day"] != business_day():
         _update(connection, row, "attention", "坑位快照已过期，未建批")
         return True
-    counts = {item["product_id"]: item["count"] for item in json.loads(row["plan"])["products"]}
+    plan = json.loads(row["plan"])
+    product_ids = [item["product_id"] for item in plan["products"]]
+    check_id = plan.get("slot_check_id")
+    if check_id:
+        check = connection.execute("SELECT * FROM rpa_queue WHERE rpa_id=? AND shop_id=? AND action='flywheel_slots'",
+                                   (check_id, row["shop_id"])).fetchone()
+        if check and check["status"] in ("queued", "claimed"):
+            return False
+        if not check or check["status"] != "done":
+            _update(connection, row, "attention", "生图前复查坑位失败，请核对扩展和店铺连接")
+            return True
+        if datetime.now(timezone.utc) - datetime.fromisoformat(check["updated_at"]) > SLOT_CHECK_MAX_AGE:
+            check_id = None
+    if not check_id:
+        plan["slot_check_id"] = engine.enqueue_flywheel_slots(
+            connection, row["shop_id"], product_ids, row["day"], preflight=True)
+        connection.execute("UPDATE flywheel_days SET plan=? WHERE shop_id=? AND day=?",
+                           (json.dumps(plan, ensure_ascii=False), row["shop_id"], row["day"]))
+        _update(connection, row, "queued", "等待扩展复查生图前的最新坑位")
+        return True
+
+    try:
+        facts = json.loads(check["result"])["facts"]
+        shop_name = validate_shop(connection, row["shop_id"])["shop_name"]
+        if (facts["day"] != row["day"] or facts["shop_id"] != row["shop_id"]
+                or facts.get("verified_shop_name") != shop_name):
+            raise ValueError("复查回执的店铺或日期不匹配")
+        fresh = slot_availability(facts["slots"], product_ids)
+        if fresh.keys() != set(product_ids):
+            raise ValueError("有候选商品缺少最新坑位")
+    except (KeyError, TypeError, ValueError) as error:
+        _update(connection, row, "attention", f"生图前复查未完成：{error}")
+        return True
+
+    reservations = _reservations(connection, row["shop_id"], row["day"], exclude_day=row["day"])
+    counts = {}
+    for item in plan["products"]:
+        pid = item["product_id"]
+        count = min(item["count"], max(0, fresh[pid] - reservations[pid]))
+        if count:
+            counts[pid] = count
+    if not counts:
+        _update(connection, row, "skipped", "生图前复查后没有可用坑位")
+        return True
     try:
         result = buyershow.create_run(connection, row["shop_id"], [{"product_id": pid} for pid in counts],
                                       count=1, counts=counts, publish_mode=PUBLISH_MODE, defer_references=True)
@@ -256,7 +345,13 @@ def _start_batch(connection, row):
         if row["detail"] != str(error):
             _update(connection, row, "queued", str(error))
         return False
-    _update(connection, row, "running", "等待出图和搜推回执", result["run_id"])
+    plan["original_total"] = plan["total"]
+    plan["products"] = [{**item, "available": fresh[pid], "reserved": reservations[pid], "count": counts[pid]}
+                        for item in plan["products"] if (pid := item["product_id"]) in counts]
+    plan["total"] = sum(counts.values())
+    connection.execute("UPDATE flywheel_days SET plan=? WHERE shop_id=? AND day=?",
+                       (json.dumps(plan, ensure_ascii=False), row["shop_id"], row["day"]))
+    _update(connection, row, "running", f"坑位复查后排入 {plan['total']} 套，等待出图和搜推回执", result["run_id"])
     return True
 
 
@@ -321,15 +416,29 @@ def _publish_ready(connection, row):
     return True
 
 
-def slot_candidates(connection, shop, day, gmv=None):
+def slot_candidates(connection, shop, day, gmv=None, *, categories=None, gmv_day=None):
     """要探测坑位的商品：滚动 GMV 超过门槛的商品，按 GMV 降序，最多 SLOT_PROBE_MAX 个。"""
-    options = gmv_options(connection)
-    if gmv is not None:
-        _store_gmv(connection, shop, day, gmv)
-    totals, _ = _gmv_window(connection, shop, day, options["days"])
-    ranked = sorted((pid for pid in totals if totals[pid] > options["min_gmv"]),
+    totals, _, minimum = _candidate_totals(connection, shop, day, gmv or [], categories, gmv_day)
+    ranked = sorted((pid for pid in totals if totals[pid] > minimum),
                     key=lambda pid: (-totals[pid], pid))
     return ranked[:SLOT_PROBE_MAX], len(ranked)
+
+
+def slot_availability(rows, product_ids):
+    expected = set(product_ids)
+    result = {}
+    for row in rows:
+        pid = str(row["product_id"])
+        if pid not in expected:
+            continue
+        used, limit = row["used_slots"], row["max_slots"]
+        if type(used) is not int or type(limit) is not int or min(used, limit) < 0:
+            raise ValueError(f"商品 {pid} 的坑位数据无效")
+        free = max(0, limit - used)
+        if pid in result and result[pid] != free:
+            raise ValueError(f"商品 {pid} 的坑位数据不一致")
+        result[pid] = free
+    return result
 
 
 def write_slots(shop, day, rows):
@@ -361,6 +470,32 @@ def write_slots(shop, day, rows):
     path = directory / "slots.csv"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig", newline="\n")
     return path, written
+
+
+def write_categories(shop, day, rows):
+    path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
+    tags = flywheel_inputs.MATERIAL_CATEGORIES
+    lines = [",".join(("商品ID", *tags, "空余坑位"))]
+    seen = set()
+    for row in rows:
+        pid, labels = row["product_id"], row["tags"]
+        if not isinstance(pid, str) or not re.fullmatch(r"[0-9]{6,20}", pid) or pid in seen:
+            raise ValueError("分类快照商品 ID 无效或重复")
+        if not isinstance(labels, list) or not labels or any(label not in tags for label in labels):
+            raise ValueError(f"商品 {pid} 的分类无效")
+        seen.add(pid)
+        free = slot_availability([row], [pid])[pid]
+        lines.append(",".join((pid, *("1" if tag in labels else "0" for tag in tags), str(free))))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8-sig",
+                                     newline="\n", delete=False) as file:
+        file.write("\n".join(lines) + "\n")
+    temporary = Path(file.name)
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return len(seen)
 
 
 def tick():

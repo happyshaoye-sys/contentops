@@ -13,11 +13,13 @@ from pathlib import Path
 _PRODUCT = ("product_id", "商品ID", "宝贝ID")
 _GMV = ("gmv", "支付金额", "商品GMV")
 _FREE = ("available_slots", "free_slots", "空余坑位", "剩余坑位", "可用坑位")
-_USED = ("used_slots", "selfContentCount", "已用坑位", "已占用坑位")
+_USED = ("used_slots", "selfContentCount", "已用坑位", "已占用坑位", "已占坑位")
 _LIMIT = ("max_slots", "slot_limit", "maxSlotLimit", "坑位上限", "总坑位")
 _DAY = ("date", "business_date", "统计日期", "日期")
+_SLOT_DAY = (*_DAY, "采集日期（北京时间）")
 _SHOP_ID = ("shop_id", "店铺ID")
 _SHOP_NAME = ("shop_name", "店铺名称")
+MATERIAL_CATEGORIES = ("搜推高价值", "店铺优选", "超级新品", "重点待新增精选素材")
 
 
 def _text(value):
@@ -47,14 +49,20 @@ def _shop_key(value):
     return "".join(value.split()).casefold()
 
 
-def _products(rows, kind, *, day=None, days=1, shop=None, shop_name=None, platform_shop_id=None):
+def _products(rows, kind, *, day=None, days=1, shop=None, shop_name=None, platform_shop_id=None,
+              allow_same_slots=False):
     """Return (by_product, by_day)：GMV 按统计日拆开，坑位只有 by_product。"""
-    headers = [_text(value).lstrip("\ufeff").casefold() for value in next(rows, ())]
+    headers = []
+    header_line = 0
+    for header_line, row in enumerate(rows, start=1):
+        headers = [_text(value).lstrip("\ufeff").casefold() for value in row]
+        if any(headers):
+            break
     named_headers = [value for value in headers if value]
     if len(named_headers) != len(set(named_headers)):
         raise ValueError("表头存在重复列")
     product_column = _column(headers, _PRODUCT, required=True)
-    date_column = _column(headers, _DAY)
+    date_column = _column(headers, _DAY if kind == "gmv" else _SLOT_DAY)
     shop_column = _column(headers, _SHOP_ID)
     name_column = _column(headers, _SHOP_NAME)
     expected_shop_name = _shop_key(shop_name) if shop_name else None
@@ -77,7 +85,7 @@ def _products(rows, kind, *, day=None, days=1, shop=None, shop_name=None, platfo
     result = {}
     by_day = {}
     seen_rows = set()
-    for line, row in enumerate(rows, 2):
+    for line, row in enumerate(rows, start=header_line + 1):
         values = [_text(value) for value in row]
         if not any(values):
             continue
@@ -99,9 +107,9 @@ def _products(rows, kind, *, day=None, days=1, shop=None, shop_name=None, platfo
                 if stats_day is not None and row_day != stats_day:
                     raise ValueError(f"第 {line} 行统计日期与本文件其他行不一致")
                 stats_day = row_day
-        # 坑位一份文件里同一商品只能有一行；GMV 允许多天各一行（按窗口累计）
+        # 分类文件可能按标签重复商品，坑位须一致。GMV 可按统计日各有一行。
         identity = (row_day, product_id) if kind == "gmv" else product_id
-        if identity in seen_rows:
+        if identity in seen_rows and (kind == "gmv" or not allow_same_slots):
             raise ValueError(f"第 {line} 行商品 ID 重复：{product_id}"
                              + (f"（{row_day}）" if kind == "gmv" and row_day else ""))
         seen_rows.add(identity)
@@ -136,6 +144,8 @@ def _products(rows, kind, *, day=None, days=1, shop=None, shop_name=None, platfo
                 if used > limit or (free is not None and free != limit - used):
                     raise ValueError(f"第 {line} 行坑位数量不一致")
                 free = limit - used
+            if product_id in result and result[product_id] != free:
+                raise ValueError(f"第 {line} 行商品 {product_id} 的坑位与前一条记录不一致")
             result[product_id] = free
     return result, by_day
 
@@ -169,11 +179,44 @@ def read_gmv_document(text: str, *, day=None, days=1, shop=None, shop_name=None,
     return list(by_day.items())
 
 
-def read_slots(text: str, *, day=None, shop=None, shop_name=None, platform_shop_id=None) -> dict[str, int]:
+def read_slots(text: str, *, day=None, shop=None, shop_name=None, platform_shop_id=None,
+               allow_same_slots=False) -> dict[str, int]:
     """Read one row per product containing available_slots or used_slots and max_slots."""
     products, _ = _read_csv(text, "slots", day=day, shop=shop, shop_name=shop_name,
-                            platform_shop_id=platform_shop_id)
+                            platform_shop_id=platform_shop_id, allow_same_slots=allow_same_slots)
     return products
+
+
+def read_categories(text):
+    """Read one or several memberships per product from a material-center snapshot."""
+    rows = csv.reader(io.StringIO(text))
+    headers = [_text(value).lstrip("\ufeff").casefold() for value in next(rows, ())]
+    product_column = _column(headers, _PRODUCT, required=True)
+    columns = {tag: _column(headers, (tag,), required=True) for tag in MATERIAL_CATEGORIES}
+    memberships = {}
+    for line, row in enumerate(rows, start=2):
+        if not any(_text(value) for value in row):
+            continue
+        if len(row) <= max(product_column, *columns.values()):
+            raise ValueError(f"分类表第 {line} 行列数不足")
+        product_id = _text(row[product_column])
+        if not re.fullmatch(r"[0-9]{6,20}", product_id):
+            raise ValueError(f"分类表第 {line} 行商品 ID 无效")
+        tags = set()
+        for tag, index in columns.items():
+            value = _text(row[index])
+            if value == "1":
+                tags.add(tag)
+            elif value not in ("", "0"):
+                raise ValueError(f"分类表第 {line} 行「{tag}」须填 0 或 1")
+        if tags:
+            memberships.setdefault(product_id, set()).update(tags)
+    return {pid: [tag for tag in MATERIAL_CATEGORIES if tag in tags] for pid, tags in memberships.items()}
+
+
+def categories_path(root, shop, day):
+    _, slots = daily_paths(root, shop, day)
+    return slots.with_name("categories.csv")
 
 
 def _csv_text(path):

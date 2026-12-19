@@ -1995,9 +1995,11 @@ def finish_page_mtop(connection, row, result):
     return state == "ok", message[:200]
 
 
-def enqueue_flywheel_slots(connection, shop_id, product_ids, day):
+def enqueue_flywheel_slots(connection, shop_id, product_ids, day, *, preflight=False):
     """业务飞轮：让扩展批量读这些商品的搜推坑位（mtop 接口，不开标签页）。"""
-    payload = {"shop_id": shop_id, "day": day, "product_ids": list(product_ids)}
+    payload = {"shop_id": shop_id, "day": day, "product_ids": list(product_ids), "preflight": preflight}
+    if preflight:
+        payload.update(flywheel.validate_shop(connection, shop_id))
     rpa_id = uuid4().hex
     connection.execute(
         "INSERT INTO rpa_queue VALUES (?, '', ?, 'flywheel_slots', ?, 'queued', NULL, '',"
@@ -2017,7 +2019,7 @@ def finish_flywheel_slots(connection, row, result):
     facts = (result or {}).get("facts") or {}
     rows = facts.get("slots") or []
     detail = str((result or {}).get("message") or "")
-    if state == "ok":
+    if state == "ok" and not payload.get("preflight"):
         try:
             path, written = flywheel.write_slots(
                 payload.get("shop_id"), payload.get("day"), rows)
@@ -2031,6 +2033,44 @@ def finish_flywheel_slots(connection, row, result):
     db.log(connection, row["shop_id"], "rpa", "业务飞轮 · 坑位快照",
            "成功" if state == "ok" else "失败", detail=detail[:400])
     return state == "ok", detail[:200]
+
+
+def enqueue_flywheel_categories(connection, shop_id, day, *, shop_name, platform_shop_id, automatic=True):
+    recent = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")
+    existing = connection.execute(
+        "SELECT rpa_id FROM rpa_queue WHERE shop_id=? AND action='flywheel_categories'"
+        " AND json_extract(payload,'$.day')=? AND (status IN ('queued','claimed') OR (? AND updated_at>=?))"
+        " ORDER BY created_at DESC LIMIT 1", (shop_id, day, automatic, recent)).fetchone()
+    if existing:
+        return existing["rpa_id"]
+    rpa_id = uuid4().hex
+    payload = {"shop_id": shop_id, "day": day, "shop_name": shop_name, "platform_shop_id": platform_shop_id}
+    stamp = db.now()
+    connection.execute(
+        "INSERT INTO rpa_queue VALUES (?, '', ?, 'flywheel_categories', ?, 'queued', NULL, '', '{}', ?, ?)",
+        (rpa_id, shop_id, json.dumps(payload, ensure_ascii=False), stamp, stamp))
+    return rpa_id
+
+
+def finish_flywheel_categories(connection, row, result):
+    payload = json.loads(row["payload"])
+    facts = result.get("facts") or {}
+    ok = result.get("state") == "ok"
+    detail = str(result.get("message") or "")
+    if ok:
+        try:
+            if str(facts["platform_shop_id"]) != str(payload["platform_shop_id"]):
+                raise ValueError("素材中心登录的店铺与飞轮店铺不一致")
+            if set(facts["categories"]) != set(flywheel.flywheel_inputs.MATERIAL_CATEGORIES):
+                raise ValueError("未读完全部商品分类")
+            written = flywheel.write_categories(row["shop_id"], payload["day"], facts["rows"])
+            detail = f"读到 {written} 个带标签的商品"
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            ok, detail = False, f"分类快照未保存：{error}"
+    receipt = {"state": "ok" if ok else "failed", "message": detail, "counts": facts.get("counts")}
+    connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
+                       ("done" if ok else "failed", json.dumps(receipt, ensure_ascii=False), db.now(), row["rpa_id"]))
+    return ok, detail[:200]
 
 
 def enqueue_soutui_record(connection, shop_id, seconds=90):
@@ -2629,6 +2669,8 @@ def finish_rpa(connection, rpa_id, result):
         return finish_soutui_publish(connection, dict(row), result)
     if row["action"] == "flywheel_slots":
         return finish_flywheel_slots(connection, dict(row), result)
+    if row["action"] == "flywheel_categories":
+        return finish_flywheel_categories(connection, dict(row), result)
     if row["action"] == "page_mtop":
         return finish_page_mtop(connection, dict(row), result)
     if row["action"] in ("soutui_video", "soutui_image", "soutui_slots"):

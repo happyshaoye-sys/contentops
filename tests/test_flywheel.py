@@ -165,6 +165,62 @@ class FlywheelTests(unittest.TestCase):
         # 不传 GMV 时用窗口里已入库的数据
         self.assertEqual(flywheel.slot_candidates(self.c, SHOP, self.day), (["100003", "100001"], 2))
 
+    def test_tagged_plan_uses_single_gmv_day_and_deduplicates_labels(self):
+        text = ("商品ID,搜推高价值,店铺优选,超级新品,重点待新增精选素材,坑位上限,已占坑位,空余坑位\n"
+                "100001,1,0,0,0,4,1,3\n100001,0,1,0,0,4,1,3\n100002,1,0,0,0,5,0,5\n100004,0,0,0,1,4,4,0\n")
+        categories = flywheel_inputs.read_categories(text)
+        slots = flywheel_inputs.read_slots(text, allow_same_slots=True)
+        with self.assertRaisesRegex(ValueError, "与前一条记录不一致"):
+            flywheel_inputs.read_slots(text.replace("100001,0,1,0,0,4,1,3", "100001,0,1,0,0,4,2,2"),
+                                       allow_same_slots=True)
+        report = self.gmv([("100001", 600, self.yesterday), ("100002", 500, self.yesterday),
+                           ("100003", 900, self.yesterday), ("100004", 1000, self.yesterday)])
+        flywheel.make_plan(self.c, SHOP, self.day, self.gmv([("100002", 900, self.day)]), {})
+        db.set_setting(self.c, "flywheel_min_gmv", 100)
+        plan = flywheel.make_plan(self.c, SHOP, self.day, report, {**slots, "100003": 2},
+                                  categories=categories, gmv_day=self.yesterday)
+        self.assertEqual(plan["window"]["matched_gmv"], 3)
+        self.assertEqual([(r["product_id"], r["count"], r["tags"]) for r in plan["products"]],
+                         [("100001", 3, ["搜推高价值", "店铺优选"])])
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM flywheel_days").fetchone()[0], 0)
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM rpa_queue").fetchone()[0], 0)
+
+    def test_generation_waits_for_fresh_check_then_reduces_to_verified_slots(self):
+        plan = {"products": [{"product_id": "100001", "count": 5}, {"product_id": "100002", "count": 3}],
+                "total": 8}
+        self.c.execute("INSERT INTO flywheel_days VALUES (?,?,?,?,?,?,?,?)",
+                       (SHOP, self.day, json.dumps(plan), None, "queued", "", db.now(), db.now()))
+        def row():
+            return self.c.execute("SELECT * FROM flywheel_days").fetchone()
+        with patch.object(buyershow, "create_run", return_value={"run_id": "example"}) as generate:
+            self.assertTrue(flywheel._start_batch(self.c, row()))
+            self.assertFalse(flywheel._start_batch(self.c, row()))
+            generate.assert_not_called()
+            rpa_id = json.loads(row()["plan"])["slot_check_id"]
+            engine.finish_rpa(self.c, rpa_id, {"state": "ok", "facts": {
+                "day": self.day, "shop_id": SHOP, "verified_shop_name": "测试店",
+                "slots": [{"product_id": "100001", "used_slots": 2, "max_slots": 4},
+                          {"product_id": "100002", "used_slots": 4, "max_slots": 4}],
+            }})
+            self.assertTrue(flywheel._start_batch(self.c, row()))
+            self.assertEqual(generate.call_args.kwargs["counts"], {"100001": 2})
+            self.assertEqual(json.loads(row()["plan"])["total"], 2)
+            self.assertFalse((db.DATA / "flywheel" / SHOP / self.day / "slots.csv").exists())
+
+    def test_category_receipt_keeps_only_scoped_confirmed_snapshot(self):
+        rpa_id = engine.enqueue_flywheel_categories(self.c, SHOP, self.day, shop_name="测试店",
+                                                    platform_shop_id="183654511")
+        slots = [{"product_id": "100001", "used_slots": 2, "max_slots": 4, "tags": ["搜推高价值", "店铺优选"]}]
+        ok, _ = engine.finish_rpa(self.c, rpa_id, {"state": "ok", "facts": {
+            "platform_shop_id": "183654511", "categories": list(flywheel_inputs.MATERIAL_CATEGORIES),
+            "rows": slots,
+        }})
+        self.assertTrue(ok)
+        path = flywheel_inputs.categories_path(db.DATA / "flywheel", SHOP, self.day)
+        text = path.read_text(encoding="utf-8-sig")
+        self.assertEqual(flywheel_inputs.read_categories(text), {"100001": ["搜推高价值", "店铺优选"]})
+        self.assertEqual(flywheel_inputs.read_slots(text), {"100001": 2})
+
 
 if __name__ == "__main__":
     unittest.main()
