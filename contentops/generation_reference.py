@@ -16,6 +16,40 @@ class Candidate:
     model: bool
     center_detail: float
     crop_top: float = 0.0          # 模特图底部促销条被裁掉的比例（0 = 没裁）
+    people: int = 1               # 画面里几个模特（搭配图/合影 > 1，不能当正片参考）
+
+
+def _people_count(image):
+    """画面里几个模特：肤色连通域里面积够大的算一张脸。
+
+    2026-12-19：牛仔商务 960249452950 的 A 选中一张「三个模特三人合影」的搭配图，
+    出图跟着画出三个人三套上衣（运营：「出图出的怎么这么乱」）。
+    搭配图/合影不能当正片参考，A 优先单人图，B 只要单人图。
+    """
+    width, height = image.size
+    points = set()
+    for y in range(0, height, 2):
+        for x in range(0, width, 2):
+            r, g, b = image.getpixel((x, y))
+            if r > 95 and g > 40 and b > 20 and r > g > b and r - g > 14 and r - b > 20:
+                points.add((x, y))
+    minimum = max(6, int(width * height * 0.0006))
+    found = 0
+    pending = set(points)
+    while pending:
+        stack = [pending.pop()]
+        size = 0
+        while stack:
+            x, y = stack.pop()
+            size += 1
+            for neighbour in ((x - 2, y), (x + 2, y), (x, y - 2), (x, y + 2),
+                              (x - 2, y - 2), (x + 2, y + 2), (x - 2, y + 2), (x + 2, y - 2)):
+                if neighbour in pending:
+                    pending.remove(neighbour)
+                    stack.append(neighbour)
+        if size >= minimum:
+            found += 1
+    return max(1, found)
 
 
 def _main_component(mask):
@@ -108,7 +142,8 @@ def _candidate(path, stamp, *, pale_background=False, allow_full_span=False):
                                      left + int(span_x * .60), top + int(span_y * .78)))
     texture = ImageChops.difference(center, center.filter(ImageFilter.MedianFilter(3)))
     detail = sum(texture.tobytes())
-    return Candidate(color, banner, model, detail / (center.width * center.height))
+    return Candidate(color, banner, model, detail / (center.width * center.height),
+                     0.0, _people_count(image))
 
 
 def _promo_rows(image, base, close=45, far=45):
@@ -200,7 +235,8 @@ def _portrait(path, stamp):
                                      left + int(span_x * .60), top + int(span_y * .78)))
     texture = ImageChops.difference(center, center.filter(ImageFilter.MedianFilter(3)))
     detail = sum(texture.tobytes())
-    return Candidate(color, False, True, detail / max(1, center.width * center.height), crop_top)
+    return Candidate(color, False, True, detail / max(1, center.width * center.height), crop_top,
+                     _people_count(image))
 
 
 def choose(paths):
@@ -245,7 +281,8 @@ def _describe(entry, role, reason):
     return {"role": role, "path": str(path), "index": index, "digest": _digest(path),
             "color": [int(round(value)) for value in candidate.color],
             "model": bool(candidate.model), "banner": bool(candidate.banner),
-            "detail": round(float(candidate.center_detail), 3), "reason": reason}
+            "detail": round(float(candidate.center_detail), 3), "people": int(candidate.people),
+            "reason": reason}
 
 
 def _cropped_portrait(path, crop_top):
@@ -282,17 +319,21 @@ def choose_pair(paths):
     anchor = candidates[0][2].color
     same = [entry for entry in candidates
             if sum((a - b) ** 2 for a, b in zip(anchor, entry[2].color)) <= 43 ** 2]
+    # A 优先：无促销条 > **单人图**（多人搭配图会把几个人一起画出来）> 不是模特图（白底平铺）> 细节清楚
     picked = max(same, key=lambda entry: (
-        not entry[2].banner, not entry[2].model, entry[2].center_detail))
+        not entry[2].banner, entry[2].people <= 2, not entry[2].model, entry[2].center_detail))
     notes = ["正面完整、细节清楚"]
     if picked[2].model:
         notes.append("暂无白底图，用干净清晰的同款模特图")
+    if picked[2].people > 2:
+        notes.append(f"同色候选都是多人搭配图（{picked[2].people} 人），取细节最清楚的那张")
     if picked[2].banner:
         notes.append("同色候选都有促销条，取最清楚的那张")
     a = _describe(picked, "A", "；".join(notes))
-    # B 必须和 A 同色、是模特图、且没有促销条（有字就有「换模特」的风险）
+    # B 必须和 A 同色、是模特图、单人、且没有促销条（有字就有「换模特」的风险）
     models = [entry for entry in same
-              if entry[2].model and not entry[2].banner and entry[0] != picked[0]]
+              if entry[2].model and not entry[2].banner and entry[2].people <= 2
+              and entry[0] != picked[0]]
     portrait_reason = "同款同色模特图，脸部清楚、无促销条"
     if not models:
         # 模特上身图常因人物贴边/手臂伸出被「完整商品图」规则拒掉：单独按人像再看一遍
@@ -301,7 +342,7 @@ def choose_pair(paths):
             if path == picked[0]:
                 continue
             candidate = _portrait(path, stamp)
-            if candidate is None:
+            if candidate is None or candidate.people > 2:
                 continue
             if sum((a - b) ** 2 for a, b in zip(anchor, candidate.color)) <= 43 ** 2:
                 portraits.append((path, index, candidate))
