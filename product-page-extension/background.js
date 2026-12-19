@@ -2569,7 +2569,13 @@ async function runContentPublish(item, config, payload) {
       // 3) 正文 + 话题（Cangjie 富文本：聚焦隐藏 textarea 后用原生 insertText 输入）
       const caption = String(task.caption || "").slice(0, 1000);
       const tags = (task.tags || []).map((tag) => String(tag).replace(/^#/, "").trim()).filter(Boolean).slice(0, 6);
-      const bodyText = caption + (tags.length ? "\n" + tags.map((tag) => `#${tag}`).join(" ") : "");
+      // 2026-12-19：正文里已经带的话题别再拼一遍（服务端以前 guanghe_caption 会把话题补到正文末尾，
+      // 这里又按 tags 拼一次 → 光合正文出现「#简约 #羽绒服 …」两行）。现在服务端只给纯正文，
+      // 这里再做一次幂等兜底：正文里已有的 #话题 直接跳过。
+      const present = new Set([...caption.matchAll(/#[^#\s，。,.!！?？；;]{1,16}/g)]
+        .map((match) => match[0].toLowerCase()));
+      const extra = tags.map((tag) => `#${tag}`).filter((tag) => !present.has(tag.toLowerCase()));
+      const bodyText = caption + (extra.length ? "\n" + extra.join(" ") : "");
       if (bodyText.trim()) {
         const focused = await runInFrame((text) => {
           const box = document.querySelector(".richText-container") || document.querySelector('[data-cangjie-content]');

@@ -252,6 +252,29 @@ class ChannelCopyTest(CopyCase):
         self.assertEqual(caption.count("日常穿搭"), 1)
         self.assertEqual(caption.count("秋冬穿搭"), 1)
 
+    def test_guanghe_payload_keeps_topics_out_of_the_caption(self):
+        """2026-12-19：话题曾在光合正文里出现两遍 —— 服务端 guanghe_caption 拼进正文，
+        扩展又按 task.tags 拼了一次。现在正文只给纯正文，话题只走 tags（扩展追加一次）。"""
+        run_id = self.start_run(count=1)
+        for index in range(4):
+            target = ROOT / "data" / "tmp" / f"caption-test-{index}.jpg"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"\xff\xd8\xff")
+        self.connection.execute(
+            "UPDATE buyershow_posts SET status='generated', title=?, body=?, topics=?, image_keys=?"
+            " WHERE run_id=? AND product_id=? AND idx=1",
+            ("格纹短外套", "很暖的外套。#日常穿搭 #秋冬穿搭", json.dumps(["#日常穿搭", "#秋冬穿搭"]),
+             json.dumps([f"local:data/tmp/caption-test-{i}.jpg" for i in range(4)]), run_id, PRODUCT))
+        buyershow.db.set_setting(self.connection, "buyershow_compress", "off")
+        rpa_id, error = engine.enqueue_buyershow_guanghe(self.connection, run_id, PRODUCT, 1, dry_run=True)
+        self.assertFalse(error)
+        self.assertTrue(rpa_id)
+        row = self.connection.execute("SELECT payload FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone()
+        task = json.loads(row["payload"])["task"]
+        self.assertNotIn("#", task["caption"], "正文里不能再带话题（扩展会按 tags 追加一次）")
+        self.assertEqual(task["tags"], ["#日常穿搭", "#秋冬穿搭"])
+        self.assertIn("很暖的外套", task["caption"])
+
     def test_soutui_payload_drops_tags_and_guanghe_appends(self):
         run_id = self.start_run(count=1)
         self.connection.execute("UPDATE buyershow_runs SET shop_id='shop' WHERE run_id=?", (run_id,))

@@ -134,6 +134,11 @@ def main() -> int:
         ("web/js/app.js", 'code: "text-flywheel"', "图文飞轮：一级菜单 code（旧链接 #flywheel 走别名）"),
         ("web/js/app.js", 'label: "图文飞轮"', "图文飞轮：菜单显示名"),
         ("web/js/app.js", 'flywheel: "text-flywheel"', "图文飞轮：旧链接 #flywheel 别名"),
+        # 光合话题不重复（2026-12-19）：正文只给纯正文，话题只走 task.tags
+        ("contentops/engine.py", "buyershow.strip_topics(str(post[\"body\"] or \"\"))",
+         "光合正文不带话题（话题只走 tags）"),
+        ("product-page-extension/background.js", "正文里已经带的话题别再拼一遍",
+         "扩展：正文里已有的话题不再追加"),
         # 帽子动作守卫（2026-12-19）：商品不是帽子就不许排「抬手整理帽子」
         ("contentops/scene_planner.py", "def sanitize_headwear", "帽子守卫：老场景兜底替换"),
         ("contentops/buyershow.py", "sanitize_headwear", "帽子守卫：拼提示词时替换"),

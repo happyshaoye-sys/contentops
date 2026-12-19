@@ -1376,8 +1376,11 @@ def enqueue_buyershow_guanghe(connection, run_id, product_id, idx, dry_run=True,
             "UPDATE buyershow_posts SET space_keyword=?, updated_at=?"
             " WHERE run_id=? AND product_id=? AND idx=?",
             (kanban_keyword, db.now(), run_id, str(product_id), int(idx)))
-    # 光合图文：正文后面补上相关话题（正文里已经有的不再追加、话题去重），任务书 §4
-    caption = buyershow.guanghe_caption(post["body"], topics)
+    # 2026-12-19：话题曾经重复两遍 —— 这里用 guanghe_caption 把话题拼进正文，扩展那边
+    # （background.js runContentPublish）又按 task.tags 拼了一遍，光合正文就出现
+    # 「… #简约 #羽绒服 …」两行。改成：正文只给纯正文（顺手去掉正文里自带的话题），
+    # 话题一律走 task.tags 由扩展追加一次。
+    caption = buyershow.strip_topics(str(post["body"] or ""))[:1000]
     # 「关联商品」可以和出图商品不同：图是给 A 拍的，但要挂到 B 上发（运营会给这个 ID）
     link_id = str(link_product_id or product_id)
     payload = {
@@ -1477,7 +1480,8 @@ def enqueue_buyershow_guanghe_video(connection, run_id, product_id, idx, dry_run
         "buyershow": {"run_id": run_id, "product_id": str(product_id), "idx": int(idx),
                       "link_product_id": link_id, "kind": "video"},
         "task": {"title": str(post["title"] or "")[:30],
-                 "caption": buyershow.guanghe_caption(post["body"], topics),
+                 # 话题只走 tags（扩展会追加一次）；这里再拼一次就会在光合正文里出现两遍
+                 "caption": buyershow.strip_topics(str(post["body"] or ""))[:1000],
                  "tags": [str(item) for item in topics][:10], "product_id": link_id},
     }
     rpa_id = uuid4().hex
@@ -1861,7 +1865,9 @@ def enqueue_guanghe_video_file(connection, shop_id, product_id, video_path, cove
         "link_product_id": link_id,
         "buyershow": {"run_id": "", "product_id": str(product_id), "idx": 0,
                       "link_product_id": link_id, "kind": "video", "source": "local_import"},
-        "task": {"title": str(title or "")[:30], "caption": str(caption or "")[:1000],
+        "task": {"title": str(title or "")[:30],
+                 # 同上：正文不带话题，话题只走 tags（扩展追加一次），否则光合正文里会重复
+                 "caption": buyershow.strip_topics(str(caption or ""))[:1000],
                  "tags": [str(item) for item in (topics or [])][:10], "product_id": link_id},
     }
     rpa_id = uuid4().hex
