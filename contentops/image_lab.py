@@ -509,7 +509,8 @@ def _plan_scenes(product_id: str, title: str, count: int, salt: str = "",
     axes = scene_planner.batch_axes(max(int(count), 1), count=int(count), style="model",
                                    season=season, seed=seed, need_face=need_face,
                                    outerwear_ok=_allows_outerwear(title),
-                                   heavy_outer=scene_planner.is_heavy_outerwear(title, profile))
+                                   heavy_outer=scene_planner.is_heavy_outerwear(title, profile),
+                                   title=str(title or ""))
     planned = scene_planner.plan(profile, int(count), style="model", axes=axes, seed=seed)
     return list(planned.get("scenes") or [])
 

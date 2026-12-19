@@ -134,6 +134,10 @@ def main() -> int:
         ("web/js/app.js", 'code: "text-flywheel"', "图文飞轮：一级菜单 code（旧链接 #flywheel 走别名）"),
         ("web/js/app.js", 'label: "图文飞轮"', "图文飞轮：菜单显示名"),
         ("web/js/app.js", 'flywheel: "text-flywheel"', "图文飞轮：旧链接 #flywheel 别名"),
+        # 帽子动作守卫（2026-12-19）：商品不是帽子就不许排「抬手整理帽子」
+        ("contentops/scene_planner.py", "def sanitize_headwear", "帽子守卫：老场景兜底替换"),
+        ("contentops/buyershow.py", "sanitize_headwear", "帽子守卫：拼提示词时替换"),
+        ("contentops/buyershow.py", "参考图没有帽子就不要加帽子或帽兜", "商品锁定：没有帽子不许加帽子/帽兜"),
         # 视频飞轮（2026-12-19）：一级菜单 + 款号/商品ID/GMV 匹配 + 自动发光合
         ("contentops/video_flywheel.py", "def match_style_code", "视频飞轮：文件名认款号（长款号优先）"),
         ("contentops/video_flywheel.py", "def pick_product", "视频飞轮：一对多按近 7 日 GMV 选商品"),

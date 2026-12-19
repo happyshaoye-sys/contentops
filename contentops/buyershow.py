@@ -718,7 +718,8 @@ def _plan_scenes(connection, origin, token, run, item_row):
     axes = scene_planner.batch_axes(total_axes, count=default_count, style=run["style"],
                                     season=season, seed=f"{run['run_id']}|axes",
                                     outerwear_ok=allows_outerwear(profile.get("title") or ""),
-                                    heavy_outer=scene_planner.is_heavy_outerwear(profile=profile))
+                                    heavy_outer=scene_planner.is_heavy_outerwear(profile=profile),
+                                    title=profile.get("title") or "")
     mine = axes[offset:offset + count]
     if text_provider_of(connection) == "local":
         # 中台自建规划器：不调素材大师，画像来自商品标题
@@ -1227,12 +1228,14 @@ PRODUCT_LOCK_ZH = (
     "商品锁定：衣服必须就是参考图里这一件{features_zh}。颜色、图案及其位置、版型、"
     "领口/门襟/纽扣/袖口/下摆等细节都和参考图一致；不要改款、不要改色、不要换图案、"
     "不要挪动细节位置，不要自己加 logo 或花纹；不要改材质（毛绒不要画成毛呢、针织不要画成梭织）、"
-    "不要加减任何部件（无袖不能加袖子，有袖不能变无袖），商品结构一处都不能动。"
+    "不要加减任何部件（无袖不能加袖子，有袖不能变无袖；参考图没有帽子就不要加帽子或帽兜，"
+    "没有连帽就不要画成连帽），商品结构一处都不能动。"
 )
 PRODUCT_LOCK_EN = (
     "The garment must be exactly the reference item{features_en}: keep the colour, the pattern "
     "and its placement, the silhouette, trims, seams and buttons identical; do not redesign or recolour it, "
-    "do not change the fabric, and do not add or remove any part (a sleeveless piece stays sleeveless)."
+    "do not change the fabric, and do not add or remove any part (a sleeveless piece stays sleeveless; "
+    "no hood or hat unless the reference has one)."
 )
 
 
@@ -1345,7 +1348,8 @@ def scene_without_person(text: str) -> str:
 
 def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
                  features_en="", features_zh="", wardrobe="", vest=False,
-                 persona="cn", person_from_reference=False, dual_reference=False):
+                 persona="cn", person_from_reference=False, dual_reference=False,
+                 product_title=""):
     """拼出发给即梦的那句 prompt（场景句 + 摄影说明/质感 + 否定清单 + style_extra）。
 
     单独抽出来是为了能**离线断言 prompt 由哪几块组成**（tools/verify_prompt.py）。
@@ -1357,9 +1361,15 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     person_from_reference=True（有合格 B）：人物按 B 定，场景层和拼接层里的固定人物描述全部摘掉；
     persona（cn / eu）只在没有 B、靠提示词生成模特时才生效；dual_reference=True 时明确 A/B 分工。
     """
+    from . import scene_planner
+
     prompt = str((scene or {}).get("en") or (scene or {}).get("zh") or "").strip()
     if not prompt:
         raise RuntimeError("场景为空，无法出图")
+    # 2026-12-19：场景里「抬手整理帽子 / touch her hat」会让模型给人物戴帽子（1101705636250
+    # 浅蓝棒球领棉服连着两次重出图都带帽）。商品标题里没有「帽」就把这个动作换成撩头发：
+    # 生成新场景时 batch_axes 已经不排这条动作，这里再兜一层老批次已落库的场景。
+    prompt = scene_planner.sanitize_headwear(prompt, product_title)
     if vest:
         prompt = drop_sleeveless(prompt) or prompt
         style_extra = drop_sleeveless(style_extra)
@@ -1464,7 +1474,8 @@ def _plan_replacement_scene(connection, run, identity, revision, previous_prompt
     seed = f"{run_id}|{product_id}|{idx}|{revision}"
     axes = scene_planner.batch_axes(12, count=3, style=run["style"], season=season, seed=seed,
                                     outerwear_ok=allows_outerwear(profile.get("title") or ""),
-                                    heavy_outer=scene_planner.is_heavy_outerwear(profile=profile))
+                                    heavy_outer=scene_planner.is_heavy_outerwear(profile=profile),
+                                    title=profile.get("title") or "")
     chosen = next((axis for axis in axes if axis["location_en"].casefold() not in used
                    and axis["location_zh"] not in used), axes[0])
     return scene_planner.plan(profile, 1, style=run["style"], seed=seed, axes=[chosen])["scenes"][0]
@@ -1541,7 +1552,8 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
     full_prompt = build_prompt(run_id, product_id, idx, run["style"], scene,
                                gen["style_extra"], features_en=features_en, features_zh=features_zh,
                                wardrobe=wardrobe, vest=vest, persona=persona or "cn",
-                               person_from_reference=use_person_ref, dual_reference=use_dual)
+                               person_from_reference=use_person_ref, dual_reference=use_dual,
+                               product_title=title)
     # 原样落库：核对/复现这张图到底用了哪句 prompt 时直接查库，不信手抄代码
     try:
         connection.execute(

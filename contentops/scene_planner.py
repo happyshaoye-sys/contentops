@@ -270,6 +270,51 @@ ACTIONS_MODEL = (
     ("靠着柜台看手机", "leans on the counter checking her phone"),
     ("把袖子往上推了推", "pushes her sleeves up"),
 )
+# ---------------------------------------------------------------- 配饰动作（2026-12-19）
+# 商品 1101705636250 是「浅蓝棒球领棉服，没有帽子」，同一篇连续两次重出图都变成了**带帽**：
+# 场景里抽到了「抬手整理帽子 / reaches up to touch her hat」，模型就顺手给她戴了顶帽子
+# （侧面看就像连帽），衣服的领型和轮廓全变了。
+# 规则：动作里点名的配饰，商品标题里没有 → 这条动作不许用；生成新场景时过滤，老场景在拼提示词时替换。
+HEADWEAR_TITLE_WORDS = ("帽",)
+HEADWEAR_ACTION_TEXT = ("帽",)
+HEADWEAR_ACTION_SAFE_ZH = "撩起一缕头发"
+HEADWEAR_ACTION_SAFE_EN = "tucks a strand of hair behind one ear"
+HEADWEAR_ACTION_PAIRS = (
+    ("抬手整理帽子", HEADWEAR_ACTION_SAFE_ZH),
+    ("reaches up to touch her hat", HEADWEAR_ACTION_SAFE_EN),
+)
+
+
+def needs_headwear(action_zh: str) -> bool:
+    """这条动作是不是要求人物头上戴着帽子。"""
+    return any(word in str(action_zh or "") for word in HEADWEAR_ACTION_TEXT)
+
+
+def headwear_ok(title: str) -> bool:
+    """商品本身是不是帽子（标题里有「帽」）。"""
+    return any(word in str(title or "") for word in HEADWEAR_TITLE_WORDS)
+
+
+def sanitize_headwear(text: str, title: str) -> str:
+    """商品标题里没有帽子：把场景/提示词里的「整理帽子」换成「撩头发」。
+
+    老批次里已经落库的场景（scenes）也要兜住 —— 只改规划器的话，重出本篇仍会用带帽的旧场景。
+    """
+    out = str(text or "")
+    if not out or headwear_ok(title):
+        return out
+    for old, new in HEADWEAR_ACTION_PAIRS:
+        out = out.replace(old, new)
+    return out
+
+
+def safe_action(action_zh: str, action_en: str, title: str):
+    """动作要帽子但商品没有帽子 → 换成安全动作（中英一起换）。"""
+    if needs_headwear(action_zh) and not headwear_ok(title):
+        return HEADWEAR_ACTION_SAFE_ZH, HEADWEAR_ACTION_SAFE_EN
+    return action_zh, action_en
+
+
 # 时段/天气修饰：接在地点后面，让同一地点在不同篇里也不一样
 LOCATION_MODIFIERS = (
     ("清早时分", "in the early morning"),
@@ -720,7 +765,7 @@ def is_heavy_outerwear(title: str = "", profile: dict | None = None) -> bool:
 
 def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "winter",
                seed: str = "", need_face: bool = False, outerwear_ok: bool = True,
-               heavy_outer: bool = False) -> list[dict]:
+               heavy_outer: bool = False, title: str = "") -> list[dict]:
     """**整批一次性排好所有场景轴**（洗牌 + 组合去重 + 同款机位有远有近）。
 
     以前每个轴都是 `index % 表长`，而每个商品的 offset 步长正好等于 count：
@@ -740,6 +785,9 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
         locations = [row for row in locations
                      if row[0] not in HEAVY_OUTERWEAR_BANNED_LOCATIONS] or locations
     actions = list(ACTIONS_MODEL if str(style) == "model" else ACTIONS_PRODUCT)
+    if not headwear_ok(title):
+        # 商品不是帽子：不许排「抬手整理帽子」——模型会给人戴帽子（见 HEADWEAR_* 注释）
+        actions = [row for row in actions if not needs_headwear(row[0])] or actions
     wide, close, mid = (_camera_pool("wide", style), _camera_pool("close", style),
                         _camera_pool("mid", style))
     if need_face:
@@ -1153,7 +1201,8 @@ def _scene_model(rng: random.Random, profile: dict, index: int, prompt: str | No
     if axes:
         # 整批轴已排好：地点/动作/机位/光线/人物都按轴来
         loc_zh, loc_en = axes["location_zh"], axes["location_en"]
-        action_zh, action_en = axes["action_zh"], axes["action_en"]
+        action_zh, action_en = safe_action(axes["action_zh"], axes["action_en"],
+                                           profile.get("title") or "")
         camera_zh, camera_en = axes["camera_zh"], axes["camera_en"]
         light_zh, light_en = axes["light_zh"], axes["light_en"]
         person = axes.get("person") or (tuple(PERSONS) + tuple(PERSONS_EXTRA))[index % 20]
@@ -1182,6 +1231,7 @@ def _scene_model(rng: random.Random, profile: dict, index: int, prompt: str | No
     else:
         loc_zh, loc_en = anchor["zh"], anchor["en"]
     action_zh, action_en = ACTIONS_MODEL[index % len(ACTIONS_MODEL)]
+    action_zh, action_en = safe_action(action_zh, action_en, profile.get("title") or "")
     camera_zh, camera_en = CAMERAS[(index * 5) % len(CAMERAS)]
     light_zh, light_en = LIGHTS[(index * 7) % len(LIGHTS)]
     persons = tuple(PERSONS) + PERSONS_EXTRA
