@@ -2787,7 +2787,15 @@ def push_browser_materials():
         return jsonify(error="素材保存失败，请检查本机数据目录。"), 500
     with db.connect() as connection:
         db.log(connection, payload["shop_id"], "rpa", "采集商品素材", "成功",
-               detail=f"{payload.get('product_id')} 主图 {counts['main_count']} 张 / 详情图 {counts['detail_count']} 张")
+               detail=f"{payload.get('product_id')} 主图 {counts['main_count']} 张 / 详情图 {counts['detail_count']} 张"
+                      + ("｜标题是占位词，已排队用商品详情接口补回" if counts.get("title_missing") else ""))
+        if counts.get("title_missing"):
+            # 后台抓 HTML 常拿到「商品详情」这种占位标题：立刻派一条商品详情接口补标题，
+            # 不让空标题流到画像/文案/提示词里（2026-12-19）
+            engine.enqueue_page_mtop(connection, payload["shop_id"], "mtop.taobao.pcdetail.data.get",
+                                     {"id": str(payload["product_id"]), "detail_v": "3.3.2", "exParams": "{}"},
+                                     fix_title=str(payload["product_id"]))
+            engine.wake()
     return jsonify(ok=True, **counts)
 
 

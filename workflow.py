@@ -378,10 +378,15 @@ def save_browser_materials(payload):
                 pending_path.replace(path)
             finally:
                 pending_path.unlink(missing_ok=True)
+    clean_title = title.strip().splitlines()[0][:160] if title.strip() else ""
+    title_missing = is_junk_title(clean_title)
     saved = {
         "product_id": product_id, "shop_id": shop_id,
         "page_url": f"{parsed.scheme}://{parsed.netloc}/item.htm?id={product_id}",
-        "title": title.strip().splitlines()[0][:160] if title.strip() else f"商品 {product_id}",
+        # 2026-12-19：采集时页面标题常抓到「商品详情」（后台抓 HTML 时页面还没渲染）——
+        # 这种占位标题不能再写进素材库（画像会退化成「单品」，文案和提示词一起垮）。
+        # 写空串，由中台自动用商品详情接口补回真标题。
+        "title": "" if title_missing else clean_title,
         "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "assets": [{key: value for key, value in asset.items() if key != "payload"} for asset in assets],
     }
@@ -394,7 +399,49 @@ def save_browser_materials(payload):
         pending_path.replace(directory / "manifest.json")
     finally:
         pending_path.unlink(missing_ok=True)
-    return {"main_count": len(main), "detail_count": len(detail)}
+    return {"main_count": len(main), "detail_count": len(detail), "title_missing": title_missing,
+            "title": clean_title}
+
+
+JUNK_TITLES = ("商品详情", "商品页面", "商品信息", "淘宝网", "天猫", "淘宝", "商品", "详情",
+               "taobao", "tmall", "item", "detail")
+
+
+def is_junk_title(title: str) -> bool:
+    """采集回来的标题是不是占位标题（「商品详情」这类，没有商品信息）。
+
+    只拦明显的占位词，不做严格的商品名判断：短标题（如「羊毛大衣」）也算有效。
+    """
+    text = "".join(str(title or "").split())
+    if not text:
+        return True
+    folded = text.casefold()
+    return folded in JUNK_TITLES or folded.endswith("商品详情") or len(text) < 4
+
+
+def set_browser_materials_title(product_id, shop_id, title) -> bool:
+    """把标题写回素材库 manifest（自动补标题用）。返回是否写到。"""
+    text = str(title or "").strip().splitlines()[0][:160] if str(title or "").strip() else ""
+    if not text or is_junk_title(text):
+        return False
+    directory = browser_materials_path(product_id, shop_id)
+    manifest = directory / "manifest.json"
+    if not manifest.is_file():
+        return False
+    try:
+        saved = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if saved.get("product_id") != product_id or saved.get("shop_id") != shop_id:
+        return False
+    saved["title"] = text
+    saved["title_source"] = "pcdetail"
+    saved["title_updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        manifest.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        return False
+    return True
 
 
 def local_photos(directory, label):

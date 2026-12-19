@@ -80,7 +80,8 @@ class ReferenceSelectionTest(unittest.TestCase):
                  closeup(), closeup().transpose(Image.Transpose.FLIP_LEFT_RIGHT),
                  Image.new("RGB", (400, 500), (225, 225, 225)), dark]
         counts, urls = self.save_materials(ITEM, mains, [garment((88, 125, 153))])
-        self.assertEqual(counts, {"main_count": 8, "detail_count": 1})
+        self.assertEqual({key: counts[key] for key in ("main_count", "detail_count")},
+                         {"main_count": 8, "detail_count": 1})
         self.assertEqual(len(workflow.load_browser_materials(ITEM, SHOP)["images"]), 6)
         self.assertEqual(buyershow.resolve_main_image(ITEM, SHOP), urls[7])
 

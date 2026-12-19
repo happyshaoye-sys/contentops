@@ -1971,10 +1971,16 @@ def finish_soutui_video(connection, row, result):
 
 
 def enqueue_page_mtop(connection, shop_id, api, data=None, *, url="", version="1.0", kind="GET",
-                      timeout=20000):
-    """诊断：让扩展在素材中心页面里用 lib.mtop 打一个任意接口（只读）。"""
+                      timeout=20000, fix_title=""):
+    """诊断：让扩展在素材中心页面里用 lib.mtop 打一个任意接口（只读）。
+
+    fix_title=商品ID 时：回执里的商品标题会写回素材库 manifest（采集拿到「商品详情」这种
+    占位标题时自动补回真标题，2026-12-19）。
+    """
     payload = {"api": str(api), "data": data if isinstance(data, dict) else {}, "url": str(url or ""),
                "version": str(version or "1.0"), "type": str(kind or "GET"), "timeout": int(timeout)}
+    if fix_title:
+        payload["fix_title"] = str(fix_title)
     rpa_id = uuid4().hex
     connection.execute(
         "INSERT INTO rpa_queue VALUES (?, '', ?, 'page_mtop', ?, 'queued', NULL, '', '{}', ?, ?)",
@@ -1990,6 +1996,27 @@ def finish_page_mtop(connection, row, result):
                         json.dumps(_trim_result(result), ensure_ascii=False)[:120000], db.now(),
                         row["rpa_id"]))
     message = str((result or {}).get("message") or "")
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except ValueError:
+        payload = {}
+    fixed = ""
+    if state == "ok" and payload.get("fix_title"):
+        # 采集标题是占位词时，用商品详情接口的标题补回素材库
+        facts = (result or {}).get("facts") or {}
+        try:
+            parsed = json.loads(facts.get("response") or "{}")
+        except ValueError:
+            parsed = {}
+        title = str((((parsed.get("data") or {}).get("item") or {}).get("title")) or "").strip()
+        if title and flow.set_browser_materials_title(payload["fix_title"], row["shop_id"], title):
+            fixed = f"｜已补回标题「{title[:40]}」"
+            message = f"{message}{fixed}"
+            db.log(connection, row["shop_id"], "rpa", "采集商品素材 · 补标题", "成功",
+                   detail=f"{payload['fix_title']} → {title[:80]}")
+        elif title:
+            db.log(connection, row["shop_id"], "rpa", "采集商品素材 · 补标题", "跳过",
+                   detail=f"{payload['fix_title']} 接口有标题「{title[:40]}」但素材库里没有这个商品的 manifest")
     db.log(connection, row["shop_id"], "rpa", "页面接口探测",
            "成功" if state == "ok" else "失败", detail=message[:300])
     return state == "ok", message[:200]
