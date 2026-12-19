@@ -6,6 +6,10 @@ import { api } from "../api.js";
 import { chip, confirmAction, esc, field, fmt, guard, notice, table, toast } from "../ui.js";
 
 let cached = null;   // { status, plan, picked: Set }
+// 回溯天数的「草稿值」：改了输入框 / 点「看最近 7 天」都记在这儿，重画页面不会被 policy 里的旧值盖回去
+// （2026-12-19 踩过：点「看最近 7 天」预览出 49 条，但紧接着重画把输入框刷回 1，
+//  再点「发布勾选」就按 1 天扫 → 扫到 0 个 → 看着像没反应）。
+let lookbackDraft = null;
 
 function catalogLine(state) {
   const catalog = state.catalog || {};
@@ -76,7 +80,7 @@ function settingsMarkup(state) {
             placeholder="23:00" style="max-width:110px">`,
             "北京时间 24 小时制。到点后如果中台没在跑，下次启动会补跑一次。")}
           ${field("回溯天数", `<input type="number" min="1" max="14" data-vf-lookback
-            value="${esc(String(policy.lookback_days || 1))}" style="max-width:100px">`,
+            value="${esc(String(lookbackDraft || policy.lookback_days || 1))}" style="max-width:100px">`,
             "1 = 只看当天；想补发前几天积压就调大（最多 14）。")}
         </div>
         ${field("扫描目录（一行一个）",
@@ -192,6 +196,7 @@ export async function render(root, ctx) {
     root.innerHTML = notice(esc(cached.status.error), "warn");
     return;
   }
+  lookbackDraft = Number(cached.status?.policy?.lookback_days || 1);
 
   const paint = () => {
     root.innerHTML = `
@@ -207,7 +212,8 @@ export async function render(root, ctx) {
   const section = () => root.querySelector("[data-video-flywheel]");
   const readDirs = () => (section().querySelector("[data-vf-dirs]")?.value || "")
     .split("\n").map((line) => line.trim()).filter(Boolean);
-  const readLookback = () => Number(section().querySelector("[data-vf-lookback]")?.value || 1);
+  const readLookback = () => Number(
+    lookbackDraft || section().querySelector("[data-vf-lookback]")?.value || 1);
   const refresh = async () => {
     cached.status = await api.get(url);
     paint();
@@ -226,6 +232,9 @@ export async function render(root, ctx) {
     root.dataset.vfChangeBound = "1";
     root.addEventListener("change", (event) => {
       if (event.target.matches?.("[data-vf-pick]")) syncPicked();
+      if (event.target.matches?.("[data-vf-lookback]")) {
+        lookbackDraft = Number(event.target.value || 1);
+      }
     });
   }
   guard(root, async (action) => {
@@ -245,6 +254,7 @@ export async function render(root, ctx) {
         if (action === "vf-plan7") {
           const box = section().querySelector("[data-vf-lookback]");
           if (box) box.value = "7";
+          lookbackDraft = 7;
         }
         cached.plan = await api.post("/api/video-flywheel/plan", {
           shop, lookback_days: readLookback(), dirs: readDirs(),
@@ -285,8 +295,15 @@ export async function render(root, ctx) {
               : `把${scope}登记进视频仓库，并真的发到光合（每条会排一个光合发布任务）。要继续吗？`,
           { okText: dry ? "只填不发" : "发光合" });
         if (!accepted || ctx.state.route !== "video-flywheel") return;
+        // 用刚才**预览时那个时间窗口**去发：不然输入框被重画刷回 1 天，勾选的 49 条一条都扫不到
+        const scopeWindow = {
+          lookback_days: Number(cached.plan?.lookback_days || readLookback()),
+          dirs: cached.plan?.dirs || readDirs(),
+        };
+        lookbackDraft = scopeWindow.lookback_days;
+        toast(`正在登记并发光合（${scope}，逐条入队，可能要十几秒）…`, "");
         const result = await api.post("/api/video-flywheel/run", {
-          shop, dry_run: dry, lookback_days: readLookback(), dirs: readDirs(), rescan: true,
+          shop, dry_run: dry, rescan: true, ...scopeWindow,
           ...(picked.length ? { paths: picked } : {}),
         });
         cached.plan = { ...result, ran: true };

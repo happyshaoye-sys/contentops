@@ -274,6 +274,18 @@ class RunTest(unittest.TestCase):
                          ("queued", "1085430147946", "B1476F56262"))
         self.assertEqual(row["gmv"], "20911.32")
 
+    def test_picked_paths_widen_the_window_so_they_are_never_dropped(self):
+        """勾了老成片但页面把回溯天数传成 1：服务端要按勾选文件自己的时间把窗口撑开。"""
+        import os
+
+        old = datetime.now(CHINA_TZ).timestamp() - 6 * 86400
+        os.utime(self.video, (old, old))
+        result = video_flywheel.run(self.connection, SHOP, DAY, dry_run=True, lookback_days=1,
+                                    dirs=[str(self.root)], rescan=True, paths=[str(self.video)])
+        self.assertEqual([item["product_id"] for item in result["queued"]], ["1085430147946"],
+                         "勾选的文件即使不在 1 天窗口里，也得发出去")
+        self.assertGreaterEqual(result["lookback_days"], 7)
+
     def test_second_run_skips_what_was_already_sent(self):
         video_flywheel.run(self.connection, SHOP, DAY, dry_run=False, lookback_days=1,
                            dirs=[str(self.root)])

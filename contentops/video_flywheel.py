@@ -388,14 +388,40 @@ def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
     return summary
 
 
+def _window_days_for(paths, day):
+    """勾选的文件最老是几天前的 —— 保证它们一定落在扫描窗口里。
+
+    2026-12-19 踩过：页面点「看最近 7 天」预览出 49 条，重画把输入框刷回 1 天，
+    再点「发布勾选」服务端按 1 天扫 → 一条都不在窗口里 → 看着像没反应。
+    服务端这边兜一层：只要你点了名要发哪几个文件，窗口至少得把它们盖住。
+    """
+    if not paths:
+        return 1
+    oldest = None
+    for path in paths:
+        try:
+            stamp = Path(str(path)).stat().st_mtime
+        except OSError:
+            continue
+        day_of = datetime.fromtimestamp(stamp, CHINA_TZ).date()
+        if oldest is None or day_of < oldest:
+            oldest = day_of
+    if oldest is None:
+        return 1
+    return max(1, (date.fromisoformat(day) - oldest).days + 1)
+
+
 def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, rescan=False,
         automatic=False, paths=None):
     """扫一遍并把匹配到的视频登记进视频仓库，然后排队发光合（dry_run=只填不发）。
 
     paths：只发这几个文件（页面勾选后传进来）。不给就是能发的全发。
     """
-    summary = plan(connection, shop, day, lookback_days=lookback_days, dirs=dirs, rescan=rescan)
     wanted = {str(item) for item in (paths or []) if str(item or "").strip()}
+    lookback = int(lookback_days or policy(connection, shop)["lookback_days"])
+    if wanted:
+        lookback = max(lookback, _window_days_for(wanted, day))
+    summary = plan(connection, shop, day, lookback_days=lookback, dirs=dirs, rescan=rescan)
     if wanted:
         for item in summary["files"]:
             if item["action"] == "publish" and item["path"] not in wanted:
