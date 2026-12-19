@@ -353,6 +353,7 @@ export async function render(root, ctx) {
         await refresh();
       } else if (action === "fw-refresh") {
         await refresh();
+      }
       if (notes.length) toast(notes.join("；"), "warn");
     } catch (error) {
       if (action === "fw-start" && error.status === 409) draft.preview = null;

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import sqlite3
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -58,6 +59,10 @@ def main() -> int:
         joined = "\n".join(rules)
         for path, method in (("/api/videos/sync-guanghe", "POST"),
                              ("/api/videos/sync-guanghe/state", "GET"),
+                             ("/api/video-flywheel", "GET"),
+                             ("/api/video-flywheel/policy", "POST"),
+                             ("/api/video-flywheel/plan", "POST"),
+                             ("/api/video-flywheel/run", "POST"),
                              ("/api/funnel/detail", "GET"),
                              ("/api/overview", "GET")):
             record(path in joined and method in joined, f"路由 {method} {path}")
@@ -125,6 +130,14 @@ def main() -> int:
         ("web/js/views/flywheel.js", "选完立刻试读一次", "业务飞轮：选完文件当场试读"),
         ("web/js/views/buyershow.js", 'data-bs-pid', "生图中心：放大图信息带商品ID（图墙/表格两处）"),
         ("web/js/views/buyershow.js", "商品信息一律带上", "生图中心：放大图兜底补商品信息"),
+        # 视频飞轮（2026-12-19）：一级菜单 + 款号/商品ID/GMV 匹配 + 自动发光合
+        ("contentops/video_flywheel.py", "def match_style_code", "视频飞轮：文件名认款号（长款号优先）"),
+        ("contentops/video_flywheel.py", "def pick_product", "视频飞轮：一对多按近 7 日 GMV 选商品"),
+        ("contentops/video_flywheel.py", "def tick", "视频飞轮：每天到点跑一次"),
+        ("contentops/engine.py", "video_flywheel.tick()", "视频飞轮：挂在调度循环里"),
+        ("web/js/app.js", 'code: "video-flywheel"', "视频飞轮：一级菜单（生产下）"),
+        ("web/js/views/videoFlywheel.js", "data-video-flywheel", "视频飞轮：独立页面"),
+        ("web/js/views/videoFlywheel.js", "vf-run", "视频飞轮：「立即跑一次」按钮"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path
@@ -133,6 +146,19 @@ def main() -> int:
             record(marker in text, label, f"{path} 里找不到 {marker}")
         except OSError as error:
             record(False, label, f"读不到 {path}：{error}")
+
+    print("\n" + "=" * 62)
+    print("五、前端模块能否整体加载（一个模块语法错 → 整个 SPA 卡在「调度引擎连接中…」）")
+    print("=" * 62)
+    try:
+        completed = subprocess.run(
+            ["node", str(ROOT / "tools" / "verify_web_modules.mjs")],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+        broken = [line.strip() for line in completed.stdout.splitlines() if line.startswith("FAIL")]
+        record(not broken, "web/js 全部模块能 import",
+               "；".join(broken[:3]) or (completed.stderr or completed.stdout)[-200:])
+    except Exception as error:  # noqa: BLE001
+        record(False, "web/js 全部模块能 import", f"{type(error).__name__}: {error}")
 
     print("\n" + "=" * 62)
     passed = sum(1 for ok, _, _ in results if ok)
