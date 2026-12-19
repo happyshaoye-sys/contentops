@@ -275,10 +275,11 @@ def resolve_main_image(product_id, shop_id, *, reject_unusable=False, legacy=Fal
 
 
 def reference_mode(connection) -> str:
-    """参考图喂法：product=A 单图（现状）｜model=B 单图+A 细节｜dual=A+B（试产开关，默认关）。"""
-    value = str(db.get_setting(connection, "buyershow_reference_mode", "product") or "product")
+    """参考图喂法：model=B 单图+A 细节（默认：有同款同色模特图就跟原模特）｜
+    product=A 单图（旧行为：一律生成新模特）｜dual=A+B（试产开关，效果未验证，默认不启用）。"""
+    value = str(db.get_setting(connection, "buyershow_reference_mode", "model") or "model")
     value = value.strip().lower()
-    return value if value in ("product", "model", "dual") else "product"
+    return value if value in ("product", "model", "dual") else "model"
 
 
 def persona_weights(connection) -> list[tuple[str, int]]:

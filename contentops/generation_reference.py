@@ -110,6 +110,78 @@ def _candidate(path, stamp, *, pale_background=False, allow_full_span=False):
     return Candidate(color, banner, model, detail / (center.width * center.height))
 
 
+def _promo_rows(image, base, threshold=30, far=45):
+    """底部有没有横跨整幅的促销条：整行颜色一致、又和背景色差得远。
+
+    原来的判据是「这一行几乎全是前景」——遇到真实场景背景（街景/楼梯）时整幅都是前景，
+    模特图会被误判成「有促销条」。这里改成看**行的颜色一致性 + 与背景的色差**。
+    """
+    width, height = image.size
+    step = max(1, width // 32)
+    rows = []
+    for y in range(height * 3 // 4, height):
+        row = [image.getpixel((x, y)) for x in range(0, width, step)]
+        med = tuple(int(median(channel)) for channel in zip(*row))
+        uniform = sum(1 for pixel in row
+                      if sum((a - b) ** 2 for a, b in zip(pixel, med)) <= threshold ** 2)
+        if uniform / len(row) >= .86 and sum((a - b) ** 2 for a, b in zip(med, base)) > far ** 2:
+            rows.append(y)
+    return rows
+
+
+@lru_cache(maxsize=512)
+def _portrait(path, stamp):
+    """模特上身图能不能当 B（定人物）：允许半身/贴边，但必须有人穿、无促销条、颜色采得到。
+
+    2026-12-19：商品 1090649688073 的 5 张主图里只有 1 张白底平铺通过了「完整商品图」规则，
+    4 张模特图因为人物贴边/手臂伸出被判成裁切 —— 于是「有模特却不跟模特」。
+    B 的职责是定人物（脸、发型、体型），不需要商品完整入镜，所以这里单独放宽。
+    """
+    try:
+        with Image.open(path) as source:
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            image.thumbnail((128, 128))
+    except (OSError, ValueError):
+        return None
+    width, height = image.size
+    if min(width, height) < 40:
+        return None
+    rim = [image.getpixel((x * (width - 1) // 8, y)) for x in range(9)
+           for y in (1, height // 12)]
+    base = tuple(int(median(channel)) for channel in zip(*rim))
+    difference = ImageChops.difference(image, Image.new("RGB", image.size, base))
+    channels = difference.split()
+    distance = ImageChops.lighter(channels[0], ImageChops.lighter(channels[1], channels[2]))
+    foreground = distance.point(lambda value: 255 if value >= 24 else 0).filter(ImageFilter.MedianFilter(3))
+    if len(_promo_rows(image, base)) >= max(3, round(height * .035)):
+        return None                      # 有促销条：上面带大字，人物特征不可信
+    subject = _main_component(foreground)
+    if len(subject) < width * height * .13:
+        return None
+    xs, ys = zip(*subject)
+    left, top, right, bottom = min(xs), min(ys), max(xs), max(ys)
+    span_x, span_y = right - left, bottom - top
+    if not span_x or not span_y or span_y < height * .45 or span_x < width * .25:
+        return None
+    # 脸：画面中上部要有肤色像素（模特图）——没有脸的全是平铺/细节图，不能定人物
+    face = image.crop((int(width * .28), int(height * .03), int(width * .72), int(height * .38)))
+    pixels = list(face.getdata())
+    skin = sum(1 for r, g, b in pixels
+               if r > 95 and g > 40 and b > 20 and r > g > b and r - g > 14 and r - b > 20)
+    if skin / max(1, len(pixels)) < 0.05:
+        return None
+    torso = [image.getpixel((x, y)) for x, y in subject
+             if .31 < (x - left) / span_x < .69 and .30 < (y - top) / span_y < .60]
+    if not torso:
+        return None
+    color = tuple(median(channel) for channel in zip(*torso))
+    center = image.convert("L").crop((left + int(span_x * .40), top + int(span_y * .23),
+                                     left + int(span_x * .60), top + int(span_y * .78)))
+    texture = ImageChops.difference(center, center.filter(ImageFilter.MedianFilter(3)))
+    detail = sum(texture.tobytes())
+    return Candidate(color, False, True, detail / max(1, center.width * center.height))
+
+
 def choose(paths):
     """以最靠前的完整商品图推断主推色，同色完整图内优先无遮挡横幅的款式图。
 
@@ -181,10 +253,25 @@ def choose_pair(paths):
     # B 必须和 A 同色、是模特图、且没有促销条（有字就有「换模特」的风险）
     models = [entry for entry in same
               if entry[2].model and not entry[2].banner and entry[0] != picked[0]]
+    portrait_reason = "同款同色模特图，脸部清楚、无促销条"
+    if not models:
+        # 模特上身图常因人物贴边/手臂伸出被「完整商品图」规则拒掉：单独按人像再看一遍
+        portraits = []
+        for path, index, stamp in sources:
+            if path == picked[0]:
+                continue
+            candidate = _portrait(path, stamp)
+            if candidate is None:
+                continue
+            if sum((a - b) ** 2 for a, b in zip(anchor, candidate.color)) <= 43 ** 2:
+                portraits.append((path, index, candidate))
+        if portraits:
+            models = portraits
+            portrait_reason = "同款同色模特上身图（原图被完整商品规则拒了，按人像单独取证：有脸、无促销条）"
     b = None
     if models:
         best = max(models, key=lambda entry: (entry[2].center_detail, -entry[1]))
-        b = _describe(best, "B", "同款同色模特图，脸部清楚、无促销条")
+        b = _describe(best, "B", portrait_reason)
     alternates = [_describe(entry, "alt", "同色备选，串色或图片来源失效时切换")
                   for entry in same if entry[0] not in (picked[0], (best[0] if b else None))]
     return {"a": a, "b": b, "alternates": alternates[:4], "candidates": len(candidates),

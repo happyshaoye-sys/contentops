@@ -17,21 +17,23 @@ from __future__ import annotations
 import random
 from typing import Iterable
 
+# 2026-12-19 运营反馈「文案太 low」：把「氛围感拉满 / 一眼心动 / 穿到哭」这类堆词钩子换成
+# 说人话、能对上商品细节的说法（版型、领口、厚度、叠穿），标题仍受 20 字上限约束。
 HOOKS = (
-    "秋冬自带松弛感", "一眼心动的软糯感", "穿上就不想脱", "温柔感直接拉满",
-    "这件上身太显气质", "随手一穿就很高级", "氛围感被它拿捏了", "显瘦到这个程度",
-    "秋日衣橱必备", "软乎乎的质感谁懂",
+    "宽松版型不压个子", "领口利落不松垮", "厚度刚好不臃肿", "叠穿一件也不挤",
+    "上身就是直筒轮廓", "肩线很稳不塌", "下摆不鼓包", "袖长刚好盖过手腕",
+    "面料有点分量但不沉", "配色耐看不挑人",
 )
 HOOKS_BY_SEASON = {
-    "秋冬": ("秋冬自带松弛感", "秋日衣橱必备", "入冬第一件就该是它"),
-    "春夏": ("春夏清爽感", "一穿就有度假感", "薄薄一件刚刚好"),
+    "秋冬": ("厚度刚好，深秋到初冬都能穿", "叠穿一件也不显臃肿", "宽松版型，上身不压个子"),
+    "春夏": ("薄薄一件，透气得刚好", "上身清爽，不闷不黏", "袖长利落，抬手不勒"),
 }
 
 MATERIAL_LINES = (
-    "软糯细腻的{material}质感，上手轻柔不扎，",
-    "摸起来蓬松细腻，{material}的肌理感一眼心动，",
-    "质感在线的{material}，贴身也不闷不痒，",
-    "细看是很有层次的花纱纹理，{material}透气又保暖，",
+    "{material}摸起来细腻，上身不扎皮肤，",
+    "蓬松度和厚度都在，{material}质感不廉价，",
+    "{material}贴身也不闷，透气性还可以，",
+    "细看有层次的花纱肌理，{material}透气又保暖，",
 )
 
 # ------------------------------------------------ 第一句（材质/手感）按品类族写
@@ -193,8 +195,8 @@ TITLE_SHAPES = (
     "{core}，{hook}",
 )
 TITLE_TAILS = ("太戳了", "真的绝", "被问爆了", "好穿到哭", "一眼心动")
-SHORT_HOOKS = ("秋冬必入", "越穿越喜欢", "温柔又高级", "很难不心动", "氛围感拉满", "显瘦又好搭")
-SHORT_HOOKS_SUMMER = ("清爽一夏", "越穿越喜欢", "温柔又高级", "很难不心动", "显瘦又好搭")
+SHORT_HOOKS = ("版型很正", "厚度刚好", "叠穿不挤", "领口利落", "不挑人", "袖长合适")
+SHORT_HOOKS_SUMMER = ("薄款不闷", "版型很正", "透气清爽", "不挑人", "袖长合适")
 
 # 第二句（细节）：有卖点写卖点；没有就别硬拼「门襟与走线」
 POINT_LINES = (
@@ -303,27 +305,36 @@ DETAIL_LINES = (
     "{collar}把颈线修饰得很干净，{detail}利落不拖沓。",
     "{collar}搭配{detail}，基础款里少见的精致感。",
     "很喜欢的{collar}设计，配{detail}整件都不显单调。",
-    "小{collar}加上{detail}，细节比路人款高级一档。",
+    "{collar}开得刚刚好，{detail}也做得干净，远看近看都立得住。",
+    "{collar}这一处最见心思，配合{detail}，穿起来一点不呆板。",
+    "{detail}走线整齐，{collar}收得利落，不用刻意打扮也体面。",
 )
 # 标题/画像里没抓到他领型时的兜底句（别硬塞「小常规」这类怪词）
 DETAIL_LINES_NO_COLLAR = (
     "细节用{detail}收得很干净，基础款里少见的精致感。",
     "{detail}做得很利落，整件不显单调。",
     "很耐看的{detail}设计，凑近看才知道质感好在哪。",
-    "做工和{detail}都处理得干净，细节比路人款高级一档。",
+    "做工和{detail}都处理得干净，翻过来看内里也整齐。",
+    "{detail}这一处最容易偷工，这件反而做得挺讲究。",
+    "{detail}收得干脆，衣摆在身上是服帖的那种。",
 )
 FIT_LINES = (
     "{fit}包容度很好，微胖也能穿，{effect}。",
     "{fit}上身不臃肿，{effect}，坐着也不勒。",
     "肩线做得很稳，{fit}自然垂坠，{effect}。",
-    "{fit}藏肉又显高，{effect}，怎么穿都舒服。",
+    "{fit}藏肉又不绷，抬手的动作也不受限，{effect}。",
+    "{fit}的余量给得刚好，里面加一件也不挤，{effect}。",
+    "一上身就是{fit}的轮廓，不堆料，{effect}。",
 )
-EFFECTS = ("显瘦一圈", "比例看着更挺", "遮住小肚腩", "腰线自然就出来了", "视觉上瘦了半码")
+EFFECTS = ("显瘦一圈", "比例看着更挺", "遮住小肚腩", "腰线自然就出来了", "视觉上瘦了半码",
+           "侧面看着很利落", "下摆不鼓包")
 SCENE_LINES = (
     "配{lower}就是{style}那味，通勤约会都撑得住。",
     "搭{lower}再踩双短靴，{style}氛围感直接拉满。",
     "日常出门配{lower}，{style}又不刻意。",
     "换成{lower}也能穿，{style}一套就出门。",
+    "上半身清爽点，配{lower}就很{style}。",
+    "配{lower}站一会儿就能拍，{style}这块没跑。",
 )
 # 春夏款不踩短靴；条数、顺序与 SCENE_LINES 对齐，随机序列不变
 SUMMER_SCENE_LINES = (
@@ -331,30 +342,32 @@ SUMMER_SCENE_LINES = (
     "搭{lower}再踩双小白鞋，{style}氛围感直接拉满。",
     "日常出门配{lower}，{style}又不刻意。",
     "换成{lower}也能穿，{style}一套就出门。",
+    "上半身清爽点，配{lower}就很{style}。",
+    "配{lower}站一会儿就能拍，{style}这块没跑。",
 )
 LOWERS = ("深色半身裙", "阔腿牛仔裤", "直筒西裤", "百褶裙", "黑色打底裤", "亚麻长裤")
 SEASON_TAGS = ("#秋冬穿搭", "#秋日穿搭", "#入冬搭配", "#换季穿搭")
 SUMMER_TAGS = ("#春夏穿搭", "#夏日穿搭", "#换季穿搭")
 
 TITLE_PATTERNS = (
-    "{hook}！{style}{category}",
-    "{hook} {style}{category}太戳了",
-    "{hook}！这件{category}真的绝",
     "{style}{category}｜{hook}",
+    "{style}{category}，{hook}",
+    "{hook}，{style}{category}",
+    "{style}{category}：{hook}",
 )
 # 画像里没有品类时（标题抓不到），用不带品类的句式，避免出现「简约单品」这种怪词
 TITLE_PATTERNS_NO_CAT = (
-    "{hook}！这件真的太好穿了",
-    "{hook}，上身比想的还好看",
-    "{hook}！秋冬就锁死这一件",
-    "{hook} 一眼就心动的那种",
+    "{hook}，细节比想的经得住看",
+    "{hook}，上身比想的还合身",
+    "{hook}，秋冬出门就穿它",
+    "{hook}，随手一穿就立住了",
 )
 # 春夏款兜底标题：不写「秋冬」；条数与 TITLE_PATTERNS_NO_CAT 对齐
 TITLE_PATTERNS_NO_CAT_SUMMER = (
-    "{hook}！这件真的太好穿了",
-    "{hook}，上身比想的还好看",
-    "{hook}！这个夏天就锁死这一件",
-    "{hook} 一眼就心动的那种",
+    "{hook}，细节比想的经得住看",
+    "{hook}，上身比想的还合身",
+    "{hook}，这个夏天就穿它",
+    "{hook}，随手一穿就立住了",
 )
 # 通用钩子里带秋冬口吻的，春夏款不用
 AUTUMN_HOOKS = ("秋冬自带松弛感", "秋日衣橱必备", "一眼心动的软糯感", "软乎乎的质感谁懂")
@@ -421,8 +434,25 @@ def _tags(profile: dict, scene: dict | None, offset: int = 0) -> list[str]:
 
 
 def write(profile: dict, scenes: Iterable[dict] = (), count: int = 3, seed: str = "") -> list[dict]:
-    """生成 count 条 {title, body, topics} 文案变体（逐条换词，避免撞句）。"""
+    """生成 count 条 {title, body, topics} 文案变体（逐条换词，避免撞句）。
+
+    同一次写入里，各篇尽量不再共用同一句（`used_lines`）：以前 4 篇共用 4 条池子，
+    两篇会一字不差地撞「细节比路人款高级一档」那种句子，读起来像模板批量生成。
+    """
     count = max(1, int(count))
+    used_lines: set[str] = set()
+    used_templates: set[str] = set()
+
+    def pick_line(bank, rng):
+        """从池子里挑一条还没用过的句式（都用过了再随机）。"""
+        options = [line for line in bank if line not in used_templates] or list(bank)
+        chosen = rng.choice(options)
+        used_templates.add(chosen)
+        return chosen
+
+    def _pick_fresh(rng, table, used):
+        options = [item for item in table if item not in used]
+        return rng.choice(options or list(table))
     scenes = list(scenes or [])
     rng = random.Random(f"{seed}|{profile.get('title', '')}|{count}")
     season = _season_of(profile)
@@ -471,20 +501,27 @@ def write(profile: dict, scenes: Iterable[dict] = (), count: int = 3, seed: str 
         if not title:
             title = _pick(rng, patterns).format(hook=hook, style=style, category=category)
         used_titles.add(title)
-        if is_bottom:
-            second = (_pick(rng, BOTTOM_PLAIN_LINES) if detail in GENERIC_DETAILS + ("走线",)
-                      else _pick(rng, detail_bank).format(collar=collar, detail=detail))
-            points = selling_points(profile.get("title") or "")
-            if points and rng.random() < 0.6:
-                second = _pick(rng, POINT_LINES).format(point=points[0])
-        else:
-            second = detail_line(rng, profile, collar, has_collar, detail)
-        lines = [
-            material_line(rng, profile, material),
-            second,
-            _pick(rng, fit_bank).format(fit=fit, effect=_pick(rng, effects)),
-            _pick(rng, scene_bank).format(lower=_pick(rng, pairings), style=style),
-        ]
+        # 同一个商品的多篇不能共用同一句（2026-12-19 运营反馈：两篇「做工…高级一档」一字不差）：
+        # 整块重抽最多 6 次，直到四句话都没和前面几篇撞
+        lines = []
+        for _attempt in range(6):
+            if is_bottom:
+                second = (_pick(rng, BOTTOM_PLAIN_LINES) if detail in GENERIC_DETAILS + ("走线",)
+                          else _pick(rng, detail_bank).format(collar=collar, detail=detail))
+                points = selling_points(profile.get("title") or "")
+                if points and rng.random() < 0.6:
+                    second = _pick(rng, POINT_LINES).format(point=points[0])
+            else:
+                second = detail_line(rng, profile, collar, has_collar, detail)
+            lines = [
+                material_line(rng, profile, material),
+                second,
+                pick_line(fit_bank, rng).format(fit=fit, effect=_pick_fresh(rng, effects, used_lines)),
+                pick_line(scene_bank, rng).format(lower=_pick(rng, pairings), style=style),
+            ]
+            if not (set(lines) & used_lines):
+                break
+        used_lines.update(line for line in lines if line)
         scene = scenes[index] if index < len(scenes) else (scenes[-1] if scenes else None)
         variants.append({
             "title": title[:TITLE_LIMIT],

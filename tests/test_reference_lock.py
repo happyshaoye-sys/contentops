@@ -46,6 +46,18 @@ def garment(color=DARK, *, banner=False, model=False, back=False):
     return image
 
 
+def busy_model_photo():
+    """街景背景 + 半身模特（人物贴边）：完整商品规则会拒，人像规则应该认。"""
+    image = Image.new("RGB", (400, 500), (214, 208, 198))
+    draw = ImageDraw.Draw(image)
+    for y in range(0, 500, 25):                     # 背景做杂（浅色街景），模拟真实场景
+        draw.rectangle((0, y, 400, y + 12), fill=(226, 220, 210))
+        draw.rectangle((y * 3 % 400, y, y * 3 % 400 + 60, y + 25), fill=(196, 188, 176))
+    draw.ellipse((160, 30, 240, 130), fill=(212, 160, 130))      # 脸
+    draw.rectangle((120, 120, 280, 500), fill=DARK)              # 同色马甲，贴到底边
+    return image
+
+
 class TempCase(unittest.TestCase):
     def setUp(self):
         import tempfile
@@ -55,6 +67,22 @@ class TempCase(unittest.TestCase):
         path = self.root / name
         image.save(path, "JPEG", quality=93)
         return str(path)
+
+
+class PortraitFallbackTest(TempCase):
+    def test_model_photo_rejected_by_product_rule_is_used_as_b(self):
+        paths = [self.save("flat.jpg", garment()), self.save("street.jpg", busy_model_photo())]
+        self.assertIsNone(generation_reference._candidate(paths[1], (0, 0)))
+        pair = generation_reference.choose_pair(paths)
+        self.assertEqual(pair["a"]["index"], 1)
+        self.assertIsNotNone(pair["b"], "贴边的模特上身图应该被按人像认成 B")
+        self.assertEqual(pair["b"]["index"], 2)
+        self.assertIn("模特上身图", pair["b"]["reason"])
+
+    def test_promo_bar_still_blocks_b(self):
+        paths = [self.save("flat.jpg", garment()), self.save("promo.jpg", garment(model=True, banner=True))]
+        pair = generation_reference.choose_pair(paths)
+        self.assertIsNone(pair["b"], "带促销条的模特图不能定人物")
 
 
 class ChoosePairTest(TempCase):
@@ -159,12 +187,15 @@ class PersonaTest(unittest.TestCase):
         self.assertEqual({buyershow.persona_of(self.connection, "bs-1", PRODUCT, index)
                           for index in range(1, 11)}, {"eu"})
 
-    def test_reference_mode_defaults_to_product(self):
-        self.assertEqual(buyershow.reference_mode(self.connection), "product")
+    def test_reference_mode_defaults_to_model(self):
+        # 2026-12-19 运营反馈「有模特却还是中模」：默认改成有 B 就跟原模特（单图喂 B + A 细节）
+        self.assertEqual(buyershow.reference_mode(self.connection), "model")
         buyershow.db.set_setting(self.connection, "buyershow_reference_mode", "dual")
         self.assertEqual(buyershow.reference_mode(self.connection), "dual")
-        buyershow.db.set_setting(self.connection, "buyershow_reference_mode", "乱写")
+        buyershow.db.set_setting(self.connection, "buyershow_reference_mode", "product")
         self.assertEqual(buyershow.reference_mode(self.connection), "product")
+        buyershow.db.set_setting(self.connection, "buyershow_reference_mode", "乱写")
+        self.assertEqual(buyershow.reference_mode(self.connection), "model")
 
 
 class DualReferenceCliTest(unittest.TestCase):
