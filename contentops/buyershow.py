@@ -1374,10 +1374,10 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
         reference_line = ""
         if dual_reference:
             reference_line = (
-                "两张参考图分工固定：参考图 A 是白底商品图，**只**用于锁定商品——款式、材质（毛绒/毛呢/针织…）、"
+                "两张参考图分工固定：参考图 A 是商品图（白底图或实拍图），**只**用于锁定商品——款式、材质（毛绒/毛呢/针织…）、"
                 "颜色、领型、门襟、纽扣或拉链、抽绳、袖型（无袖就是无袖）、下摆和整体比例，一处都不要改；"
                 "参考图 B 是模特图，**只**用于锁定人物——脸、发型、体型、年龄，把 B 里那位模特换到新场景里。"
-                "Reference A (white-background product shot) defines the GARMENT ONLY — keep its material, colour, "
+                "Reference A (product shot) defines the GARMENT ONLY — keep its material, colour, "
                 "collar, placket, buttons/zipper, drawstrings, sleeve type and hem exactly; never add sleeves or "
                 "change the fabric. Reference B (model shot) defines the PERSON ONLY — face, hair, build, age. ")
         elif person_from_reference:

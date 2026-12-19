@@ -236,7 +236,7 @@ class JimengPostPromptTest(unittest.TestCase):
         self.assertEqual(self.uploads[0][0], "/mat/white-vest.webp")
         self.assertEqual(self.uploads[1][0], "/mat/model-vest.webp")
         self.assertEqual(self.refs_sent[-1], ["res-1", "res-2"])
-        self.assertIn("参考图 A 是白底商品图", prompt)
+        self.assertIn("参考图 A 是商品图（白底图或实拍图）", prompt)
         self.assertIn("参考图 B 是模特图", prompt)
         self.assertNotIn("不沿用参考图的人物", prompt)
         # 用模特图 B 定人物时，场景里写死的人物描述被摘掉

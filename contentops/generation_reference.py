@@ -19,37 +19,58 @@ class Candidate:
     people: int = 1               # 画面里几个模特（搭配图/合影 > 1，不能当正片参考）
 
 
-def _people_count(image):
-    """画面里几个模特：肤色连通域里面积够大的算一张脸。
-
-    2026-12-19：牛仔商务 960249452950 的 A 选中一张「三个模特三人合影」的搭配图，
-    出图跟着画出三个人三套上衣（运营：「出图出的怎么这么乱」）。
-    搭配图/合影不能当正片参考，A 优先单人图，B 只要单人图。
-    """
+def _skin_parts(image):
+    """肤色连通域 [(面积, 质心x, 质心y)]，按 2 像素步长采样。"""
     width, height = image.size
     points = set()
     for y in range(0, height, 2):
         for x in range(0, width, 2):
             r, g, b = image.getpixel((x, y))
-            if r > 95 and g > 40 and b > 20 and r > g > b and r - g > 14 and r - b > 20:
+            # 肤色：比之前的「r>95 且 r>g>b」严一点——深棕/驼色衣服原来也会被当肤色，
+            # 脸和下装连成一片之后就没法数脸了（2026-12-19）
+            if (r > 130 and g > 80 and b > 50 and r > g > b
+                    and 15 < r - g < 80 and 25 < r - b < 130):
                 points.add((x, y))
-    minimum = max(6, int(width * height * 0.0006))
-    found = 0
+    parts = []
     pending = set(points)
     while pending:
         stack = [pending.pop()]
         size = 0
+        sx = sy = 0
         while stack:
             x, y = stack.pop()
             size += 1
+            sx += x
+            sy += y
             for neighbour in ((x - 2, y), (x + 2, y), (x, y - 2), (x, y + 2),
                               (x - 2, y - 2), (x + 2, y + 2), (x - 2, y + 2), (x + 2, y - 2)):
                 if neighbour in pending:
                     pending.remove(neighbour)
                     stack.append(neighbour)
-        if size >= minimum:
-            found += 1
-    return max(1, found)
+        parts.append((size, sx / size, sy / size))
+    return parts
+
+
+def _face_count(image):
+    """画面里几张脸：肤色块里「面积像一张脸（0.08%~12%）且在上三分之一」的算一张。
+
+    2026-12-19：牛仔商务 960249452950 的 A 选中一张「三个模特合影」的搭配图，出图跟着画出三个人；
+    全身照里脸很小（约 0.2% 画幅），特写里脸很大（2%+），所以区间放宽、位置卡上半部；
+    认不出脸（0）不算错，按「一个人」处理，交给别的规则判断。
+    """
+    width, height = image.size
+    total = width * height
+    faces = 0
+    for size, _cx, cy in _skin_parts(image):
+        share = size / total
+        if 0.0008 <= share <= 0.12 and cy < height * 0.35:
+            faces += 1
+    return faces
+
+
+def _people_count(image):
+    """画面里几个人（按脸数；认不出脸时按 1 处理，交给别的规则判断）。"""
+    return max(1, _face_count(image))
 
 
 def _main_component(mask):
@@ -221,9 +242,9 @@ def _portrait(path, stamp):
         return None
     # 脸：画面中上部要有肤色像素（模特图）——没有脸的全是平铺/细节图，不能定人物
     face = image.crop((int(width * .28), int(height * .03), int(width * .72), int(height * .38)))
-    pixels = list(face.getdata())
-    skin = sum(1 for r, g, b in pixels
-               if r > 95 and g > 40 and b > 20 and r > g > b and r - g > 14 and r - b > 20)
+    pixels = list(face.get_flattened_data()) if hasattr(face, "get_flattened_data") else list(face.getdata())
+    skin = sum(1 for r, g, b in pixels if r > 115 and g > 60 and b > 40 and r > g > b
+               and 12 < r - g < 90 and 22 < r - b < 140)
     if skin / max(1, len(pixels)) < 0.05:
         return None
     torso = [image.getpixel((x, y)) for x, y in subject
@@ -314,8 +335,36 @@ def choose_pair(paths):
     sources = _sources(paths)
     candidates = _candidates(sources)
     if not candidates:
-        return {"a": None, "b": None, "candidates": 0, "anchor_color": [],
-                "reason": "没有能看清完整商品的图"}
+        # 2026-12-19：1101705636250 的 5 张主图全是「街拍模特 + 促销条」，没有一张白底/完整商品图
+        # → 原来直接返回「没找到能看清完整商品的参考图」，整批报错。退一步：裁掉底部条幅的实拍模特图
+        # 也能当 A（商品细节靠提示词里的商品锁定），B 复用同一张（人物也来自它）。
+        portraits = []
+        for path, index, stamp in sources:
+            candidate = _portrait(path, stamp)
+            if candidate is None or candidate.people > 2:
+                continue
+            # 退一步当 A 的条件更严：画面里必须真的有一张脸（布料特写不算人）
+            with Image.open(path) as source:
+                thumb = ImageOps.exif_transpose(source).convert("RGB")
+                thumb.thumbnail((128, 128))
+            if _face_count(thumb) < 1:
+                continue
+            portraits.append((path, index, candidate))
+        if not portraits:
+            return {"a": None, "b": None, "candidates": 0, "anchor_color": [],
+                    "reason": "没有能看清完整商品的图"}
+        best = max(portraits, key=lambda entry: (entry[2].center_detail, -entry[1]))
+        notes = "没有白底完整图，用实拍模特图当 A"
+        crop_top = getattr(best[2], "crop_top", 0.0) or 0.0
+        if crop_top:
+            cropped = _cropped_portrait(best[0], crop_top)
+            if cropped is not None:
+                best = (cropped, best[1], best[2])
+                notes += f"（底部促销条已裁掉、保留上方 {round(crop_top * 100)}%）"
+        a_entry = _describe(best, "A", notes)
+        b_entry = dict(a_entry, role="B", reason="A 本身是实拍模特图，人物也取自同一张")
+        return {"a": a_entry, "b": b_entry, "alternates": [], "candidates": len(portraits),
+                "anchor_color": [int(round(value)) for value in best[2].color], "reason": ""}
     anchor = candidates[0][2].color
     same = [entry for entry in candidates
             if sum((a - b) ** 2 for a, b in zip(anchor, entry[2].color)) <= 43 ** 2]

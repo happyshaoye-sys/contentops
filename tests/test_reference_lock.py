@@ -263,14 +263,14 @@ class PersonaPromptTest(unittest.TestCase):
 
     def test_dual_reference_spells_out_roles(self):
         prompt = self.build(person_from_reference=True, dual_reference=True)
-        self.assertIn("参考图 A 是白底商品图", prompt)
+        self.assertIn("参考图 A 是商品图（白底图或实拍图）", prompt)
         self.assertIn("只**用于锁定商品", prompt)
         self.assertIn("参考图 B 是模特图", prompt)
-        self.assertIn("Reference A (white-background product shot) defines the GARMENT ONLY", prompt)
+        self.assertIn("Reference A (product shot) defines the GARMENT ONLY", prompt)
         self.assertIn("Reference B (model shot) defines the PERSON ONLY", prompt)
         # 双参考时不能同时说「不沿用参考图的人物」，也不能把角色段落写两遍
         self.assertNotIn("不沿用参考图的人物", prompt)
-        self.assertEqual(prompt.count("Reference A (white-background product shot)"), 1)
+        self.assertEqual(prompt.count("Reference A (product shot)"), 1)
         # 场景/风格/镜头/动作由文字决定
         self.assertIn("场景、光线、机位、动作和整体风格全部按下面这段文字执行", prompt)
         # 商品结构不能改（毛绒不要画成毛呢、无袖不能加袖子）
