@@ -6,7 +6,8 @@ import * as tasks from "./views/tasks.js";
 import * as materials from "./views/materials.js";
 import * as outputs from "./views/outputs.js";
 import * as imagegen from "./views/buyershow.js";
-import * as flywheel from "./views/flywheel.js";
+// 图文飞轮（原「业务飞轮」）与视频飞轮：两个页面，各自的接口 /api/flywheel* 与 /api/video-flywheel*
+import * as textFlywheel from "./views/textFlywheel.js";
 import * as videoFlywheel from "./views/videoFlywheel.js";
 // ⚠️ 文件名不能叫 buyerShow.js：Windows 不区分大小写，会直接覆盖上面的 buyershow.js（已踩过一次）
 import * as buyerShow from "./views/imageLab.js";
@@ -20,7 +21,7 @@ import * as settings from "./views/settings.js";
 
 const ROUTES = [
   { group: "生产", code: "overview", label: "总览看板", icon: "◧", view: overview, subtitle: "共享能力层与五大业务模块的实时状态" },
-  { group: "生产", code: "flywheel", label: "业务飞轮", icon: "↻", view: flywheel, subtitle: "按商品 GMV 和搜推空位排期，跟踪出图与发布结果" },
+  { group: "生产", code: "text-flywheel", label: "图文飞轮", icon: "↻", view: textFlywheel, subtitle: "按商品 GMV 和搜推空位排期出图，跟踪提交搜推的结果" },
   { group: "生产", code: "video-flywheel", label: "视频飞轮", icon: "⇄", view: videoFlywheel, subtitle: "每天定点扫视频目录 · 款号→商品ID→近7日GMV · 自动发光合" },
   { group: "生产", code: "tasks", label: "视频成片任务", icon: "▤", view: tasks, subtitle: "内容中心/搜推视频那条老链路 · 任务状态机 · 变体轨道 · 位置规格" },
   { group: "生产", code: "outputs", label: "成片与查重", icon: "◫", view: outputs, subtitle: "帧级画面相似度与文案相似度预检" },
@@ -263,7 +264,8 @@ async function renderRoute({ scroll = true } = {}) {
 }
 
 /** 旧链接/code 兼容：publish → tasks；buyershow（原买家秀生产线）→ imagegen */
-const ALIASES = { publish: "tasks", buyershow: "imagegen", "buyer-show": "buyer" };
+const ALIASES = { publish: "tasks", buyershow: "imagegen", "buyer-show": "buyer",
+  flywheel: "text-flywheel" };
 
 export function goto(code) {
   code = ALIASES[code] || code;

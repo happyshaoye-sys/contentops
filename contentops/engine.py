@@ -2023,7 +2023,7 @@ def finish_page_mtop(connection, row, result):
 
 
 def enqueue_flywheel_slots(connection, shop_id, product_ids, day, *, preflight=False):
-    """业务飞轮：让扩展批量读这些商品的搜推坑位（mtop 接口，不开标签页）。"""
+    """图文飞轮：让扩展批量读这些商品的搜推坑位（mtop 接口，不开标签页）。"""
     payload = {"shop_id": shop_id, "day": day, "product_ids": list(product_ids), "preflight": preflight}
     if preflight:
         payload.update(flywheel.validate_shop(connection, shop_id))
@@ -2032,7 +2032,7 @@ def enqueue_flywheel_slots(connection, shop_id, product_ids, day, *, preflight=F
         "INSERT INTO rpa_queue VALUES (?, '', ?, 'flywheel_slots', ?, 'queued', NULL, '',"
         " '{}', ?, ?)",
         (rpa_id, shop_id, json.dumps(payload, ensure_ascii=False), db.now(), db.now()))
-    db.log(connection, shop_id, "rpa", "业务飞轮 · 坑位快照", "排队",
+    db.log(connection, shop_id, "rpa", "图文飞轮 · 坑位快照", "排队",
            detail=f"{day} 共 {len(product_ids)} 个商品")
     return rpa_id
 
@@ -2057,7 +2057,7 @@ def finish_flywheel_slots(connection, row, result):
                        ("done" if state == "ok" else "failed",
                         json.dumps(_trim_result(result), ensure_ascii=False)[:60000], db.now(),
                         row["rpa_id"]))
-    db.log(connection, row["shop_id"], "rpa", "业务飞轮 · 坑位快照",
+    db.log(connection, row["shop_id"], "rpa", "图文飞轮 · 坑位快照",
            "成功" if state == "ok" else "失败", detail=detail[:400])
     return state == "ok", detail[:200]
 
@@ -2951,11 +2951,11 @@ def worker(stop_event=None):
             LOGGER.error("调度循环异常\n%s", traceback.format_exc())
             busy = False
         try:
-            # 业务飞轮：读当天落地文件、按滚动 GMV 建批、逐篇排队提交搜推。
+            # 图文飞轮：读当天落地文件、按滚动 GMV 建批、逐篇排队提交搜推。
             # 它自己开连接并 BEGIN IMMEDIATE，放在上面的写事务提交之后再跑，免得抢锁。
             busy = flywheel.tick() or busy
         except Exception:  # noqa: BLE001
-            LOGGER.error("业务飞轮异常\n%s", traceback.format_exc())
+            LOGGER.error("图文飞轮异常\n%s", traceback.format_exc())
         try:
             # 视频飞轮：每天北京时间定点（默认 23:00）扫视频目录，按款号+7 日 GMV 匹配商品，自动发光合。
             busy = video_flywheel.tick() or busy

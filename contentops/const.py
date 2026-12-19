@@ -204,8 +204,8 @@ DEFAULTS = {
     "newproduct_window_days": 30,
     "newproduct_daily_max": 50,          # 新品报名每天最多提报多少条（平台单日也有额度，超了会提示换日期）
     "follow_cooldown_days": 7,
-    "flywheel_min_gmv": 500.0,           # 业务飞轮：滚动 GMV 门槛（元），超过才排图
-    "flywheel_gmv_days": 7,              # 业务飞轮：GMV 滚动窗口天数（1 = 只看当天）
+    "flywheel_min_gmv": 500.0,           # 图文飞轮：滚动 GMV 门槛（元），超过才排图
+    "flywheel_gmv_days": 7,              # 图文飞轮：GMV 滚动窗口天数（1 = 只看当天）
     "buyershow_copy_wait": 45,           # 素材大师文案等待预算（秒），到点用本地稿补缺
     # 参考图喂法：dual=白底图 A 锁商品 + 模特图 B 锁人物（默认，两张一起传）｜product=只传白底图 A
     "buyershow_reference_mode": "dual",

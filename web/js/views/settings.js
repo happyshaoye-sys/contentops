@@ -26,8 +26,8 @@ const SETTING_FIELDS = [
   ["opportunity_per_trend", "每商机最多提报件数", "单个商机一次最多提报几个商品（面板默认勾 10 条）", "int"],
   ["opportunity_batch_max", "单批最多提报件数", "平台接口单批上限 50 件，一批累计不超过该值", "int"],
   ["follow_cooldown_days", "关注触达冷却天数", "同一人群在该天数内不重复触达", "int"],
-  ["flywheel_min_gmv", "业务飞轮 GMV 门槛（元）", "滚动窗口内 GMV 超过该值的商品才排图，默认 500", "float"],
-  ["flywheel_gmv_days", "业务飞轮 GMV 滚动天数", "1 = 只看当天；7 = 近 7 日累计（默认）", "int"],
+  ["flywheel_min_gmv", "图文飞轮 GMV 门槛（元）", "滚动窗口内 GMV 超过该值的商品才排图，默认 500", "float"],
+  ["flywheel_gmv_days", "图文飞轮 GMV 滚动天数", "1 = 只看当天；7 = 近 7 日累计（默认）", "int"],
   ["buyershow_copy_wait", "素材大师文案等待预算（秒）", "到点没回就用本地稿补齐缺的几套，10–180 秒；默认 45", "int"],
 ];
 

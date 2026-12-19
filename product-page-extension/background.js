@@ -828,7 +828,7 @@ async function runItem(item) {
     return;
   }
   if (item.action === "flywheel_slots") {
-    // 业务飞轮：批量读搜推坑位（mtop 接口，不开标签页）
+    // 图文飞轮：批量读搜推坑位（mtop 接口，不开标签页）
     await runFlywheelSlots(item, config, payload);
     return;
   }
@@ -12198,7 +12198,7 @@ async function runPageMtop(item, config, payload) {
 }
 
 
-/** 业务飞轮 · 坑位快照：读商品在素材中心「搜推素材」的坑位（已用/上限），只读。
+/** 图文飞轮 · 坑位快照：读商品在素材中心「搜推素材」的坑位（已用/上限），只读。
  *  接口 mtop.taobao.feeds.material.item.list：condition.itemIds 一批最多 10 个，
  *  data.model.data[] 带 maxSlotLimit / selfContentCount。
  *  两条通道：

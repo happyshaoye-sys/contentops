@@ -1,3 +1,6 @@
+// 图文飞轮（原「业务飞轮」）：滚动 GMV + 搜推空位 → 建买家秀批（生图中心）→ 逐篇提交搜推。
+// 内部标识一律叫 flywheel（接口 /api/flywheel*、表 flywheel_*、路由 code text-flywheel），
+// 只有显示名是「图文飞轮」。
 import { api } from "../api.js";
 import { chip, confirmAction, esc, field, fmt, notice, table, toast } from "../ui.js";
 
@@ -113,7 +116,7 @@ export async function render(root, ctx) {
 
   const url = "/api/flywheel?shop=" + encodeURIComponent(shop);
   let status = await api.get(url);
-  if (ctx.state.route !== "flywheel" || ctx.state.shop !== shop) return;
+  if (ctx.state.route !== "text-flywheel" || ctx.state.shop !== shop) return;
   if (!drafts.has(shop)) drafts.set(shop, { day: status.day, files: {} });
   const draft = drafts.get(shop);
   const yesterday = new Date(Date.parse(status.day) - 86400000).toISOString().slice(0, 10);
