@@ -7,7 +7,8 @@ rem  Usage:
 rem    "????.cmd"            -> start server (if needed) + open GUI in Chrome
 rem    "????.cmd" server     -> start server only, do not touch Chrome
 rem    "????.cmd" browser    -> server must be running already; just open Chrome
-rem    "????.cmd" stop       -> stop the server (kills python running server.py)
+rem    "????.cmd" stop       -> stop this workspace's server
+rem    "????.cmd" restart    -> stop and start this workspace's server
 rem
 rem  Note: "stop" is an ARGUMENT, not a file name - run it from cmd, e.g.
 rem        launcher.cmd stop      (double-clicking cannot pass arguments)
@@ -20,6 +21,11 @@ set "BASE=http://127.0.0.1:%PORT%/"
 
 rem ---- stop mode: no python needed, go straight to the stop branch ----
 if /i "%MODE%"=="stop" goto :stop
+if /i "%MODE%"=="restart" (
+  call :stop
+  if errorlevel 1 exit /b 1
+  set "MODE=server"
+)
 
 rem ---- pick a python that exists ----
 set "PY="
@@ -103,9 +109,6 @@ echo        If the extension shows as outdated, reload it in chrome://extensions
 exit /b 0
 
 :stop
-rem ---- only kill python/pythonw whose command line mentions server.py ----
 echo [..] stopping contentops server
-powershell -NoProfile -Command "$found=$false; Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine -match 'server\.py' } | ForEach-Object { $found=$true; Write-Host ('  kill PID ' + $_.ProcessId); Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; if(-not $found){ Write-Host '  none running' }"
-if exist "%ROOT%data\server.lock" del /q "%ROOT%data\server.lock" >nul 2>&1
-echo [OK] stopped
-exit /b 0
+powershell -NoProfile -File "%ROOT%tools\stop_contentops.ps1" -Port %PORT%
+exit /b %ERRORLEVEL%

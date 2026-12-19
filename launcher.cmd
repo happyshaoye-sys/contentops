@@ -9,6 +9,7 @@ rem    launcher             -> start server (if needed) + open GUI in Chrome
 rem    launcher server      -> start server only, do not touch Chrome
 rem    launcher browser     -> server must be running already; only open Chrome
 rem    launcher stop        -> stop the server
+rem    launcher restart     -> restart the server without touching Chrome
 rem ============================================================
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
@@ -19,6 +20,11 @@ set "BASE=http://127.0.0.1:%PORT%/"
 set "HEALTH=%BASE%api/health"
 
 if /i "%MODE%"=="stop" goto :stop
+if /i "%MODE%"=="restart" (
+  call :stop
+  if errorlevel 1 exit /b 1
+  set "MODE=server"
+)
 
 rem ---- python ----
 set "PY="
@@ -159,7 +165,5 @@ exit /b %errorlevel%
 
 :stop
 echo [..] stopping contentops server
-powershell -NoProfile -Command "$found=$false; Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine -match 'server\.py' } | ForEach-Object { $found=$true; Write-Host ('  kill PID ' + $_.ProcessId); Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; if(-not $found){ Write-Host '  none running' }"
-if exist "%ROOT%data\server.lock" del /q "%ROOT%data\server.lock" >nul 2>&1
-echo [OK] stopped
-exit /b 0
+powershell -NoProfile -File "%ROOT%tools\stop_contentops.ps1" -Port %PORT%
+exit /b %ERRORLEVEL%
