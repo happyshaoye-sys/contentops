@@ -18,7 +18,7 @@ CHINA_TZ = timezone(timedelta(hours=8))
 PUBLISH_MODE = "flywheel_soutui"
 GMV_DAYS_LIMIT = 90
 SLOT_PROBE_MAX = 300
-DAILY_MIN_GMV = Decimal("500")
+TAGGED_MIN_GMV = Decimal("500")
 SLOT_CHECK_MAX_AGE = timedelta(minutes=5)
 _next_intake = 0.0
 _source_errors = {}
@@ -133,28 +133,31 @@ def _reservations(connection, shop, day, *, exclude_day=None):
     return reservations
 
 
-def _candidate_totals(connection, shop, day, document, categories, gmv_day):
-    options = gmv_options(connection)
+def _candidate_totals(connection, shop, day, document, categories, gmv_day, gmv_days):
     if categories is None:
+        options = gmv_options(connection)
         _store_gmv(connection, shop, day, document)
         totals, window = _gmv_window(connection, shop, day, options["days"])
         return totals, window, options["min_gmv"]
     gmv_day = validate_day(gmv_day)
+    if type(gmv_days) is not int or gmv_days not in (1, 7):
+        raise ValueError("GMV 范围请选择单日或近 7 天")
     if gmv_day > day:
         raise ValueError("GMV 统计日不能晚于坑位快照日")
-    if any(stats_day and stats_day != gmv_day for stats_day, _ in _as_document(document)):
-        raise ValueError("请提供所选统计日的商品 GMV")
+    start = (date.fromisoformat(gmv_day) - timedelta(days=gmv_days - 1)).isoformat()
+    if any(stats_day and not start <= stats_day <= gmv_day for stats_day, _ in _as_document(document)):
+        raise ValueError("商品 GMV 日期不在所选统计范围内")
     _store_gmv(connection, shop, gmv_day, document)
-    totals, window = _gmv_window(connection, shop, gmv_day, 1)
+    totals, window = _gmv_window(connection, shop, gmv_day, gmv_days)
     if not window["covered_days"]:
-        raise ValueError(f"还没有 {gmv_day} 的商品 GMV")
+        raise ValueError("所选统计范围还没有商品 GMV")
     window.update(tagged_products=len(categories), matched_gmv=len(totals.keys() & categories.keys()))
-    return {pid: totals[pid] for pid in categories if pid in totals}, window, DAILY_MIN_GMV
+    return {pid: totals[pid] for pid in categories if pid in totals}, window, TAGGED_MIN_GMV
 
 
-def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_day=None):
-    """GMV 先按统计日落库，再按滚动窗口求和；一个空位排一套图（1:1，单商品封顶 MAX_COUNT）。"""
-    totals, window, minimum = _candidate_totals(connection, shop, day, document, categories, gmv_day)
+def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_day=None, gmv_days=1):
+    """按所选日期范围汇总商品 GMV，再按空位计算套数。"""
+    totals, window, minimum = _candidate_totals(connection, shop, day, document, categories, gmv_day, gmv_days)
     window["min_gmv"] = _money_text(minimum)
     reservations = _reservations(connection, shop, day)
     eligible = sorted((pid for pid in totals if totals[pid] > minimum),
@@ -177,12 +180,14 @@ def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_da
     plan = {"day": day, "products": selected, "total": sum(row["count"] for row in selected),
             "matched": len(eligible) - missing, "missing_slots": missing,
             "deferred_products": len(products) - len(selected), "window": window}
+    if categories is not None:
+        plan["supports_selection"] = True
     plan["plan_id"] = hashlib.sha256(json.dumps([shop, plan], sort_keys=True).encode()).hexdigest()
     return plan
 
 
 def queue_day(connection, shop, day, gmv, slots, *, expected_plan=None, automatic=False,
-              categories=None, gmv_day=None):
+              categories=None, gmv_day=None, gmv_days=1, selected_product_ids=None):
     if day != business_day():
         raise ValueError("只可执行当前业务日的坑位快照")
     connection.execute("BEGIN IMMEDIATE")
@@ -192,9 +197,18 @@ def queue_day(connection, shop, day, gmv, slots, *, expected_plan=None, automati
     if automatic and not connection.execute(
             "SELECT 1 FROM flywheel_policy WHERE shop_id=? AND auto=1", (shop,)).fetchone():
         return None
-    plan = make_plan(connection, shop, day, gmv, slots, categories=categories, gmv_day=gmv_day)
+    plan = make_plan(connection, shop, day, gmv, slots, categories=categories, gmv_day=gmv_day, gmv_days=gmv_days)
     if expected_plan is not None and expected_plan != plan["plan_id"]:
         return None
+    if selected_product_ids is not None:
+        if (not isinstance(selected_product_ids, list) or not selected_product_ids
+                or any(not isinstance(pid, str) for pid in selected_product_ids)):
+            raise ValueError("请至少勾选一个商品")
+        chosen = set(selected_product_ids)
+        if not chosen <= {item["product_id"] for item in plan["products"]} or len(chosen) != len(selected_product_ids):
+            raise ValueError("勾选的商品无效，请重新预览排期")
+        plan["products"] = [item for item in plan["products"] if item["product_id"] in chosen]
+        plan["total"] = sum(item["count"] for item in plan["products"])
     phase = "queued" if plan["total"] else "skipped"
     window = plan["window"]
     detail = ("等待生图中心建立批次" if plan["total"] else
@@ -416,9 +430,9 @@ def _publish_ready(connection, row):
     return True
 
 
-def slot_candidates(connection, shop, day, gmv=None, *, categories=None, gmv_day=None):
+def slot_candidates(connection, shop, day, gmv=None, *, categories=None, gmv_day=None, gmv_days=1):
     """要探测坑位的商品：滚动 GMV 超过门槛的商品，按 GMV 降序，最多 SLOT_PROBE_MAX 个。"""
-    totals, _, minimum = _candidate_totals(connection, shop, day, gmv or [], categories, gmv_day)
+    totals, _, minimum = _candidate_totals(connection, shop, day, gmv or [], categories, gmv_day, gmv_days)
     ranked = sorted((pid for pid in totals if totals[pid] > minimum),
                     key=lambda pid: (-totals[pid], pid))
     return ranked[:SLOT_PROBE_MAX], len(ranked)

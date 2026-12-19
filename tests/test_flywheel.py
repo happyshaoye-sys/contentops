@@ -185,6 +185,47 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM flywheel_days").fetchone()[0], 0)
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM rpa_queue").fetchone()[0], 0)
 
+    def test_tagged_seven_days_uses_same_window_for_preview_and_slot_probe(self):
+        cutoff = date.fromisoformat(self.yesterday)
+        first = (cutoff - timedelta(days=6)).isoformat()
+        too_old = (cutoff - timedelta(days=7)).isoformat()
+        categories = {pid: ["搜推高价值"] for pid in ("100001", "100002", "100003", "100004")}
+        reports = self.gmv([("100001", 301, first), ("100001", 200, self.yesterday),
+                            ("100002", 300, first), ("100002", 200, self.yesterday),
+                            ("100003", 1000, too_old), ("100003", 1000, self.day),
+                            ("100004", 900, self.yesterday), ("100005", 900, self.yesterday)], days=9)
+        flywheel.make_plan(self.c, SHOP, self.day, reports, {})
+        options = {"categories": categories, "gmv_day": self.yesterday, "gmv_days": 7}
+        plan = flywheel.make_plan(self.c, SHOP, self.day, [], {"100001": 2, "100004": 0}, **options)
+        self.assertTrue(plan["supports_selection"])
+        self.assertEqual((plan["window"]["start"], plan["window"]["end"], plan["window"]["covered_days"]),
+                         (first, self.yesterday, 2))
+        self.assertEqual([(row["product_id"], row["gmv"]) for row in plan["products"]], [("100001", "501")])
+        self.assertEqual(flywheel.slot_candidates(self.c, SHOP, self.day, **options), (["100004", "100001"], 2))
+
+    def test_queued_selection_controls_preflight_products_and_counts(self):
+        slots = {"100001": 4, "100002": 2}
+        categories = {pid: ["搜推高价值"] for pid in slots}
+        report = self.gmv([("100001", 900, self.yesterday), ("100002", 800, self.yesterday)])
+        options = {"categories": categories, "gmv_day": self.yesterday, "gmv_days": 7}
+        plan = flywheel.make_plan(self.c, SHOP, self.day, report, slots, **options)
+        self.c.commit()
+        for invalid in ([], ["100003"], ["100002", "100002"]):
+            with self.assertRaises(ValueError):
+                flywheel.queue_day(self.c, SHOP, self.day, [], slots, expected_plan=plan["plan_id"],
+                                   selected_product_ids=invalid, **options)
+            self.c.rollback()
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM flywheel_days").fetchone()[0], 0)
+        result = flywheel.queue_day(self.c, SHOP, self.day, [], slots, expected_plan=plan["plan_id"],
+                                    selected_product_ids=["100002"], **options)
+        self.assertEqual(result["planned"], 2)
+        row = self.c.execute("SELECT * FROM flywheel_days").fetchone()
+        queued = json.loads(row["plan"])
+        self.assertEqual([item["product_id"] for item in queued["products"]], ["100002"])
+        with patch.object(engine, "enqueue_flywheel_slots", return_value="check") as check:
+            self.assertTrue(flywheel._start_batch(self.c, row))
+            check.assert_called_once_with(self.c, SHOP, ["100002"], self.day, preflight=True)
+
     def test_generation_waits_for_fresh_check_then_reduces_to_verified_slots(self):
         plan = {"products": [{"product_id": "100001", "count": 5}, {"product_id": "100002", "count": 3}],
                 "total": 8}

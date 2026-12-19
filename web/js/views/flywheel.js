@@ -51,19 +51,24 @@ function fileField(label, name, draft, hint) {
     <small data-fw-name="${name}">${esc(picked ? `${picked.name}（${size}）` : "尚未选择")}</small>`, hint);
 }
 
-function previewMarkup(preview) {
+function previewMarkup(preview, selected) {
   const { products, total, matched, missing_slots: missingSlots, window: win } = preview;
   const deferred = preview.deferred_products || 0;
+  const rolling = win.days > 1;
+  const period = rolling ? `${win.start} 至 ${win.end}` : win.end;
+  const coverage = rolling ? ` · 已有 ${fmt.n(win.covered_days)}/${fmt.n(win.days)} 天 GMV 数据${win.covered_days < win.days ? "，按已入库日期累计" : ""}` : "";
   return `
     <div class="card">
       <div class="card-head"><div><h3>排期预览</h3>
-        <p>${esc(win?.end || "")} 商品 GMV 超过 ${fmt.money(win?.min_gmv ?? 0)}，查到坑位 ${fmt.n(matched)} 个 · 缺坑位数据 ${fmt.n(missingSlots)} 个 · 计划 ${fmt.n(total)} 套${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
-        <p>${fmt.n(win?.tagged_products || 0)} 个带标签商品 · ${fmt.n(win?.matched_gmv || 0)} 个匹配到当日 GMV。实际生图前复查空位。</p>
-      </div></div>
+        <p>${esc(period)} ${rolling ? "累计" : "单日"} GMV 超过 ${fmt.money(win.min_gmv)}${coverage}</p>
+        <p>候选 ${fmt.n(products.length)} 个商品 · 共 ${fmt.n(total)} 套 · 查到坑位 ${fmt.n(matched)} 个 · 缺坑位数据 ${fmt.n(missingSlots)} 个${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
+        <p data-fw-selection aria-live="polite"></p>
+      </div>${products.length ? `<label class="check-field"><input type="checkbox" data-fw-pick-all> 全选候选商品</label>` : ""}</div>
       ${table([
+        { label: "勾选", render: (row) => `<input type="checkbox" data-fw-pick="${esc(row.product_id)}" aria-label="勾选商品 ${esc(row.product_id)}"${selected.has(row.product_id) ? " checked" : ""}>` },
         { label: "商品 ID", key: "product_id" },
         { label: "素材中心标签", render: (row) => esc((row.tags || []).join("、")) },
-        { label: "单日 GMV", align: "right", render: (row) => fmt.money(row.gmv) },
+        { label: rolling ? "近 7 天 GMV" : "单日 GMV", align: "right", render: (row) => fmt.money(row.gmv) },
         { label: "快照空位", key: "available", align: "right" },
         { label: "已预留", key: "reserved", align: "right" },
         { label: "计划套数", key: "count", align: "right" },
@@ -113,23 +118,29 @@ export async function render(root, ctx) {
   const draft = drafts.get(shop);
   const yesterday = new Date(Date.parse(status.day) - 86400000).toISOString().slice(0, 10);
   draft.gmvDay ||= status.latest_gmv_day || yesterday;
+  draft.gmvDays ||= 1;
+  draft.selected ||= new Set();
   root.innerHTML = `
     <section class="grid" data-flywheel>
       <div class="card">
         <div class="card-head"><div><h3>手动排期</h3>
-          <p>按商品 ID 合并素材中心的四类标签，筛选单日 GMV 超过 500 元且有空位的商品。一个空位排一套图。</p>
+          <p>匹配素材中心标签，筛选 GMV 超过 500 元且有空位的商品。一个空位排一套图。</p>
         </div></div>
         <div class="card-body grid">
           <div class="field-row">
             ${field("分类和坑位快照日期",
               `<input type="date" data-fw-day max="${esc(status.day)}" value="${esc(draft.day)}">`)}
-            ${field("GMV 统计日",
+            ${field("GMV 统计截止日",
               `<input type="date" data-fw-gmv-day max="${esc(draft.day)}" value="${esc(draft.gmvDay)}">`,
-              "选择要匹配的单日，同一天重新上传会覆盖该日 GMV。")}
+              "单日只查这一天。近 7 天包含截止日及前 6 天。")}
+            ${field("GMV 统计范围", `<select data-fw-gmv-days>
+              <option value="1"${draft.gmvDays === 1 ? " selected" : ""}>单日</option>
+              <option value="7"${draft.gmvDays === 7 ? " selected" : ""}>近 7 天累计</option>
+            </select>`)}
           </div>
           <div class="field-row">
             ${fileField("商品 GMV（CSV 或 .xlsx）", "gmv", draft,
-              "需要商品 ID、商品 GMV 两列；Excel 数字 ID 也认。传过一次就落库了，当天可不重传；也可放到 data/flywheel/<店铺>/<日期>/gmv.csv")}
+              "需要商品 ID 和商品 GMV。上传多天数据时加上统计日期，每个商品每天一行。同一天重新上传会覆盖该日数据。")}
             ${fileField("搜推坑位快照（可留空）", "slots", draft,
               "一般不用传：点「拉坑位快照」自动生成。手动传需要 商品 ID + 空余坑位，或 已用坑位 + 坑位上限；不传就用当天目录的 slots.csv")}
             ${fileField("商品分类 CSV（可留空）", "categories", draft,
@@ -162,32 +173,58 @@ export async function render(root, ctx) {
   let busy = false;
   let notes = [];
 
+  function selectedProducts() {
+    return (draft.preview?.products || []).filter((row) => draft.selected.has(row.product_id));
+  }
+
   function syncControls() {
     const startedToday = status.runs?.some((run) => run.day === status.day);
     const dated = draft.day && draft.gmvDay && draft.gmvDay <= draft.day;
     section.querySelector('[data-act="fw-categories"]').disabled = busy || draft.day !== status.day;
     section.querySelector('[data-act="fw-preview"]').disabled = busy || !dated;
     section.querySelector('[data-act="fw-slots"]').disabled = busy || !dated;
+    const rows = selectedProducts();
     section.querySelector('[data-act="fw-start"]').disabled =
-      busy || startedToday || draft.day !== status.day || !(draft.preview?.total > 0);
-    section.querySelectorAll('input, [data-act="fw-policy"], [data-act="fw-refresh"]')
+      busy || startedToday || draft.day !== status.day || !draft.preview?.supports_selection || !rows.length;
+    section.querySelectorAll('input, select, [data-act="fw-policy"], [data-act="fw-refresh"]')
       .forEach((control) => { control.disabled = busy; });
+    const summary = previewHost.querySelector("[data-fw-selection]");
+    const all = previewHost.querySelector("[data-fw-pick-all]");
+    if (summary) summary.textContent = `已勾选 ${fmt.n(rows.length)} 个商品 · 计划 ${fmt.n(rows.reduce((sum, row) => sum + row.count, 0))} 套`;
+    if (all) {
+      all.checked = rows.length === draft.preview.products.length;
+      all.indeterminate = rows.length > 0 && !all.checked;
+    }
   }
 
   function paintPreview() {
     previewHost.hidden = !draft.preview;
-    previewHost.innerHTML = draft.preview ? previewMarkup(draft.preview) : "";
+    previewHost.innerHTML = draft.preview ? previewMarkup(draft.preview, draft.selected) : "";
     syncControls();
   }
 
   section.addEventListener("change", async (event) => {
     const input = event.target;
-    if (input.matches("[data-fw-day]")) {
+    if (input.matches("[data-fw-pick-all]")) {
+      for (const box of previewHost.querySelectorAll("[data-fw-pick]")) box.checked = input.checked;
+      draft.selected = new Set(input.checked ? draft.preview.products.map((row) => row.product_id) : []);
+      syncControls();
+      return;
+    } else if (input.matches("[data-fw-pick]")) {
+      if (input.checked) draft.selected.add(input.dataset.fwPick);
+      else draft.selected.delete(input.dataset.fwPick);
+      syncControls();
+      return;
+    } else if (input.matches("[data-fw-day]")) {
       draft.day = input.value;
       section.querySelector("[data-fw-gmv-day]").max = draft.day;
     } else if (input.matches("[data-fw-gmv-day]")) {
       draft.gmvDay = input.value;
+    } else if (input.matches("[data-fw-gmv-days]")) {
+      draft.gmvDays = Number(input.value);
     } else if (input.matches("[data-fw-file]")) {
+      draft.preview = null;
+      paintPreview();
       const name = input.dataset.fwFile;
       const file = input.files[0] || null;
       const label = section.querySelector('[data-fw-name="' + name + '"]');
@@ -217,7 +254,7 @@ export async function render(root, ctx) {
   });
 
   async function payload(extra = {}, keys = ["gmv", "slots", "categories"]) {
-    const body = { shop, day: draft.day, gmv_day: draft.gmvDay, ...extra };
+    const body = { shop, day: draft.day, gmv_day: draft.gmvDay, gmv_days: draft.gmvDays, ...extra };
     const read = draft.read || {};
     for (const [key, field] of [["gmv", "gmv_file"], ["slots", "slots_file"], ["categories", "categories_file"]]) {
       if (!keys.includes(key)) continue;
@@ -264,7 +301,13 @@ export async function render(root, ctx) {
     syncControls();
     try {
       if (action === "fw-preview") {
-        draft.preview = await api.post("/api/flywheel/plan", await payload());
+        const preview = await api.post("/api/flywheel/plan", await payload());
+        if (!preview.supports_selection || preview.window.days !== draft.gmvDays) {
+          draft.preview = null;
+          throw new Error("中台尚未加载新版排期，请重启中台后刷新页面");
+        }
+        draft.preview = preview;
+        draft.selected.clear();
       } else if (action === "fw-categories") {
         const result = await api.post("/api/flywheel/categories", { shop, day: draft.day });
         toast(result.message, "ok");
@@ -285,13 +328,17 @@ export async function render(root, ctx) {
         // 只要 GMV（坑位快照是这条链路自己去读的），带上上传的 GMV 让中台算达标商品
         const body = await payload({}, ["gmv", "categories"]);
         const result = await api.post("/api/flywheel/slots", body);
+        draft.preview = null;
         toast(result.message || "已排队读取坑位快照", "ok");
         await refresh();
       } else if (action === "fw-start") {
-        const accepted = await confirmAction("启动 " + draft.day + " 的排期？计划生成 "
-          + fmt.n(draft.preview.total) + " 套，出图后将排队提交搜推。", { okText: "启动排期" });
+        const rows = selectedProducts();
+        const total = rows.reduce((sum, row) => sum + row.count, 0);
+        const accepted = await confirmAction(`启动 ${draft.day} 的排期？已勾选 ${fmt.n(rows.length)} 个商品，计划生成 ${fmt.n(total)} 套，出图后将排队提交搜推。`, { okText: "启动排期" });
         if (!accepted || !section.isConnected) return;
-        await api.post("/api/flywheel/start", { ...await payload(), plan_id: draft.preview.plan_id });
+        await api.post("/api/flywheel/start", await payload({
+          plan_id: draft.preview.plan_id, selected_product_ids: rows.map((row) => row.product_id),
+        }));
         draft.preview = null;
         toast("已提交当天排期", "ok");
         await refresh();
