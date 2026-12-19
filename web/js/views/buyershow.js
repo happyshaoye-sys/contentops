@@ -330,6 +330,13 @@ function postLabel(post) {
   return isSoutuiMerge(post) ? `合并篇 ${idx}` : `第 ${idx} 篇`;
 }
 
+function postImageLabel(post, index, reason) {
+  const source = post.soutui_sources?.[index];
+  return `${postLabel(post)} · 第 ${index + 1} 张`
+    + (source ? ` · 来自第 ${source.idx} 篇第 ${source.image_number} 张` : "")
+    + (reason ? ` · 搜推提示：${reason}` : "");
+}
+
 function soutuiButtons(row) {
   return `<button class="btn btn-sm" data-act="bs-soutui-image" data-id="${esc(row.run_id)}"
     data-pid="${esc(row.product_id)}" data-idx="${esc(row.idx)}" data-dry="1">搜推图文自检</button>
@@ -345,11 +352,8 @@ function postThumbs(post) {
   const key = `${post.product_id}:${post.idx}`;
   return `<div class="bs-thumbs">${urls.map((url, i) => {
     const reason = images[i + 1];
-    const source = post.soutui_sources?.[i];
-    const label = `${postLabel(post)} · 第 ${i + 1} 张`
-      + (source ? ` · 来自第 ${source.idx} 篇第 ${source.image_number} 张` : "")
-      + (reason ? ` · 搜推提示：${reason}` : "");
-    return `<div class="bs-thumb"><button type="button" data-bs-preview="${esc(url)}"
+    const label = postImageLabel(post, i, reason);
+    return `<div class="bs-thumb"><button type="button" data-bs-preview="${esc(url)}" data-bs-pid="${esc(post.product_id)}"
       title="商品 ${esc(post.product_id)} · ${esc(label)}" aria-label="放大${esc(label)}"
       class="${reason ? "bs-flagged" : ""}">
       <img src="${esc(thumbSrc(url))}" alt="${esc(label)}" loading="lazy" />
@@ -599,13 +603,13 @@ function detailCard(detail) {
             const { keep } = imageSelection(post);
             const images = soutuiIssue(post).images || {};
             return (post.image_urls || []).map((url, index) => `
-            <figure class="bs-item" title="${index === 0 ? '商品 ' + esc(post.product_id) + ' · ' + esc(postLabel(post)) + ' · 共 ' + fmt.n((post.image_urls || []).length) + ' 张' : ''}"${index === 0 ? ' style="cursor:help"' : ''}>
+            <figure class="bs-item" data-pid="${esc(post.product_id)}" data-idx="${esc(post.idx)}" title="${index === 0 ? '商品 ' + esc(post.product_id) + ' · ' + esc(postLabel(post)) + ' · 共 ' + fmt.n((post.image_urls || []).length) + ' 张' : ''}"${index === 0 ? ' style="cursor:help"' : ''}>
               <label class="bs-pick" title="勾选这张一起发布">
                 <input type="checkbox" data-bs-img="1" data-key="${esc(key)}"
                   data-i="${fmt.n(index)}"
                   ${keep.includes(index) ? "checked" : ""} ${post.status === "generated" ? "" : "disabled"} />
               </label>
-              <img src="${esc(url)}" alt="${esc(postLabel(post))} · 第 ${fmt.n(index + 1)} 张" loading="lazy" />
+              <img src="${esc(url)}" alt="商品 ${esc(post.product_id)} · ${esc(postImageLabel(post, index, images[index + 1]))}" loading="lazy" />
               <figcaption>${esc(postLabel(post))} · ${fmt.n(index + 1)}/${fmt.n((post.image_urls || []).length)}
                 <span class="hint" data-bs-count="${esc(key)}"></span>
                 ${images[index + 1] ? `<strong class="bs-soutui-reason">搜推 · ${esc(images[index + 1])}</strong>` : ""}
@@ -1632,13 +1636,17 @@ function bind(root, ctx, info = {}) {
   }
   syncPickCount();
   // 表格按筛选后的可见顺序浏览，图墙仍浏览整批。两处都展示原图。
+  // 放大图的底部信息必须带商品信息（商品ID + 第几篇 + 第几张），两处口径统一。
   bindGallery(root.querySelectorAll("[data-bs-preview]"), node => ({
-    src: node.dataset.bsPreview, alt: node.title,
+    src: node.dataset.bsPreview, alt: node.title, pid: node.dataset.bsPid || "",
   }));
   bindGallery(root.querySelectorAll(".bs-item img"), node => {
-    const caption = node.closest("figure")?.querySelector("figcaption");
-    const text = (caption?.innerText || node.alt || "").replace(/\s+/g, " ").trim();
-    return {src: node.src, alt: text};
+    const figure = node.closest("figure");
+    const count = figure?.querySelector("[data-bs-count]")?.textContent;
+    const pid = figure?.dataset.pid || "";
+    const label = String(node.alt || "");
+    const withProduct = pid && !label.startsWith("商品 ") ? `商品 ${pid} · ${label}` : label;
+    return { src: node.src, pid, alt: withProduct + (count ? ` · ${count}` : "") };
   });
   void view.images;
   void view.titles;
@@ -1728,8 +1736,13 @@ function paintLightbox() {
   const img = lightboxNode.querySelector("img");
   img.src = item.src;
   img.alt = item.alt || "";
+  // 商品信息一律带上（老数据/别处传进来的 alt 没写商品ID 时这里兜底补）
+  const label = String(item.alt || "");
+  const text = item.pid && !label.includes("商品")
+    ? `商品 ${item.pid} · ${label}`.trim()
+    : label;
   lightboxNode.querySelector(".bs-lb-caption").textContent =
-    `${item.alt || ""}　${lightboxAt + 1} / ${lightboxItems.length}　（← → 切换，Esc 关闭）`;
+    `${text}　${lightboxAt + 1} / ${lightboxItems.length}　（← → 切换，Esc 关闭）`;
 }
 
 function stepLightbox(delta) {

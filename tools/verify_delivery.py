@@ -123,6 +123,8 @@ def main() -> int:
         ("contentops/flywheel_inputs.py", "def _xls_products", "业务飞轮：老式 .xls 也能读"),
         ("web/js/views/flywheel.js", "读不到这个文件", "业务飞轮：文件引用失效给中文提示"),
         ("web/js/views/flywheel.js", "选完立刻试读一次", "业务飞轮：选完文件当场试读"),
+        ("web/js/views/buyershow.js", 'data-bs-pid', "生图中心：放大图信息带商品ID（图墙/表格两处）"),
+        ("web/js/views/buyershow.js", "商品信息一律带上", "生图中心：放大图兜底补商品信息"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path
