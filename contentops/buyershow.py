@@ -1235,13 +1235,18 @@ WARDROBE_OUTER_ZH = ("穿搭：里面只搭一件简单的中性色内搭，不�
 WARDROBE_OUTER_EN = "Plain neutral inner layer only, no second coat, no bulky scarf; other items in muted neutrals."
 # 2026-12-18：冬季马甲（羽绒/棉/羊羔绒/加厚…）本身没袖子，模型会顺手给人物穿短袖或无袖内搭，
 # 露出上臂 → 马甲版型和叠穿关系都不可信。这条要求袖长必须盖住可见手臂，马甲在最外层。
-WARDROBE_VEST_ZH = ("穿搭：马甲穿在最外层，里面必须搭一件无图案的中性色长袖内搭，袖子要盖住所有可见手臂，"
-                    "不能露上臂；马甲的领口、门襟和下摆要完整可见，不要被内搭、包带或围巾挡住；"
+WARDROBE_VEST_ZH = ("穿搭：马甲穿在最外层，里面搭一件无图案的中性色长袖内搭，袖子要盖住所有可见手臂，"
+                    "不能露上臂；注意马甲本身是无袖的——不要给马甲加袖子，袖子和袖子面料是内搭那一件的，"
+                    "马甲的袖洞要看得见，不能把马甲改成带袖的外套或假两件；"
+                    "马甲的领口、门襟、纽扣/拉链、下摆要按参考图完整可见，不要被内搭、包带或围巾挡住；"
                     "其他衣物和配饰只用黑、白、米、灰、驼这类低饱和中性色，不要和商品撞色；"
                     "近景特写时只约束画面里能看到的部分。")
-WARDROBE_VEST_EN = ("The vest stays the outermost layer over a plain neutral long-sleeve top; "
-                    "sleeves cover every visible arm, no bare upper arms; keep the vest collar, placket and hem "
-                    "fully visible; other items in muted neutrals; for close-up crops only what is in frame applies.")
+WARDROBE_VEST_EN = ("Styling: the vest is the outermost layer over a plain neutral long-sleeve top; "
+                    "sleeves cover every visible arm, no bare upper arms. The vest itself is SLEEVELESS — do not "
+                    "add sleeves to the vest and do not turn it into a sleeve-attached or fake-two-piece garment; "
+                    "the sleeves belong to the inner top and the vest armholes stay visible. Keep the vest collar, "
+                    "placket, buttons/zipper and hem fully visible as in the reference; other items in muted "
+                    "neutrals; for close-up crops only what is in frame applies.")
 
 # 冬季马甲的「冲突指令」：场景轴或附加词里出现这些就必须中和，否则和上一条穿搭约束打架。
 SLEEVELESS_RE = re.compile(r"无袖|露臂|裸臂|露(?:出)?(?:上)?手臂|吊带|抹胸|背心式|"

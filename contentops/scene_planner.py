@@ -47,6 +47,9 @@ CATEGORIES = (
 MATERIALS = (
     ("花纱", "花纱针织", "heathered knit"),
     ("针织", "针织", "knit"),
+    # 2026-12-19：商品 1085102977848 标题「毛茸茸马甲」没被「毛绒」匹配到 → 商品锁定里没有质感，
+    # 模型把毛茸茸画成了毛呢（P0 出图不符）。「毛茸茸」单独列一条，排在「毛绒」前面。
+    ("毛茸茸", "毛绒", "fluffy plush"),
     ("毛绒", "毛绒", "fuzzy fleece"),
     ("羊绒", "羊绒", "cashmere"),
     ("羊毛", "羊毛", "wool"),
@@ -103,6 +106,7 @@ PATTERNS = (
 DETAILS = (
     ("纽扣", "排扣", "button front"),
     ("拉链", "拉链门襟", "zip front"),
+    ("抽绳", "抽绳收腰", "drawstring hem"),
     ("系带", "系带", "tie waist"),
     ("口袋", "口袋", "patch pockets"),
     ("荷叶边", "荷叶边", "ruffled trim"),
@@ -416,12 +420,17 @@ def profile_from_title(title: str, wearer: str = "women") -> dict:
 
     category_zh = category[1] if category else "单品"
     category_en = category[2] if category else "item"
+    sleeveless = ("无袖" in text) or ("背心" in text and "无袖" not in text)
     zh_bits = [row[1] for row in (pattern, style, material, fit, collar) if row]
     en_bits = [row[2] for row in (pattern, style, material, fit, collar) if row]
     features_en = " ".join(en_bits + [category_en]).strip()
     if detail:
         features_en += f" with {detail[2]}"
     features_zh = "".join(zh_bits) + category_zh if zh_bits else category_zh
+    if sleeveless:
+        # 无袖是硬特征：参考图里是马甲，模型很容易「顺手加袖子」（2026-12-19 P0）
+        features_zh += "（无袖，不要加袖子）"
+        features_en += ", sleeveless — no sleeves at all"
     # 句子里的短名：材质+品类，太长的主体句会显得像参数播报。
     # 材质词已经包含在品类里就别重复（针织 + 针织衫 → 别写成「针织针织衫」/「knit knit top」）
     material_zh = material[1] if material else ""
@@ -452,6 +461,7 @@ def profile_from_title(title: str, wearer: str = "women") -> dict:
         "wearer": wearer or "women",
         "is_intimate": False,
         "for_children": "童" in text,
+        "sleeveless": sleeveless,
         "vest_kind": vest_kind(text),
         "detail_zh": detail[1] if detail else "门襟与走线",
         "detail_en": detail[2] if detail else "front placket and stitching",

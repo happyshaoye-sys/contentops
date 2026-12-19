@@ -51,17 +51,29 @@ class VestKindTest(unittest.TestCase):
         self.assertEqual(scene_planner.profile_from_title(VEST_TITLES[0])["vest_kind"], "winter")
         self.assertEqual(scene_planner.profile_from_title(PLAIN_TOP)["vest_kind"], "")
 
+    def test_sleeveless_and_plush_texture_reach_the_product_lock(self):
+        # 2026-12-19 P0：1085102977848 是「毛茸茸无袖马甲」，商品锁定里既没写毛绒也没写无袖，
+        # 模型把它画成带针织袖的毛呢马甲 → 出图和参考图不符。
+        profile = scene_planner.profile_from_title(VEST_TITLES[0])
+        self.assertEqual(profile["material_zh"], "毛绒")
+        self.assertTrue(profile["sleeveless"])
+        self.assertIn("无袖，不要加袖子", profile["features_zh"])
+        self.assertIn("sleeveless", profile["features_en"])
+        self.assertIn("毛绒", profile["features_zh"])
+
 
 class WardrobeRuleTest(unittest.TestCase):
     def test_winter_vest_rule_covers_sleeves_and_layers(self):
         rule = buyershow.wardrobe_rule(VEST_TITLES[0])
-        for needle in ("长袖", "袖子要盖住所有可见手臂", "最外层", "领口、门襟和下摆",
-                       "long-sleeve", "sleeves cover every visible arm", "outermost layer"):
+        for needle in ("长袖", "袖子要盖住所有可见手臂", "最外层", "领口、门襟、纽扣/拉链、下摆",
+                       "不要给马甲加袖子", "马甲的袖洞要看得见",
+                       "long-sleeve", "sleeves cover every visible arm", "outermost layer",
+                       "do not add sleeves to the vest"):
             self.assertIn(needle, rule)
         self.assertIn("近景特写时只约束画面里能看到的部分", rule)
 
     def test_other_products_keep_existing_rules(self):
-        self.assertIn("里面必须搭一件无图案的中性色长袖内搭", buyershow.wardrobe_rule(VEST_TITLES[1]))
+        self.assertIn("里面搭一件无图案的中性色长袖内搭", buyershow.wardrobe_rule(VEST_TITLES[1]))
         self.assertIn("袖长", buyershow.wardrobe_rule(PLAIN_TOP) + "袖长")
         # 夏季背心 / 内衣 / 西装马甲仍走外套那条（只要求中性色内搭），不出现长袖硬约束
         for title in OTHER_TITLES:
