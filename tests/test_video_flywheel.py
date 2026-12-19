@@ -302,6 +302,23 @@ class ScheduleTest(unittest.TestCase):
             tomorrow = datetime(2026, 12, 20, 23, 5, tzinfo=CHINA_TZ)
             self.assertTrue(video_flywheel.due(connection, SHOP, now=tomorrow))
 
+    def test_manual_run_does_not_consume_the_daily_auto_slot(self):
+        """手动点「立即跑一次」不该把当天 23:00 的自动跑批顶掉（12-19 真实踩过：白天手动跑了一次扫到 0 个，
+        到点就不跑了）。"""
+        with closing(make_connection()) as connection:
+            video_flywheel.set_policy(connection, SHOP, {"auto": True, "at_time": "23:00"})
+            late = datetime(2026, 12, 19, 23, 0, tzinfo=CHINA_TZ)
+            video_flywheel._record_run(connection, SHOP, "2026-12-19",
+                                       {"scanned": 0, "matched": 0, "queued": [], "skipped": 0,
+                                        "no_title": 0, "problems": []}, manual=True)
+            self.assertTrue(video_flywheel.due(connection, SHOP, now=late),
+                            "手动跑过之后，到点仍然要自动跑一次")
+            video_flywheel._record_run(connection, SHOP, "2026-12-19",
+                                       {"scanned": 0, "matched": 0, "queued": [], "skipped": 0,
+                                        "no_title": 0, "problems": []})
+            self.assertFalse(video_flywheel.due(connection, SHOP, now=late),
+                             "自动跑过之后当天不再跑")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -69,9 +69,15 @@ def ensure_tables(connection):
             shop_id TEXT NOT NULL, day TEXT NOT NULL, ran_at TEXT NOT NULL DEFAULT '',
             scanned INTEGER NOT NULL DEFAULT 0, matched INTEGER NOT NULL DEFAULT 0,
             queued INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
+            manual INTEGER NOT NULL DEFAULT 0,
             detail TEXT NOT NULL DEFAULT '', PRIMARY KEY (shop_id, day)
         );
     """)
+    # 2026-12-19：手动点「立即跑一次」不该占掉当天的自动跑批名额 —— 加 manual 列区分
+    try:
+        connection.execute("ALTER TABLE video_flywheel_runs ADD COLUMN manual INTEGER NOT NULL DEFAULT 0")
+    except Exception:  # noqa: BLE001 - 列已存在（或其他方言）就不用管
+        pass
 
 
 def business_day():
@@ -438,7 +444,7 @@ def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, r
     summary["queued"] = queued
     summary["failed"] = failed
     summary["dry_run"] = bool(dry_run)
-    _record_run(connection, shop, day, summary)
+    _record_run(connection, shop, day, summary, manual=not automatic)
     db.log(connection, shop, "local", "视频飞轮 · 扫目录发光合", "完成" if not failed else "部分失败",
            detail=(f"业务日 {day}｜扫到 {summary['scanned']} 个视频｜匹配 {summary['matched']} 个｜"
                    f"{'只填不发' if dry_run else '已发光合'} {len(queued)} 条｜跳过 {summary['skipped']}｜"
@@ -467,22 +473,25 @@ def _record_file(connection, shop, day, item, video_id, status, reason):
          status, str(reason or "")[:300], db.now(), db.now()))
 
 
-def _record_run(connection, shop, day, summary):
+def _record_run(connection, shop, day, summary, *, manual=False):
     connection.execute(
         "INSERT INTO video_flywheel_runs (shop_id, day, ran_at, scanned, matched, queued, skipped,"
-        " detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shop_id, day) DO UPDATE SET"
+        " manual, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shop_id, day) DO UPDATE SET"
         " ran_at=excluded.ran_at, scanned=excluded.scanned, matched=excluded.matched,"
-        " queued=excluded.queued, skipped=excluded.skipped, detail=excluded.detail",
+        " queued=excluded.queued, skipped=excluded.skipped, manual=excluded.manual,"
+        " detail=excluded.detail",
         (shop, day, db.now(), int(summary["scanned"]), int(summary["matched"]),
          len(summary.get("queued") or []), int(summary["skipped"]) + len(summary.get("failed") or []),
+         1 if manual else 0,
          ("只填不发" if summary.get("dry_run") else "已发光合")
+         + ("｜手动" if manual else "｜自动")
          + f"｜缺标题 {summary.get('no_title', 0)}"
          + (f"｜目录问题 {len(summary['problems'])}" if summary.get("problems") else "")))
 
 
 # ---------------------------------------------------------------- 定时
 def due(connection, shop, now=None):
-    """到点了吗：23:00 之后第一次（每天一次），且今天还没跑过。"""
+    """到点了吗：到点之后还没**自动**跑过（手动点的「立即跑一次」不占名额）。"""
     settings = policy(connection, shop)
     if not settings["auto"]:
         return False
@@ -493,7 +502,8 @@ def due(connection, shop, now=None):
     ensure_tables(connection)
     day = current.date().isoformat()
     row = connection.execute(
-        "SELECT ran_at FROM video_flywheel_runs WHERE shop_id=? AND day=?", (shop, day)).fetchone()
+        "SELECT ran_at FROM video_flywheel_runs WHERE shop_id=? AND day=? AND manual=0",
+        (shop, day)).fetchone()
     return row is None
 
 
@@ -541,6 +551,9 @@ def status(connection, shop):
     settings = policy(connection, shop)
     run_row = connection.execute(
         "SELECT * FROM video_flywheel_runs WHERE shop_id=? AND day=?", (shop, day)).fetchone()
+    auto_row = connection.execute(
+        "SELECT ran_at FROM video_flywheel_runs WHERE shop_id=? AND day=? AND manual=0",
+        (shop, day)).fetchone()
     latest_gmv = connection.execute(
         "SELECT MAX(day) FROM flywheel_gmv WHERE shop_id=?", (shop,)).fetchone()[0]
     files = [dict(row) for row in connection.execute(
@@ -552,6 +565,7 @@ def status(connection, shop):
         "latest_gmv_day": latest_gmv or "",
         "catalog": style_catalog.status(connection, shop),
         "ran_today": run_row is not None,
+        "auto_ran_today": auto_row is not None,
         "run": dict(run_row) if run_row is not None else None,
         "recent": files,
         "counts": {

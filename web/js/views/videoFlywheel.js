@@ -46,8 +46,10 @@ function statusMarkup(state) {
         <div class="toolbar">
           ${chip(policy.auto ? "pass" : "plain", policy.auto ? `自动已开启（每天 ${esc(policy.at_time)}）` : "自动已关闭")}
           ${chip(policy.dry_run ? "warn" : "plain", policy.dry_run ? "只填不发（不真提交）" : "会真发光合")}
-          ${chip(state.ran_today ? "pass" : "plain",
-            state.ran_today ? `今天已跑（${esc(state.day)}）` : `今天还没跑（${esc(state.day)}）`)}
+          ${chip(state.auto_ran_today ? "pass" : "plain",
+            state.auto_ran_today ? `今天已自动跑（${esc(state.day)}）`
+              : (state.ran_today ? `今天手动跑过（${esc(state.day)}），到点还会自动跑`
+                : `今天还没跑（${esc(state.day)}）`))}
           ${chip(state.latest_gmv_day ? "plain" : "warn", `GMV 最新到 ${esc(state.latest_gmv_day || "无")}`)}
           ${chip("plain", `已发 ${fmt.n(state.counts?.queued || 0)} · 失败 ${fmt.n(state.counts?.failed || 0)} · 跳过 ${fmt.n(state.counts?.skip || 0)}`)}
         </div>
@@ -245,7 +247,15 @@ export async function render(root, ctx) {
           });
           cached.picked = new Set();
           paint();
-          toast(`扫到 ${fmt.n(cached.plan.scanned)} 个视频，能发 ${fmt.n(cached.plan.matched)} 条`, "ok");
+          if (cached.plan.scanned === 0) {
+            const newest = cached.plan.newest || {};
+            toast(`这 ${fmt.n(cached.plan.lookback_days)} 天里没有扫到视频`
+              + (newest.name ? `（最新一条是 ${newest.mtime_text} 的「${newest.name}」，`
+                + `回溯天数调到 ${fmt.n(newest.days_back)} 以上才扫得到）` : "")
+              + "。点「看最近 7 天」可以直接按 7 天再扫一次。", "warn");
+          } else {
+            toast(`扫到 ${fmt.n(cached.plan.scanned)} 个视频，能发 ${fmt.n(cached.plan.matched)} 条`, "ok");
+          }
         } else if (action === "vf-catalog") {
           const result = await api.post("/api/video-flywheel/catalog", { shop });
           const catalog = result.catalog || {};
@@ -277,8 +287,17 @@ export async function render(root, ctx) {
           });
           cached.plan = { ...result, ran: true };
           cached.picked = new Set();
-          toast(`已排队 ${fmt.n((result.queued || []).length)} 条，跳过 ${fmt.n(result.skipped)}，`
-            + `失败 ${fmt.n((result.failed || []).length)}`, "ok");
+          if (result.scanned === 0) {
+            // 扫到 0 个时别只说「已排队 0 条」：说清楚是回溯天数窗口内没有新片，并给出下一步
+            const newest = result.newest || {};
+            toast(`这 ${fmt.n(result.lookback_days)} 天里没有扫到视频`
+              + (newest.name ? `（目录里最新一条是 ${newest.mtime_text} 的「${newest.name}」`
+                + `，把「回溯天数」调到 ${fmt.n(newest.days_back)} 以上才扫得到）` : "")
+              + "。要看以前的成片，把回溯天数调大再点「预览」。", "warn");
+          } else {
+            toast(`已排队 ${fmt.n((result.queued || []).length)} 条，跳过 ${fmt.n(result.skipped)}，`
+              + `失败 ${fmt.n((result.failed || []).length)}`, "ok");
+          }
           await refresh();
         } else if (action === "vf-policy") {
           const auto = !cached.status?.policy?.auto;
