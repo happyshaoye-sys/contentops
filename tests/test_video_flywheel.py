@@ -170,6 +170,25 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(row["action"], "skip")
         self.assertIn("已处理过", row["reason"])
 
+    def test_empty_window_reports_newest_file_and_needed_lookback(self):
+        """白天点预览扫到 0 个时要能说清楚：不是坏了，最新那条是几号的、回溯几天才扫得到。"""
+        import os
+
+        old = self.now - 3 * 86400
+        for path in self.folder.iterdir():
+            os.utime(path, (old, old))          # 所有文件都拨到 3 天前
+        empty = video_flywheel.plan(self.connection, SHOP, DAY, lookback_days=1,
+                                    dirs=[str(self.root)], rescan=True)
+        self.assertEqual(empty["scanned"], 0, "回溯 1 天窗口里确实没有文件")
+        self.assertIsNotNone(empty["newest"], "要给「最新一条」的提示，别让人以为扫描坏了")
+        self.assertGreaterEqual(empty["newest"]["days_back"], 4)
+        self.assertIn(".mp4", empty["newest"]["name"])
+        # 回溯 4 天就能扫到它们
+        again = video_flywheel.plan(self.connection, SHOP, DAY, lookback_days=4,
+                                    dirs=[str(self.root)], rescan=True)
+        self.assertGreaterEqual(again["scanned"], 1)
+        self.assertIsNone(again["newest"], "有文件时不用再给「最新一条」提示")
+
     def test_policy_validation_and_defaults(self):
         settings = video_flywheel.policy(self.connection, SHOP)
         self.assertEqual(settings["at_time"], "23:00")

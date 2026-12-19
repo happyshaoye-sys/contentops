@@ -65,6 +65,8 @@ function settingsMarkup(state) {
           "共享盘/本机绝对路径都行。")}
         <div class="toolbar">
           <button class="btn" type="button" data-act="vf-plan">预览（只扫不发）</button>
+          <button class="btn btn-sm" type="button" data-act="vf-plan7"
+            title="按最近 7 天扫一遍（会跟着把上面的回溯天数改成 7）">看最近 7 天</button>
           <button class="btn" type="button" data-act="vf-save">保存设置</button>
           <button class="btn btn-primary" type="button" data-act="vf-run">立即跑一次</button>
           <button class="btn" type="button" data-act="vf-policy">${policy.auto ? "暂停自动" : "开启自动"}</button>
@@ -90,6 +92,12 @@ function planMarkup(plan) {
       </div></div>
       <div class="card-body">
         ${(plan.problems || []).map((line) => notice(esc(line), "warn")).join("")}
+        ${plan.scanned === 0 && plan.newest ? notice(
+          `这段时间里没有新视频（扫描本身正常，四个目录一共能扫到文件）。目录里最新的一条是 `
+          + `${esc(plan.newest.mtime_text)} 的「${esc(plan.newest.name)}」`
+          + `${plan.newest.days_back > plan.lookback_days
+            ? `，把回溯天数调到 ${fmt.n(plan.newest.days_back)} 天以上才扫得到` : ""}。`
+          + "素材是运营当天陆续丢进来的，白天点预览通常还没有当天的新片；23:00 自动跑批扫的就是当天。", "warn") : ""}
         ${(plan.failed || []).length ? notice(
           "没发出去的：" + (plan.failed || []).slice(0, 5).map(
             (row) => `${esc(String(row.path || "").split(/[\\/]/).pop())} → ${esc(row.reason)}`).join("；"),
@@ -184,7 +192,12 @@ export async function render(root, ctx) {
           });
           toast("视频飞轮设置已保存", "ok");
           await refresh();
-        } else if (action === "vf-plan") {
+        } else if (action === "vf-plan" || action === "vf-plan7") {
+          // 「看最近 7 天」= 把回溯天数顺手改成 7 再预览（页面上那个输入框也跟着变）
+          if (action === "vf-plan7") {
+            const box = section().querySelector("[data-vf-lookback]");
+            if (box) box.value = "7";
+          }
           cached.plan = await api.post("/api/video-flywheel/plan", {
             shop, lookback_days: readLookback(), dirs: readDirs(),
           });

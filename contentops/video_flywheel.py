@@ -279,6 +279,20 @@ def scan_files(dirs, day, lookback_days):
     return files, problems
 
 
+def newest_file(dirs):
+    """这四个目录里最新的一条视频（不看时间窗），返回 {name, mtime, mtime_text, days_back}。
+
+    用途：预览扫到 0 个时说清楚「不是坏了，是这段时间确实没有新片」——
+    素材是运营当天陆续丢进来的，白天点预览本来就还没生成。
+    """
+    files, _problems = scan_files(dirs, "2000-01-01", 1)
+    if not files:
+        return None
+    best = max(files, key=lambda row: (row["mtime"], row["path"]))
+    return {"path": best["path"], "name": best["name"], "mtime": best["mtime"],
+            "mtime_text": datetime.fromtimestamp(best["mtime"], CHINA_TZ).strftime("%m-%d %H:%M")}
+
+
 def _already_processed(connection, path):
     row = connection.execute(
         "SELECT status, video_id, product_id, day FROM video_flywheel_files WHERE path=?",
@@ -334,6 +348,12 @@ def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
             record["reason"] = reason + "；**商品缺标题**：文案用通用稿，照发"
         record["action"] = "publish"
         items.append(record)
+    newest = newest_file(folders) if not files else None
+    if newest is not None:
+        # 扫到 0 个时给一条能照着做的提示：最新那条是什么时候的、回溯几天才扫得到
+        days_back = (date.fromisoformat(day)
+                     - datetime.fromtimestamp(newest["mtime"], CHINA_TZ).date()).days + 1
+        newest = dict(newest, days_back=max(1, days_back))
     summary = {
         "shop": shop, "day": day, "lookback_days": lookback, "dirs": folders,
         "scanned": len(files), "problems": problems,
@@ -341,6 +361,7 @@ def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
         "skipped": sum(1 for item in items if item["action"] != "publish"),
         "no_title": sum(1 for item in items if item["action"] == "publish" and not item["has_title"]),
         "gmv_window": window,
+        "newest": newest,
         "files": items,
     }
     return summary
