@@ -119,6 +119,16 @@ class ReferenceSelectionTest(unittest.TestCase):
         self.assertIn(buyershow.UNUSABLE_REFERENCE_HINT, posts[BAD_ITEM]["error"])
         self.assertEqual(posts[ITEM]["status"], "new")
 
+    def test_reuse_only_model_photo_as_person_reference(self):
+        """只有一张同色模特图时（960249452950 / 1085449063485），B 用同一张，别退回生成的中模。"""
+        _, urls = self.save_materials(ITEM, [garment(model=True), closeup()])
+        materials = workflow.load_browser_materials(ITEM, SHOP, all_main_images=True)
+        pair = generation_reference.choose_pair(materials["images"])
+        self.assertEqual(pair["a"]["index"], 1)
+        self.assertEqual(pair["b"]["index"], 1)
+        self.assertEqual(pair["b"]["digest"], pair["a"]["digest"])
+        self.assertIn("人物沿用同一张", pair["b"]["reason"])
+
     def test_reject_corrupt_and_cropped_images(self):
         corrupted = self.root / "invalid.jpg"
         corrupted.write_bytes(b"invalid")

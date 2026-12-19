@@ -52,20 +52,28 @@ def _skin_parts(image):
 
 
 def _face_count(image):
-    """画面里几张脸：肤色块里「面积像一张脸（0.08%~12%）且在上三分之一」的算一张。
+    """画面里几个人：上半部的「脸大小」肤色块**按横向位置聚类**（脸+脖子+手算同一个人）。
 
-    2026-12-19：牛仔商务 960249452950 的 A 选中一张「三个模特合影」的搭配图，出图跟着画出三个人；
-    全身照里脸很小（约 0.2% 画幅），特写里脸很大（2%+），所以区间放宽、位置卡上半部；
-    认不出脸（0）不算错，按「一个人」处理，交给别的规则判断。
+    2026-12-19：960249452950 的 A 选中三人合影搭配图 → 出图画出三个人，所以要数人；
+    但把每个肤色块都当一张脸会把「脸+脖子+两只手」数成 5 个人 → 1101766594000 的
+    模特图被误判成 5 人，B 选不出来，退回生成的中模。所以按 x 聚类，相隔 >12% 画幅才算另一个人。
+    注意：这只是**启发式估计**（米色/棕色背景也会被算成肤色，实测还会多算），所以调用方只把它
+    当「优先单人」的偏好，不要当硬门槛。
     """
     width, height = image.size
     total = width * height
-    faces = 0
-    for size, _cx, cy in _skin_parts(image):
+    faces = []
+    for size, cx, cy in _skin_parts(image):
         share = size / total
         if 0.0008 <= share <= 0.12 and cy < height * 0.35:
-            faces += 1
-    return faces
+            faces.append((cx, size))
+    clusters = []
+    for cx, _size in sorted(faces):
+        if clusters and cx - clusters[-1][-1] < width * 0.12:
+            clusters[-1].append(cx)
+        else:
+            clusters.append([cx])
+    return len(clusters)
 
 
 def _people_count(image):
@@ -341,7 +349,7 @@ def choose_pair(paths):
         portraits = []
         for path, index, stamp in sources:
             candidate = _portrait(path, stamp)
-            if candidate is None or candidate.people > 2:
+            if candidate is None or candidate.people > 3:
                 continue
             # 退一步当 A 的条件更严：画面里必须真的有一张脸（布料特写不算人）
             with Image.open(path) as source:
@@ -353,7 +361,8 @@ def choose_pair(paths):
         if not portraits:
             return {"a": None, "b": None, "candidates": 0, "anchor_color": [],
                     "reason": "没有能看清完整商品的图"}
-        best = max(portraits, key=lambda entry: (entry[2].center_detail, -entry[1]))
+        best = max(portraits, key=lambda entry: (
+            entry[2].people <= 2, entry[2].center_detail, -entry[1]))
         notes = "没有白底完整图，用实拍模特图当 A"
         crop_top = getattr(best[2], "crop_top", 0.0) or 0.0
         if crop_top:
@@ -379,9 +388,11 @@ def choose_pair(paths):
     if picked[2].banner:
         notes.append("同色候选都有促销条，取最清楚的那张")
     a = _describe(picked, "A", "；".join(notes))
-    # B 必须和 A 同色、是模特图、单人、且没有促销条（有字就有「换模特」的风险）
+    # B 必须和 A 同色、是模特图、且没有促销条（有字就有「换模特」的风险）。
+    # 人数只作**偏好**不作硬门槛：人数是肤色块启发的估计，背景是米色/棕色建筑时会把背景算成人
+    # （1101766594000 的单人羽绒服街拍被判成 3 人 → B 被拒 → 退回生成的中模）。
     models = [entry for entry in same
-              if entry[2].model and not entry[2].banner and entry[2].people <= 2
+              if entry[2].model and not entry[2].banner
               and entry[0] != picked[0]]
     portrait_reason = "同款同色模特图，脸部清楚、无促销条"
     if not models:
@@ -391,7 +402,7 @@ def choose_pair(paths):
             if path == picked[0]:
                 continue
             candidate = _portrait(path, stamp)
-            if candidate is None or candidate.people > 2:
+            if candidate is None:
                 continue
             if sum((a - b) ** 2 for a, b in zip(anchor, candidate.color)) <= 43 ** 2:
                 portraits.append((path, index, candidate))
@@ -399,9 +410,23 @@ def choose_pair(paths):
             models = portraits
             portrait_reason = "同款同色模特上身图（原图被完整商品规则拒了，按人像单独取证：有脸、无促销条）"
     b = None
+    note = portrait_reason
     if models:
-        best = max(models, key=lambda entry: (entry[2].center_detail, -entry[1]))
-        b = _describe(best, "B", portrait_reason)
+        best = max(models, key=lambda entry: (
+            entry[2].people <= 2, entry[2].center_detail, -entry[1]))
+    else:
+        # 2026-12-19：同色模特图一张都没有时（960249452950 牛仔裤只有一张棚拍模特图、
+        # 1016490822306 只有带促销条的模特图），B 空着 → 人物退回「生成一个中国模特」。
+        # A 本身就是带脸的实拍模特图时，把同一张当 B（人物沿用原模特），
+        # 比退回生成中模更接近真实商品图。
+        stamps = {path: stamp for path, _index, stamp in sources}
+        portrait = _portrait(picked[0], stamps.get(picked[0], ("", "")))
+        best = (picked[0], picked[1], portrait) if portrait is not None else None
+        note = "A 本身是带脸的实拍模特图（没有第二张同色模特图），人物沿用同一张"
+    if best is not None:
+        b = _describe(best, "B", note)
+        if best[2].people > 2:
+            b["reason"] = f"{note}；估计画面里有 {best[2].people} 个人，是唯一同色模特图"
         crop_top = getattr(best[2], "crop_top", 0.0) or 0.0
         if crop_top:
             # 底部促销条裁掉再用：原图照旧记着（溯源），真正上传的是裁过的文件
@@ -410,9 +435,10 @@ def choose_pair(paths):
                 b["source_path"] = str(best[0])
                 b["path"] = str(cropped)
                 b["crop_top"] = round(float(crop_top), 3)
-                b["reason"] = (f"{portrait_reason}；原图底部有条幅（促销/时间），"
+                b["reason"] = (f"{note}；原图底部有条幅（促销/时间），"
                                f"已裁掉、保留上方 {round(float(crop_top) * 100)}% 再用")
     alternates = [_describe(entry, "alt", "同色备选，串色或图片来源失效时切换")
-                  for entry in same if entry[0] not in (picked[0], (best[0] if b else None))]
+                  for entry in same
+                  if entry[0] not in (picked[0], (best[0] if best is not None else None))]
     return {"a": a, "b": b, "alternates": alternates[:4], "candidates": len(candidates),
             "anchor_color": [int(round(value)) for value in anchor], "reason": ""}
