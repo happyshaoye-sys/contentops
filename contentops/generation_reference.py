@@ -15,6 +15,7 @@ class Candidate:
     banner: bool
     model: bool
     center_detail: float
+    crop_top: float = 0.0          # 模特图底部促销条被裁掉的比例（0 = 没裁）
 
 
 def _main_component(mask):
@@ -110,32 +111,40 @@ def _candidate(path, stamp, *, pale_background=False, allow_full_span=False):
     return Candidate(color, banner, model, detail / (center.width * center.height))
 
 
-def _promo_rows(image, base, threshold=30, far=45):
-    """底部有没有横跨整幅的促销条：整行颜色一致、又和背景色差得远。
+def _promo_rows(image, base, close=45, far=45):
+    """底部有没有横跨整幅的促销条/大字条：整行颜色一致、和背景色差远、且是「牌子那样」的色。
 
-    原来的判据是「这一行几乎全是前景」——遇到真实场景背景（街景/楼梯）时整幅都是前景，
-    模特图会被误判成「有促销条」。这里改成看**行的颜色一致性 + 与背景的色差**。
+    2026-12-19：原来要求 ≥86% 像素落在中位色 ±30 以内，带文字的促销条（红底白字/白底黑字）
+    根本达不到 → 1085102977848 的 B 榜着「双12狂欢节 279.9」「BASIC HOUSE」大字被当成干净模特图，
+    结果生成图把促销条一起画出来了。这里改成：颜色一致性 55% + 与背景色差 + 色饱和度/亮度特征。
     """
     width, height = image.size
-    step = max(1, width // 32)
+    step = max(1, width // 40)
     rows = []
-    for y in range(height * 3 // 4, height):
+    for y in range(height * 3 // 5, height):
         row = [image.getpixel((x, y)) for x in range(0, width, step)]
         med = tuple(int(median(channel)) for channel in zip(*row))
-        uniform = sum(1 for pixel in row
-                      if sum((a - b) ** 2 for a, b in zip(pixel, med)) <= threshold ** 2)
-        if uniform / len(row) >= .86 and sum((a - b) ** 2 for a, b in zip(med, base)) > far ** 2:
+        alike = sum(1 for pixel in row
+                    if sum((a - b) ** 2 for a, b in zip(pixel, med)) <= close ** 2)
+        far_bg = sum((a - b) ** 2 for a, b in zip(med, base)) > far ** 2
+        spread = max(med) - min(med)
+        bright = sum(med) / 3
+        if alike / len(row) >= .55 and far_bg and (spread > 35 or bright > 200 or bright < 60):
             rows.append(y)
     return rows
 
 
 @lru_cache(maxsize=512)
 def _portrait(path, stamp):
-    """模特上身图能不能当 B（定人物）：允许半身/贴边，但必须有人穿、无促销条、颜色采得到。
+    """模特上身图能不能当 B（定人物）：允许半身/贴边，但必须有人穿、无大字、颜色采得到。
 
     2026-12-19：商品 1090649688073 的 5 张主图里只有 1 张白底平铺通过了「完整商品图」规则，
     4 张模特图因为人物贴边/手臂伸出被判成裁切 —— 于是「有模特却不跟模特」。
     B 的职责是定人物（脸、发型、体型），不需要商品完整入镜，所以这里单独放宽。
+
+    底部带促销条（双12狂欢节 279.9……）的模特图：**先裁掉促销条再用**（脸和上半身都在上面），
+    否则即梦会照着参考图把促销条一起画出来（1085102977848 实测）。
+    crop_top 记录裁掉的比例（0 = 没裁）。
     """
     try:
         with Image.open(path) as source:
@@ -149,12 +158,24 @@ def _portrait(path, stamp):
     rim = [image.getpixel((x * (width - 1) // 8, y)) for x in range(9)
            for y in (1, height // 12)]
     base = tuple(int(median(channel)) for channel in zip(*rim))
+    crop_top = 0.0
+    promo = _promo_rows(image, base)
+    if len(promo) >= max(3, round(height * .035)):
+        top = min(promo) - 2
+        if top < height * .45:
+            return None                  # 促销条太高，裁掉就没人物了
+        crop_top = top / height
+        image = image.crop((0, 0, width, top))
+        width, height = image.size
+        rim = [image.getpixel((x * (width - 1) // 8, y)) for x in range(9)
+               for y in (1, height // 12)]
+        base = tuple(int(median(channel)) for channel in zip(*rim))
     difference = ImageChops.difference(image, Image.new("RGB", image.size, base))
     channels = difference.split()
     distance = ImageChops.lighter(channels[0], ImageChops.lighter(channels[1], channels[2]))
     foreground = distance.point(lambda value: 255 if value >= 24 else 0).filter(ImageFilter.MedianFilter(3))
-    if len(_promo_rows(image, base)) >= max(3, round(height * .035)):
-        return None                      # 有促销条：上面带大字，人物特征不可信
+    # 注：不再用「中部大片白色像素」判品牌大字——白色内搭/白衣裳会被误伤（1085102977848 的 #2 就是）。
+    # 品牌大字的残留风险交给提示词里的「不要出现任何文字/logo」兜底。
     subject = _main_component(foreground)
     if len(subject) < width * height * .13:
         return None
@@ -179,7 +200,7 @@ def _portrait(path, stamp):
                                      left + int(span_x * .60), top + int(span_y * .78)))
     texture = ImageChops.difference(center, center.filter(ImageFilter.MedianFilter(3)))
     detail = sum(texture.tobytes())
-    return Candidate(color, False, True, detail / max(1, center.width * center.height))
+    return Candidate(color, False, True, detail / max(1, center.width * center.height), crop_top)
 
 
 def choose(paths):
@@ -227,6 +248,25 @@ def _describe(entry, role, reason):
             "detail": round(float(candidate.center_detail), 3), "reason": reason}
 
 
+def _cropped_portrait(path, crop_top):
+    """把底部促销条裁掉存成可上传的参考图；返回新路径（裁不出来就返回 None）。"""
+    if crop_top <= 0:
+        return None
+    try:
+        with Image.open(path) as source:
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            width, height = image.size
+            box = (0, 0, width, max(1, int(height * (1 - crop_top))))
+            cropped = image.crop(box)
+            folder = Path(__file__).resolve().parents[1] / "data" / "tmp" / "refcrop"
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / f"b-{hashlib.sha256(str(path).encode()).hexdigest()[:12]}-{int(crop_top * 100)}.jpg"
+            cropped.save(target, "JPEG", quality=95)
+            return target
+    except (OSError, ValueError):
+        return None
+
+
 def choose_pair(paths):
     """选 A（定商品）和 B（定人物），并带上原图位置、文件摘要、颜色依据和选中原因。
 
@@ -272,6 +312,16 @@ def choose_pair(paths):
     if models:
         best = max(models, key=lambda entry: (entry[2].center_detail, -entry[1]))
         b = _describe(best, "B", portrait_reason)
+        crop_top = getattr(best[2], "crop_top", 0.0) or 0.0
+        if crop_top:
+            # 底部促销条裁掉再用：原图照旧记着（溯源），真正上传的是裁过的文件
+            cropped = _cropped_portrait(best[0], crop_top)
+            if cropped is not None:
+                b["source_path"] = str(best[0])
+                b["path"] = str(cropped)
+                b["crop_top"] = round(float(crop_top), 3)
+                b["reason"] = (f"{portrait_reason}；原图底部有条幅（促销/时间），"
+                               f"已裁掉、保留上方 {round(float(crop_top) * 100)}% 再用")
     alternates = [_describe(entry, "alt", "同色备选，串色或图片来源失效时切换")
                   for entry in same if entry[0] not in (picked[0], (best[0] if b else None))]
     return {"a": a, "b": b, "alternates": alternates[:4], "candidates": len(candidates),

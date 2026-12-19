@@ -79,10 +79,17 @@ class PortraitFallbackTest(TempCase):
         self.assertEqual(pair["b"]["index"], 2)
         self.assertIn("模特上身图", pair["b"]["reason"])
 
-    def test_promo_bar_still_blocks_b(self):
+    def test_promo_bar_is_cropped_before_b_is_used(self):
+        # 2026-12-19：带促销条的模特图不是弃用，而是**裁掉底部条幅**再用（1085102977848 的 #2
+        # 带着「双12狂欢节 279.9」，当成 B 传进去 → 成图把促销条也画出来了）
         paths = [self.save("flat.jpg", garment()), self.save("promo.jpg", garment(model=True, banner=True))]
         pair = generation_reference.choose_pair(paths)
-        self.assertIsNone(pair["b"], "带促销条的模特图不能定人物")
+        self.assertIsNotNone(pair["b"], "裁掉促销条后仍然要能当 B")
+        self.assertGreater(pair["b"]["crop_top"], 0)
+        self.assertNotEqual(pair["b"]["path"], pair["b"]["source_path"])
+        self.assertIn("已裁掉", pair["b"]["reason"])
+        with Image.open(pair["b"]["path"]) as cropped:
+            self.assertLess(cropped.height, 500)          # 裁掉底部 14% 的条幅
 
 
 class ChoosePairTest(TempCase):
@@ -104,9 +111,8 @@ class ChoosePairTest(TempCase):
         # 备选里不会再出现 A / B
         self.assertNotIn(3, [entry["index"] for entry in pair["alternates"]])
 
-    def test_b_is_none_without_a_clean_model_photo(self):
-        paths = [self.save("front.jpg", garment()), self.save("banner-model.jpg",
-                                                             garment(model=True, banner=True))]
+    def test_b_is_none_without_any_model_photo(self):
+        paths = [self.save("front.jpg", garment()), self.save("back.jpg", garment(back=True))]
         pair = generation_reference.choose_pair(paths)
         self.assertIsNotNone(pair["a"])
         self.assertIsNone(pair["b"])
