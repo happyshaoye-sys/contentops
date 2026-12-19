@@ -207,9 +207,8 @@ DEFAULTS = {
     "flywheel_min_gmv": 500.0,           # 业务飞轮：滚动 GMV 门槛（元），超过才排图
     "flywheel_gmv_days": 7,              # 业务飞轮：GMV 滚动窗口天数（1 = 只看当天）
     "buyershow_copy_wait": 45,           # 素材大师文案等待预算（秒），到点用本地稿补缺
-    # 参考图喂法：model=B 单图+A 细节（默认，有同款模特图就跟原模特）｜product=A 单图（旧行为）
-    # ｜dual=A+B（试产开关，效果未验证）
-    "buyershow_reference_mode": "model",
+    # 参考图喂法：dual=白底图 A 锁商品 + 模特图 B 锁人物（默认，两张一起传）｜product=只传白底图 A
+    "buyershow_reference_mode": "dual",
     "buyershow_persona_style": "cn:70,eu:30",   # 没有 B 时的生成人物设定权重（只统计实际分配到的）
 }
 

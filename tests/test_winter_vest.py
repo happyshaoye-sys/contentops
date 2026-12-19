@@ -151,6 +151,8 @@ class JimengPostPromptTest(unittest.TestCase):
         self.connection = make_connection()
         buyershow.db.set_setting(self.connection, "buyershow_copy_provider", "local")
         self.prompts = []
+        self.uploads = []
+        self.refs_sent = []
         self.connection.execute(
             "INSERT INTO buyershow_runs(run_id, shop_id, status, style, publish_mode, count, created_at,"
             " updated_at) VALUES ('bs-1', 'shop', 'running', 'model', 'review', 4, '2026-12-18', '2026-12-18')")
@@ -162,12 +164,17 @@ class JimengPostPromptTest(unittest.TestCase):
         self.connection.execute(
             "INSERT INTO buyershow_posts(run_id, product_id, idx, status, image_keys, regen_plan)"
             " VALUES ('bs-1', '1085102977848', 1, 'generating', '[]', '')")
+
+        def fake_upload(source, project=None, name=""):
+            self.uploads.append((str(source), name))
+            return f"res-{len(self.uploads)}"
+
         self.patches = [
             patch.object(buyershow.db, "log", lambda *args, **kwargs: None),
             patch.object(buyershow, "imagegen_project_id", lambda connection: "proj"),
             patch.object(buyershow, "_as_jpeg", lambda path, quality=92: path),
             patch.object(buyershow.jimeng_image, "make_run_dir", lambda run_id: ROOT / "data" / "tmp" / "vest-test"),
-            patch.object(buyershow.jimeng_image, "upload_reference", lambda source, project=None, name="": "res-A"),
+            patch.object(buyershow.jimeng_image, "upload_reference", fake_upload),
         ]
         for item in self.patches:
             item.start()
@@ -189,6 +196,7 @@ class JimengPostPromptTest(unittest.TestCase):
 
         def fake_generate(prompt, resource_id="", **kwargs):
             self.prompts.append(prompt)
+            self.refs_sent.append(list(kwargs.get("refs") or []))
             count = int(kwargs.get("count") or 1)
             return {"resource_ids": [f"r{i}" for i in range(1, count + 1)],
                     "max_credits": 0, "submit_id": "s", "node_id": "n"}
@@ -204,6 +212,49 @@ class JimengPostPromptTest(unittest.TestCase):
                 patch.object(buyershow.jimeng_image, "download", fake_download):
             buyershow._run_jimeng_post(self.connection, "bs-1", "1085102977848", 1, "/tmp/main.jpg")
         return self.prompts[-1]
+
+    def lock_ab(self):
+        """给商品锁一对参考图：A=白底商品图、B=模特图（就是 1085102977848 的真实形状）。"""
+        locked = {
+            "a": {"role": "A", "index": 6, "path": "/mat/white-vest.webp",
+                  "local": "/mat/white-vest.webp", "url": "https://img/white.jpg",
+                  "color": [60, 55, 56], "model": False, "banner": False, "digest": "sha256:a", "reason": "正面完整"},
+            "b": {"role": "B", "index": 2, "path": "/mat/model-vest.webp",
+                  "local": "/mat/model-vest.webp", "url": "https://img/model.jpg",
+                  "color": [56, 53, 49], "model": True, "banner": False, "digest": "sha256:b", "reason": "同款模特图"},
+        }
+        self.connection.execute(
+            "UPDATE buyershow_items SET reference=? WHERE run_id='bs-1' AND product_id='1085102977848'",
+            (json.dumps(locked, ensure_ascii=False),))
+
+    def test_dual_reference_sends_white_background_and_model_photo(self):
+        self.lock_ab()
+        prompt = self.run_post(VEST_TITLES[0])
+        # 两张参考图都传，顺序 A（白底）→ B（模特）
+        self.assertEqual([name for _src, name in self.uploads],
+                         ["1085102977848-1-A", "1085102977848-1-B"])
+        self.assertEqual(self.uploads[0][0], "/mat/white-vest.webp")
+        self.assertEqual(self.uploads[1][0], "/mat/model-vest.webp")
+        self.assertEqual(self.refs_sent[-1], ["res-1", "res-2"])
+        self.assertIn("参考图 A 是白底商品图", prompt)
+        self.assertIn("参考图 B 是模特图", prompt)
+        self.assertNotIn("不沿用参考图的人物", prompt)
+        # 用模特图 B 定人物时，场景里写死的人物描述被摘掉
+        self.assertNotIn("a young Chinese woman", prompt)
+
+    def test_without_model_photo_only_white_background_is_sent(self):
+        self.connection.execute(
+            "UPDATE buyershow_items SET reference=? WHERE run_id='bs-1' AND product_id='1085102977848'",
+            (json.dumps({"a": {"role": "A", "index": 6, "local": "/mat/white-vest.webp",
+                               "url": "https://img/white.jpg", "color": [60, 55, 56],
+                               "model": False, "banner": False, "digest": "sha256:a",
+                               "reason": "正面完整"}, "b": None}, ensure_ascii=False),))
+        prompt = self.run_post(VEST_TITLES[0])
+        self.assertEqual([name for _src, name in self.uploads], ["1085102977848-1-A"])
+        self.assertEqual(self.refs_sent[-1], ["res-1"])
+        self.assertNotIn("参考图 B", prompt)
+        # 没有 B 时才回到「生成人物」的写法
+        self.assertIn("年轻中国女性", prompt)
 
     def test_first_generation_prompt_has_vest_rule(self):
         prompt = self.run_post(VEST_TITLES[0])

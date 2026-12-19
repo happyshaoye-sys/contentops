@@ -275,11 +275,19 @@ def resolve_main_image(product_id, shop_id, *, reject_unusable=False, legacy=Fal
 
 
 def reference_mode(connection) -> str:
-    """参考图喂法：model=B 单图+A 细节（默认：有同款同色模特图就跟原模特）｜
-    product=A 单图（旧行为：一律生成新模特）｜dual=A+B（试产开关，效果未验证，默认不启用）。"""
-    value = str(db.get_setting(connection, "buyershow_reference_mode", "model") or "model")
+    """参考图喂法（2026-12-19 运营定调）：
+
+    dual   —— **默认**：白底商品图 A（锁商品细节）+ 模特图 B（锁人物）两张一起传，
+              提示词里明确「A 只管商品、B 只管人物」，场景/风格/镜头/动作由文字决定；
+              没有合格 B 时退化成只传 A。
+    product —— 只传白底图 A（旧行为，人物靠提示词生成）。
+    旧值 model 一律按 dual 处理（单传模特图会把商品画改：1085102977848 的 P0）。
+    """
+    value = str(db.get_setting(connection, "buyershow_reference_mode", "dual") or "dual")
     value = value.strip().lower()
-    return value if value in ("product", "model", "dual") else "model"
+    if value == "product":
+        return "product"
+    return "dual"
 
 
 def persona_weights(connection) -> list[tuple[str, int]]:
@@ -1216,11 +1224,13 @@ MODEL_LOOKS = (
 PRODUCT_LOCK_ZH = (
     "商品锁定：衣服必须就是参考图里这一件{features_zh}。颜色、图案及其位置、版型、"
     "领口/门襟/纽扣/袖口/下摆等细节都和参考图一致；不要改款、不要改色、不要换图案、"
-    "不要挪动细节位置，不要自己加 logo 或花纹。"
+    "不要挪动细节位置，不要自己加 logo 或花纹；不要改材质（毛绒不要画成毛呢、针织不要画成梭织）、"
+    "不要加减任何部件（无袖不能加袖子，有袖不能变无袖），商品结构一处都不能动。"
 )
 PRODUCT_LOCK_EN = (
     "The garment must be exactly the reference item{features_en}: keep the colour, the pattern "
-    "and its placement, the silhouette, trims, seams and buttons identical; do not redesign or recolour it."
+    "and its placement, the silhouette, trims, seams and buttons identical; do not redesign or recolour it, "
+    "do not change the fabric, and do not add or remove any part (a sleeveless piece stays sleeveless)."
 )
 
 
@@ -1361,25 +1371,31 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             "from_reference" if person_from_reference else (persona if persona in PERSONA_SENTENCE else "cn")]
         reference_line = ""
         if dual_reference:
-            reference_line = ("参考图 A 只管商品（款式、颜色、面料、工艺），参考图 B 只管人物（脸、发型、体型）；"
-                              "Reference A defines the garment only, reference B defines the person only. ")
+            reference_line = (
+                "两张参考图分工固定：参考图 A 是白底商品图，**只**用于锁定商品——款式、材质（毛绒/毛呢/针织…）、"
+                "颜色、领型、门襟、纽扣或拉链、抽绳、袖型（无袖就是无袖）、下摆和整体比例，一处都不要改；"
+                "参考图 B 是模特图，**只**用于锁定人物——脸、发型、体型、年龄，把 B 里那位模特换到新场景里。"
+                "Reference A (white-background product shot) defines the GARMENT ONLY — keep its material, colour, "
+                "collar, placket, buttons/zipper, drawstrings, sleeve type and hem exactly; never add sleeves or "
+                "change the fabric. Reference B (model shot) defines the PERSON ONLY — face, hair, build, age. ")
         elif person_from_reference:
-            reference_line = "人物按参考图 B，商品按参考图还原。"
+            reference_line = "人物按参考图 B（脸、发型、体型、年龄），商品按参考图还原。"
         # 按最终场景文本打光。场景规划的原始轴可能和最终文本不同。
-        source_line = ("参考图只用于还原商品的版型、颜色、面料和工艺，"
-                       "不沿用参考图的人物、背景或灯光。"
-                       if not (person_from_reference or dual_reference) else
-                       "商品的版型、颜色、面料和工艺按参考图 A 还原；背景和灯光不沿用参考图；"
-                       "人物按参考图 B（脸、发型、体型、年龄）。")
+        source_line = ("" if dual_reference else
+                       ("参考图只用于还原商品，不沿用参考图的人物、背景或灯光。"
+                        if person_from_reference else
+                        "参考图只用于还原商品的版型、颜色、面料和工艺，"
+                        "不沿用参考图的人物、背景或灯光。"))
         full_prompt = (
             "真人穿着参考款的生活照。"
             f"Look: {look}。"
-            + source_line +
+            + source_line
+            + reference_line
+            + "场景、光线、机位、动作和整体风格全部按下面这段文字执行，不要照抄参考图的背景。"
             "按下方场景描述的机位和取景拍摄，默认用手机主摄 1× 随手拍，"
             "保留自然景深、真实肤质和面料纹理。"
-            + reference_line +
             # 2026-12-17 运营反馈：模特太丰腴、有中年感；脸部磨皮严重
-            persona_zh +
+            + persona_zh +
             "皮肤像原相机直出，看得到毛孔和细小瑕疵，不要磨皮、美颜、网红脸。"
             + persona_en +
             "用场景里已有的光源照亮人物和衣服，让脸、衣服和周围物件的受光方向、色温与阴影一致。"
@@ -1505,13 +1521,15 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
     reference_source = str(a_ref.get("local") or a_ref.get("url") or "") or input_source
     person_source = str(b_ref.get("local") or b_ref.get("url") or "") if b_ref else ""
     model_style = str(run["style"] or "") == "model"
-    use_dual = mode == "dual" and bool(person_source) and model_style
-    use_person_ref = (mode in ("model", "dual") and bool(person_source) and model_style)
-    persona = persona_of(connection, run_id, product_id, idx) if (model_style and not use_person_ref) else ""
+    # 双参考是常态：A=白底图锁商品、B=模特图锁人物；没有 B 才退回「只传 A + 生成人物」。
+    # 绝不单传模特图（那样商品会被画改，见 1085102977848 的 P0）。
+    use_dual = mode != "product" and bool(person_source) and model_style
+    use_person_ref = use_dual
+    persona = persona_of(connection, run_id, product_id, idx) if (model_style and not use_dual) else ""
     if model_style:
         connection.execute(
             "UPDATE buyershow_posts SET persona=? WHERE run_id=? AND product_id=? AND idx=?",
-            (persona or "from_reference", run_id, product_id, idx))
+            (persona or "from_reference_b", run_id, product_id, idx))
     full_prompt = build_prompt(run_id, product_id, idx, run["style"], scene,
                                gen["style_extra"], features_en=features_en, features_zh=features_zh,
                                wardrobe=wardrobe, vest=vest, persona=persona or "cn",
@@ -1532,14 +1550,12 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
         project = imagegen_project_id(connection)
         goods_source = reference_source or input_source
         if use_dual and person_source:
-            # 试产开关（buyershow_reference_mode=dual）：A 管商品、B 管人物，两个资源都传
+            # A=白底商品图（锁商品），B=模特图（锁人物）—— 两张都传，顺序固定
             refs = [jimeng_image.upload_reference(goods_source, project=project, name=f"{product_id}-{idx}-A"),
                     jimeng_image.upload_reference(person_source, project=project, name=f"{product_id}-{idx}-B")]
-        elif use_person_ref and person_source:
-            # 单图模式喂 B（人物按同款同色模特图，商品细节靠提示词里的商品锁定）
-            refs = [jimeng_image.upload_reference(person_source, project=project, name=f"{product_id}-{idx}-B")]
         else:
-            refs = [jimeng_image.upload_reference(goods_source, project=project, name=f"{product_id}-{idx}")]
+            # 只传白底商品图；没有 B 时人物由提示词 + 店铺人物权重决定
+            refs = [jimeng_image.upload_reference(goods_source, project=project, name=f"{product_id}-{idx}-A")]
         resource = refs[0]
         result = jimeng_image.generate(full_prompt, resource, count=len(slots),
                                        title=f"{product_id} p{idx}", project=project,

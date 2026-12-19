@@ -187,15 +187,16 @@ class PersonaTest(unittest.TestCase):
         self.assertEqual({buyershow.persona_of(self.connection, "bs-1", PRODUCT, index)
                           for index in range(1, 11)}, {"eu"})
 
-    def test_reference_mode_defaults_to_model(self):
-        # 2026-12-19 运营反馈「有模特却还是中模」：默认改成有 B 就跟原模特（单图喂 B + A 细节）
-        self.assertEqual(buyershow.reference_mode(self.connection), "model")
-        buyershow.db.set_setting(self.connection, "buyershow_reference_mode", "dual")
+    def test_reference_mode_defaults_to_dual(self):
+        # 2026-12-19 运营定调：双参考是常态（白底图 A 锁商品 + 模特图 B 锁人物），
+        # 单传模特图会把商品画改（1085102977848），旧的 model 值一律按 dual 处理
+        self.assertEqual(buyershow.reference_mode(self.connection), "dual")
+        buyershow.db.set_setting(self.connection, "buyershow_reference_mode", "model")
         self.assertEqual(buyershow.reference_mode(self.connection), "dual")
         buyershow.db.set_setting(self.connection, "buyershow_reference_mode", "product")
         self.assertEqual(buyershow.reference_mode(self.connection), "product")
         buyershow.db.set_setting(self.connection, "buyershow_reference_mode", "乱写")
-        self.assertEqual(buyershow.reference_mode(self.connection), "model")
+        self.assertEqual(buyershow.reference_mode(self.connection), "dual")
 
 
 class DualReferenceCliTest(unittest.TestCase):
@@ -256,9 +257,19 @@ class PersonaPromptTest(unittest.TestCase):
 
     def test_dual_reference_spells_out_roles(self):
         prompt = self.build(person_from_reference=True, dual_reference=True)
-        self.assertIn("参考图 A 只管商品", prompt)
-        self.assertIn("参考图 B 只管人物", prompt)
-        self.assertIn("Reference A defines the garment only", prompt)
+        self.assertIn("参考图 A 是白底商品图", prompt)
+        self.assertIn("只**用于锁定商品", prompt)
+        self.assertIn("参考图 B 是模特图", prompt)
+        self.assertIn("Reference A (white-background product shot) defines the GARMENT ONLY", prompt)
+        self.assertIn("Reference B (model shot) defines the PERSON ONLY", prompt)
+        # 双参考时不能同时说「不沿用参考图的人物」，也不能把角色段落写两遍
+        self.assertNotIn("不沿用参考图的人物", prompt)
+        self.assertEqual(prompt.count("Reference A (white-background product shot)"), 1)
+        # 场景/风格/镜头/动作由文字决定
+        self.assertIn("场景、光线、机位、动作和整体风格全部按下面这段文字执行", prompt)
+        # 商品结构不能改（毛绒不要画成毛呢、无袖不能加袖子）
+        self.assertIn("不要改材质", prompt)
+        self.assertIn("无袖不能加袖子", prompt)
 
 
 if __name__ == "__main__":
