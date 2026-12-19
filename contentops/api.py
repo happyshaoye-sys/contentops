@@ -24,7 +24,7 @@ import workflow as flow
 
 from . import buyershow_client
 from . import (auth, bootstrap, buyershow, channels, const, copywriting, db, dedupe, engine, flywheel,
-               flywheel_inputs, media, specs, submissions, variants, videos)
+               flywheel_inputs, media, specs, submissions, variants, video_flywheel, videos)
 
 LOGGER = logging.getLogger("contentops.api")
 bp = Blueprint("contentops", __name__)
@@ -1341,6 +1341,81 @@ def flywheel_slots():
     engine.wake()
     return jsonify(ok=True, rpa_id=rpa_id, day=day, products=len(product_ids), candidates=total,
                    message=f"已排队读取 {len(product_ids)} 个商品的坑位快照（GMV 达标的共 {total} 个）")
+
+
+@bp.get("/api/video-flywheel")
+def video_flywheel_status():
+    """视频飞轮看板：策略 + 今天跑没跑 + 最近处理过的文件。"""
+    shop = request.args.get("shop") or const.DEFAULT_SHOP
+    with db.connect() as connection:
+        try:
+            flywheel.validate_shop(connection, shop)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        return jsonify(video_flywheel.status(connection, shop))
+
+
+@bp.post("/api/video-flywheel/policy")
+def video_flywheel_policy():
+    """改视频飞轮设置：{shop, auto?, dry_run?, at_time?, lookback_days?, dirs?}"""
+    payload = json_payload()
+    shop = payload.get("shop") or const.DEFAULT_SHOP
+    with db.connect() as connection:
+        try:
+            flywheel.validate_shop(connection, shop)
+            result = video_flywheel.set_policy(connection, shop, payload)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    engine.wake()
+    return jsonify(ok=True, policy=result)
+
+
+@bp.post("/api/video-flywheel/plan")
+def video_flywheel_plan():
+    """只算不发：扫目录、认款号、按 7 日 GMV 定商品，返回每个视频的判定。
+
+    body: {shop?, day?, lookback_days?, dirs?}
+    """
+    payload = json_payload()
+    shop = payload.get("shop") or const.DEFAULT_SHOP
+    with db.connect() as connection:
+        try:
+            flywheel.validate_shop(connection, shop)
+            day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
+            result = video_flywheel.plan(
+                connection, shop, day,
+                lookback_days=payload.get("lookback_days"),
+                dirs=payload.get("dirs"),
+                rescan=True)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    return jsonify(ok=True, **result)
+
+
+@bp.post("/api/video-flywheel/run")
+def video_flywheel_run():
+    """手动跑一次：登记进视频仓库并排队发光合（dry_run=true 时只填不发）。
+
+    body: {shop?, day?, dry_run?, lookback_days?, dirs?}
+    """
+    payload = json_payload()
+    shop = payload.get("shop") or const.DEFAULT_SHOP
+    dry_run = payload.get("dry_run")
+    with db.connect() as connection:
+        try:
+            flywheel.validate_shop(connection, shop)
+            day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
+            if dry_run is None:
+                dry_run = video_flywheel.policy(connection, shop)["dry_run"]
+            result = video_flywheel.run(
+                connection, shop, day, dry_run=bool(dry_run),
+                lookback_days=payload.get("lookback_days"),
+                dirs=payload.get("dirs"),
+                rescan=bool(payload.get("rescan")))
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    engine.wake()
+    return jsonify(ok=True, **result)
 
 
 @bp.post("/api/buyershow/start")

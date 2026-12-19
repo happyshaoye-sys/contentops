@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import workflow as flow
 
-from . import buyershow, channels, const, copy_guard, db, dedupe, flywheel, media, rules, specs, submissions, variants
+from . import buyershow, channels, const, copy_guard, db, dedupe, flywheel, media, rules, specs, submissions, variants, video_flywheel
 
 LOGGER = logging.getLogger("contentops.engine")
 WAKE = threading.Event()
@@ -2956,6 +2956,11 @@ def worker(stop_event=None):
             busy = flywheel.tick() or busy
         except Exception:  # noqa: BLE001
             LOGGER.error("业务飞轮异常\n%s", traceback.format_exc())
+        try:
+            # 视频飞轮：每天北京时间定点（默认 23:00）扫视频目录，按款号+7 日 GMV 匹配商品，自动发光合。
+            busy = video_flywheel.tick() or busy
+        except Exception:  # noqa: BLE001
+            LOGGER.error("视频飞轮异常\n%s", traceback.format_exc())
         WAKE.wait(0.4 if busy else 2.0)
         WAKE.clear()
 
