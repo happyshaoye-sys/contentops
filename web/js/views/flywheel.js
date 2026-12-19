@@ -76,88 +76,6 @@ function previewMarkup(preview, selected) {
     </div>`;
 }
 
-// ---------------------------------------------------------------- 视频飞轮
-const videoStatus = { data: null, plan: null };
-
-function paintVideoFlywheel(section) {
-  const host = section.querySelector("[data-vf]");
-  if (!host) return;
-  const state = videoStatus.data;
-  if (!state) {
-    host.innerHTML = "";
-    return;
-  }
-  const policy = state.policy || {};
-  const run = state.run;
-  const plan = videoStatus.plan;
-  const resultChip = (row) => {
-    const map = {
-      queued: ["pass", "已发光合"], checked: ["plain", "只填不发"],
-      failed: ["fail", "失败"], skip: ["warn", "跳过"], publish: ["pass", "待发"],
-    };
-    const [kind, text] = map[row.action === "publish" ? "publish" : row.status] || ["plain", row.status || "—"];
-    return chip(kind, text);
-  };
-  host.innerHTML = `
-    <div class="card">
-      <div class="card-head">
-        <div><h3>视频飞轮</h3>
-          <p>每天北京时间到点扫指定文件夹里的新成片：文件名里的<strong>款号</strong> → 商品 ID（一个款号对多个商品时取
-            最近 7 天 GMV 最高的）→ 自动进视频仓库并发光合。认不出款号的文件直接忽略。</p>
-        </div>
-        <span class="spacer"></span>
-        <button class="btn btn-sm" type="button" data-act="vf-refresh">刷新</button>
-      </div>
-      <div class="card-body grid">
-        <div class="toolbar">
-          ${chip(policy.auto ? "pass" : "plain", policy.auto ? `自动已开启（每天 ${esc(policy.at_time)}）` : "自动已关闭")}
-          ${chip(policy.dry_run ? "warn" : "plain", policy.dry_run ? "只填不发（不真提交）" : "会真发光合")}
-          ${chip(state.ran_today ? "pass" : "plain", state.ran_today ? `今天已跑（${esc(state.day)}）` : `今天还没跑（${esc(state.day)}）`)}
-          ${chip(state.latest_gmv_day ? "plain" : "warn",
-            `GMV 最新到 ${esc(state.latest_gmv_day || "无")}`)}
-        </div>
-        <div class="field-row">
-          ${field("每天触发时间", `<input type="text" data-vf-time value="${esc(policy.at_time || "23:00")}"
-            placeholder="23:00" style="max-width:110px">`, "北京时间 24 小时制。到点后如果中台没在跑，下次启动会补跑一次。")}
-          ${field("回溯天数", `<input type="number" min="1" max="14" data-vf-lookback
-            value="${esc(String(policy.lookback_days || 1))}" style="max-width:100px">`,
-            "只扫最近 N 天产生（文件修改时间）的视频。设 1 = 只看当天。")}
-        </div>
-        ${field("扫描目录（一行一个）",
-          `<textarea data-vf-dirs rows="4" spellcheck="false">${esc((policy.dirs || []).join("\n"))}</textarea>`,
-          "共享盘/本机绝对路径都行；会递归子目录找视频文件。")}
-        <div class="toolbar">
-          <button class="btn" type="button" data-act="vf-plan">预览（只扫不发）</button>
-          <button class="btn" type="button" data-act="vf-save">保存设置</button>
-          <button class="btn btn-primary" type="button" data-act="vf-run">立即跑一次</button>
-          <button class="btn btn-sm" type="button" data-act="vf-policy">${policy.auto ? "暂停自动" : "开启自动"}</button>
-          <button class="btn btn-sm" type="button" data-act="vf-dry">
-            ${policy.dry_run ? "改成真发" : "改成只填不发"}
-          </button>
-        </div>
-        ${run ? `<small class="hint">今天这次：扫描 ${fmt.n(run.scanned)} 个／匹配 ${fmt.n(run.matched)} 个／
-          已发 ${fmt.n(run.queued)} 条／跳过 ${fmt.n(run.skipped)} 个 · ${esc(run.detail || "")}（${esc((run.ran_at || "").slice(11, 16))}）</small>` : ""}
-      </div>
-    </div>
-    ${plan ? `<div class="card">
-      <div class="card-head"><div><h3>预览结果（${esc(plan.day)} · 回溯 ${fmt.n(plan.lookback_days)} 天）</h3>
-        <p>扫到 ${fmt.n(plan.scanned)} 个视频，能发 ${fmt.n(plan.matched)} 条，跳过 ${fmt.n(plan.skipped)} 个，
-          其中缺标题 ${fmt.n(plan.no_title)} 条（照发，用通用文案）</p></div></div>
-      <div class="card-body">
-        ${(plan.problems || []).map((line) => notice(esc(line), "warn")).join("")}
-        ${table([
-          { label: "时间", key: "mtime_text" },
-          { label: "文件名", render: (row) => `<span class="truncate" title="${esc(row.path)}">${esc(row.name)}</span>` },
-          { label: "款号", render: (row) => esc(row.style_code || "—") },
-          { label: "商品 ID", render: (row) => esc(row.product_id || "—") },
-          { label: "近 7 日 GMV", render: (row) => esc(row.gmv || "—"), align: "right" },
-          { label: "结果", render: resultChip },
-          { label: "原因", render: (row) => esc(row.reason || "") },
-        ], plan.files, { empty: "这段时间里没有视频文件" })}
-      </div>
-    </div>` : ""}`;
-}
-
 function paintStatus(section, status) {
   section.querySelector("[data-fw-status]").innerHTML = `
     <div class="card">
@@ -248,20 +166,12 @@ export async function render(root, ctx) {
         </div>
       </div>
       <div data-fw-status></div>
-      <div data-vf></div>
     </section>`;
 
   const section = root.querySelector("[data-flywheel]");
   const previewHost = section.querySelector("[data-fw-preview]");
   let busy = false;
   let notes = [];
-
-  const loadVideoStatus = async () => {
-    if (ctx.state.route !== "flywheel") return;
-    videoStatus.data = await api.get("/api/video-flywheel?shop=" + encodeURIComponent(shop));
-    paintVideoFlywheel(section);
-  };
-  await loadVideoStatus();
 
   function selectedProducts() {
     return (draft.preview?.products || []).filter((row) => draft.selected.has(row.product_id));
@@ -443,60 +353,6 @@ export async function render(root, ctx) {
         await refresh();
       } else if (action === "fw-refresh") {
         await refresh();
-      } else if (action === "vf-refresh") {
-        await loadVideoStatus();
-      } else if (action === "vf-save") {
-        const dirs = section.querySelector("[data-vf-dirs]").value.split("\n")
-          .map((line) => line.trim()).filter(Boolean);
-        const at_time = section.querySelector("[data-vf-time]").value.trim() || "23:00";
-        const lookback_days = Number(section.querySelector("[data-vf-lookback]").value || 1);
-        await api.post("/api/video-flywheel/policy", { shop, dirs, at_time, lookback_days });
-        toast("视频飞轮设置已保存", "ok");
-        await loadVideoStatus();
-      } else if (action === "vf-plan") {
-        const result = await api.post("/api/video-flywheel/plan", {
-          shop,
-          lookback_days: Number(section.querySelector("[data-vf-lookback]").value || 1),
-          dirs: section.querySelector("[data-vf-dirs]").value.split("\n")
-            .map((line) => line.trim()).filter(Boolean),
-        });
-        videoStatus.plan = result;
-        paintVideoFlywheel(section);
-        toast(`扫到 ${fmt.n(result.scanned)} 个视频，能发 ${fmt.n(result.matched)} 条`, "ok");
-      } else if (action === "vf-run") {
-        const dry = Boolean(videoStatus.data?.policy?.dry_run);
-        const accepted = await confirmAction(
-          dry ? "现在扫一遍：匹配到的视频会登记进视频仓库并排队（只填不发，不真提交）。"
-              : "现在扫一遍：匹配到的视频会登记进视频仓库并**真发到光合**。要继续吗？",
-          { okText: dry ? "只填不发" : "发光合" });
-        if (!accepted || !section.isConnected) return;
-        const result = await api.post("/api/video-flywheel/run", {
-          shop,
-          dry_run: dry,
-          lookback_days: Number(section.querySelector("[data-vf-lookback]").value || 1),
-          dirs: section.querySelector("[data-vf-dirs]").value.split("\n")
-            .map((line) => line.trim()).filter(Boolean),
-          rescan: true,
-        });
-        videoStatus.plan = result;
-        toast(`已排队 ${fmt.n((result.queued || []).length)} 条，跳过 ${fmt.n(result.skipped)}，失败 ${fmt.n((result.failed || []).length)}`, "ok");
-        await loadVideoStatus();
-        paintVideoFlywheel(section);
-      } else if (action === "vf-dry") {
-        const dry_run = !videoStatus.data?.policy?.dry_run;
-        await api.post("/api/video-flywheel/policy", { shop, dry_run });
-        toast(dry_run ? "已切到「只填不发」" : "已切到「真发光合」", "ok");
-        await loadVideoStatus();
-      } else if (action === "vf-policy") {
-        const auto = !videoStatus.data?.policy?.auto;
-        if (auto) {
-          const accepted = await confirmAction("开启后，中台每天到点自动扫这些文件夹，匹配到的视频会直接发到光合。",
-            { okText: "开启自动" });
-          if (!accepted || !section.isConnected) return;
-        }
-        await api.post("/api/video-flywheel/policy", { shop, auto });
-        await loadVideoStatus();
-      }
       if (notes.length) toast(notes.join("；"), "warn");
     } catch (error) {
       if (action === "fw-start" && error.status === 409) draft.preview = null;
