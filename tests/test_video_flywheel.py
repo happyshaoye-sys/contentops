@@ -172,7 +172,24 @@ class PlanTest(unittest.TestCase):
                                     dirs=[str(self.root)])
         row = next(item for item in again["files"] if item["path"] == target["path"])
         self.assertEqual(row["action"], "skip")
-        self.assertIn("已处理过", row["reason"])
+        self.assertIn("已发光合", row["reason"])
+        self.assertTrue(row.get("pending"))
+
+    def test_published_file_stays_marked_even_when_rescanning(self):
+        """已发布的文件，即使预览传 rescan=True（重算款号/GMV）也不能再当「待发」。"""
+        summary = video_flywheel.plan(self.connection, SHOP, DAY, lookback_days=1,
+                                      dirs=[str(self.root)], rescan=True)
+        target = next(item for item in summary["files"] if item["action"] == "publish")
+        video_flywheel._record_file(self.connection, SHOP, DAY, target, "vid-1", "published",
+                                    "光合作品 987654")
+        again = video_flywheel.plan(self.connection, SHOP, DAY, lookback_days=1,
+                                    dirs=[str(self.root)], rescan=True)
+        row = next(item for item in again["files"] if item["path"] == target["path"])
+        self.assertEqual(row["action"], "skip", "已发布的不该再出现在可发里")
+        self.assertTrue(row.get("published"))
+        self.assertIn("987654", row["reason"])
+        self.assertEqual(again["matched"], summary["matched"] - 1)
+        self.assertGreaterEqual(again["published"], 1)
 
     def test_empty_window_reports_newest_file_and_needed_lookback(self):
         """白天点预览扫到 0 个时要能说清楚：不是坏了，最新那条是几号的、回溯几天才扫得到。"""

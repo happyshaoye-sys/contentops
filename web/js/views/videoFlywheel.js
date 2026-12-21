@@ -32,6 +32,8 @@ const RESULT_CHIP = {
 };
 
 function resultChip(row) {
+  if (row.published) return chip("pass", "已发布");
+  if (row.pending) return chip("plain", "已排队");
   const key = row.action === "publish" ? "publish" : row.status;
   const [kind, text] = RESULT_CHIP[key] || ["plain", row.status || "—"];
   return chip(kind, text);
@@ -114,6 +116,8 @@ function planMarkup(plan) {
       <div class="card-head"><div>
         <h3>${plan.ran ? "本次执行结果" : "预览结果"}（${esc(plan.day)} · 回溯 ${fmt.n(plan.lookback_days)} 天）</h3>
         <p>扫到 ${fmt.n(plan.scanned)} 个视频 · 能发 ${fmt.n(plan.matched)} 条 · 跳过 ${fmt.n(plan.skipped)} 个
+          ${plan.published ? `（其中已发布 ${fmt.n(plan.published)} 条）` : ""}
+          ${plan.pending ? `（已排队等回执 ${fmt.n(plan.pending)} 条）` : ""}
           · 其中缺标题 ${fmt.n(plan.no_title)} 条（照发，用通用文案）
           ${plan.ran ? `· 已排队 ${fmt.n((plan.queued || []).length)} 条 · 失败 ${fmt.n((plan.failed || []).length)} 条` : ""}</p>
       </div></div>

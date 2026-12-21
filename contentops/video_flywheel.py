@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import time
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -308,6 +309,47 @@ def _already_processed(connection, path):
     return row
 
 
+def published_state(connection, path):
+    """这个文件发过没有 → (kind, 说明)；没发过返回 ("", "")。
+
+    kind：published（已发布，带作品号）/ queued（已排光合，等回执）。
+
+    两处依据，取「更确定」的那个：
+      · 视频飞轮记录 video_flywheel_files.status；
+      · 视频仓库的光合坑位：video_assets.path → video_targets(target='guanghe').status。
+    注意：页面预览会传 rescan=True（要重算款号/GMV 选哪个商品），但「发过没发过」不能因为
+    rescan 就忘掉 —— 不然每扫一次，48 条已发布的又全部显示成「待发」。
+    """
+    ensure_tables(connection)
+    record = connection.execute(
+        "SELECT status, reason FROM video_flywheel_files WHERE path=?", (path,)).fetchone()
+    kind, note = "", ""
+    if record is not None:
+        status = str(record["status"] or "")
+        reason = str(record["reason"] or "")
+        if status == "published":
+            kind, note = "published", (reason if "作品" in reason else "已发布（光合已回写）")
+        elif status == "queued":
+            kind, note = "queued", "已发光合，等光合回执"
+    target = None
+    try:
+        target = connection.execute(
+            "SELECT t.status, t.message FROM video_assets a JOIN video_targets t"
+            " ON t.video_id = a.video_id AND t.target='guanghe' WHERE a.path=?",
+            (path,)).fetchone()
+    except sqlite3.OperationalError:      # 还没建视频仓库的表（刚装的环境 / 单测）就当没发过
+        target = None
+    if target is not None:
+        status = str(target["status"] or "")
+        message = str(target["message"] or "")
+        if status == "published":
+            return "published", (message if "作品" in message else "已发布（光合已回写）")
+        if status in ("submitted", "queued", "running"):
+            note = note or "已发光合，等光合回执"
+            kind = kind or "queued"
+    return kind, note
+
+
 def sync_catalog(connection, shop, *, force=False):
     """同步款号目录（聚水潭商品资料 + 生意参谋商品表）。失败不影响扫描，只记一条日志。"""
     try:
@@ -359,6 +401,21 @@ def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
         title = copy_guard.product_title(product_id, shop, connection, fresh=True)
         record["title"] = title
         record["has_title"] = bool(title)
+        # 发过没有 —— 这个跟 rescan 无关：rescan 只是「重算款号/GMV 挑哪个商品」，
+        # 已经发过的（或已排光合等回执的）一律标出来，不能再当「待发」。
+        state, state_note = published_state(connection, row["path"])
+        if state == "published":
+            record["action"] = "skip"
+            record["reason"] = state_note or "已发布"
+            record["published"] = True
+            items.append(record)
+            continue
+        if state == "queued":
+            record["action"] = "skip"
+            record["reason"] = state_note or "已发光合，等光合回执"
+            record["pending"] = True
+            items.append(record)
+            continue
         previous = None if rescan else _already_processed(connection, row["path"])
         if previous is not None:
             record["reason"] = f"已处理过（{previous['status']}，商品 {previous['product_id']}）"
@@ -380,6 +437,8 @@ def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
         "matched": sum(1 for item in items if item["action"] == "publish"),
         "skipped": sum(1 for item in items if item["action"] != "publish"),
         "no_title": sum(1 for item in items if item["action"] == "publish" and not item["has_title"]),
+        "published": sum(1 for item in items if item.get("published")),
+        "pending": sum(1 for item in items if item.get("pending")),
         "gmv_window": window,
         "newest": newest,
         "catalog": catalog,
