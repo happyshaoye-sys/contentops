@@ -188,6 +188,10 @@ def main() -> int:
         ("contentops/flywheel.py", "def category_snapshot", "图文飞轮：快照状态报全量行数与带标签数"),
         # 执行记录状态不联动（2026-12-21）：批次一旦写成「需核对」就不再重算
         ("contentops/flywheel.py", "def settle", "图文飞轮：执行记录状态按帖子状态自动收尾"),
+        # 整表翻页 807 页被千牛打断（2026-12-21）：拉素材分类改成只查 GMV 达标商品（10 个/请求）
+        ("contentops/flywheel.py", "def gmv_pool_ids", "图文飞轮：候选只取 GMV 达标的商品"),
+        ("product-page-extension/background.js", "collectFlywheelByIds", "素材分类：按商品 ID 查标签+坑位"),
+        ("contentops/api.py", "gmv_pool_ids", "图文飞轮：拉素材分类按 GMV 达标商品排队"),
         ("contentops/flywheel.py", "def _settled_state", "图文飞轮：完成/需核对/进行中的判定"),
         ("contentops/api.py", "flywheel.settle(connection)", "图文飞轮：打开页面顺手重算执行记录状态"),
         ("web/js/views/textFlywheel.js", "data-fw-label", "图文飞轮：页面「商品分类」多选（全量 + 四个标签）"),

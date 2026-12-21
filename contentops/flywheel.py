@@ -137,6 +137,28 @@ def _reservations(connection, shop, day, *, exclude_day=None):
     return reservations
 
 
+def gmv_pool_ids(connection, shop, day, *, gmv_day=None, gmv_days=7, min_gmv=None, limit=1500):
+    """窗口内 GMV 达到门槛的商品 ID（按 GMV 降序）——「拉素材分类」只查这些商品的坑位和标签。
+
+    为什么不整表：素材中心全店 11289 个商品，整表翻页 807 个请求，2026-12-21 实测第 108 页
+    就被千牛打断（TIMEOUT，页面「访问太频繁」）；而 7 天窗口里有 GMV 的只有 600 来个、
+    过 500 元的 358 个 —— 按商品 ID 查（condition.itemIds，一次 10 个）只要 30~70 个请求。
+    返回 (商品ID 列表, 门槛)。
+    """
+    gmv_day = validate_day(gmv_day or day)
+    days = int(gmv_days or 7)
+    totals, window = _gmv_window(connection, shop, gmv_day, days)
+    if not window["covered_days"]:
+        raise ValueError("所选统计范围还没有商品 GMV")
+    try:
+        threshold = Decimal(str(min_gmv)) if min_gmv is not None else gmv_options(connection)["min_gmv"]
+    except (InvalidOperation, ValueError) as error:
+        raise ValueError("GMV 门槛无效") from error
+    ranked = sorted((pid for pid, value in totals.items() if value > threshold),
+                    key=lambda pid: (-totals[pid], pid))
+    return ranked[:int(limit)], threshold
+
+
 def pool_of(category_text, labels):
     """按「商品分类」挑候选池（2026-12-21 全量快照之后才有得选）。
 

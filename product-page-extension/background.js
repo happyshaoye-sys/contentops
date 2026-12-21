@@ -12381,6 +12381,51 @@ async function collectFlywheelInventory(readWave, options = {}) {
   return {rows: [...byId.values()], counts, total, pages, scanned, dropped};
 }
 
+/** 按商品 ID 查坑位+标签（10 个一批，condition.itemIds）。readChunk(chunk) → [{ok, why, model}]。
+ *  2026-12-21：整表 807 页实测在 108 页被打断（TIMEOUT::接口超时，千牛「访问太频繁」），
+ *  所以「拉素材分类」改成只查 GMV 达标的商品：全店里 99% 是 GMV=0 的商品，本来就排不到。 */
+async function collectFlywheelByIds(readChunk, chunks, options = {}) {
+  const map = options.codeMap || flywheelCategoryMap(null);
+  const onProgress = typeof options.onProgress === "function" ? options.onProgress : () => {};
+  const deadline = Date.now() + (Number(options.deadline) || 12 * 60 * 1000);
+  const byId = new Map();
+  let scanned = 0;
+  let dropped = 0;
+  const why = (reply, fallback) => String((reply && reply.why) || fallback || "无返回").slice(0, 120);
+  const absorb = (reply) => {
+    const rows = (reply && reply.model && Array.isArray(reply.model.data) && reply.model.data) || [];
+    for (const raw of rows) {
+      scanned += 1;
+      const row = flywheelInventoryRow(raw, map);
+      if (!row) { dropped += 1; continue; }
+      const existing = byId.get(row.product_id);
+      if (!existing) { byId.set(row.product_id, row); continue; }
+      existing.tags = FLYWHEEL_CATEGORIES.filter(
+        (tag) => existing.tags.includes(tag) || row.tags.includes(tag));
+    }
+    return rows.length;
+  };
+  for (let index = 0; index < chunks.length; index += 1) {
+    if (Date.now() > deadline) {
+      throw new Error(`查素材中心超时（第 ${index + 1}/${chunks.length} 批，已读 ${byId.size} 个）`);
+    }
+    let reply = ((await readChunk(chunks[index])) || [])[0];
+    if (!reply || !reply.ok) {
+      reply = ((await readChunk(chunks[index])) || [])[0];   // 失败批单独重试一次
+      if (!reply || !reply.ok) {
+        throw new Error(`第 ${index + 1}/${chunks.length} 批（${chunks[index].length} 个商品）读不到：`
+          + why(reply));
+      }
+    }
+    absorb(reply);
+    if ((index + 1) % 10 === 0 || index + 1 === chunks.length) {
+      onProgress(`查标签和坑位 ${index + 1}/${chunks.length} 批`, true, `已读到 ${byId.size} 个商品`);
+    }
+  }
+  if (!byId.size) throw new Error("按商品 ID 一个都没读到（素材中心接口可能变了）");
+  return {rows: [...byId.values()], scanned, dropped, batches: chunks.length};
+}
+
 /** 列表的一行 → 分类快照的一行。label = 这一行是从哪个分类筛出来的（权威来源），
  *  itemCateList 里若还带别的分类就取并集。坑位读不到返回 null。 */
 function flywheelCategoryRow(raw, label, map) {
@@ -12612,9 +12657,45 @@ async function runFlywheelCategories(item, config, payload) {
     if (!cfg || !cfg.ok) throw new Error(`分类配置读不到：${String((cfg && cfg.why) || "无返回").slice(0, 120)}`);
     const codeMap = flywheelCategoryMap(cfg.model);
     const expect = flywheelCategoryExpect(cfg.model);
-    // mode=tags：只按四个分类筛（44 页，快，只有带标签的商品）；
-    // 其它（默认）：整表翻页（807 页，慢但拿到全店商品 + 标签 + 坑位）。
-    const mode = String((payload && payload.mode) || "all") === "tags" ? "tags" : "all";
+    // 三种读法（2026-12-21）：
+    //   gmv（默认，payload 带 product_ids）：只查这些 GMV 达标商品的标签+坑位（10 个/请求，
+    //        几十个请求，安全）；
+    //   tags：按四个分类筛（44 页，只有带标签的那 279 个）；
+    //   all：整表 807 页 —— 实测第 108 页就被打断（千牛「访问太频繁」），只有显式 mode="all" 才走。
+    const wanted = (Array.isArray(payload && payload.product_ids) ? payload.product_ids : [])
+      .map((one) => String(one == null ? "" : one).trim())
+      .filter((id) => /^[0-9]{6,20}$/.test(id));
+    const rawMode = String((payload && payload.mode) || "");
+    const mode = wanted.length ? "gmv" : (rawMode === "all" ? "all" : "tags");
+    if (mode === "gmv") {
+      const batch = 10;
+      const chunks = [];
+      for (let start = 0; start < wanted.length; start += batch) chunks.push(wanted.slice(start, start + batch));
+      progress("按 GMV 达标商品查", true,
+        `${wanted.length} 个商品 / ${chunks.length} 个请求（每批 10 个，约 3 请求/秒）`);
+      const found = await collectFlywheelByIds(
+        (chunk) => run(flywheelCategoryListPage,
+          [FLYWHEEL_SLOTS_API, [{
+            pageNo: 1, pageSize: chunk.length, scene: "material_center",
+            condition: JSON.stringify({itemIds: chunk}), orderBys: "", statWindow: "30d",
+            source: "qn_material_center"}], 20000, 300, 1]),
+        chunks, {codeMap, onProgress: progress});
+      const counts = {};
+      for (const label of FLYWHEEL_CATEGORIES) {
+        counts[label] = {listed: found.rows.filter((row) => row.tags.includes(label)).length};
+      }
+      return await report(config, item.rpa_id, {
+        state: "ok",
+        message: `读到 ${found.rows.length}/${wanted.length} 个商品的标签和坑位`
+          + `（${found.batches} 个请求，其中带四个分类标签 `
+          + `${FLYWHEEL_CATEGORIES.map((label) => counts[label].listed).join("/")} 个）`,
+        facts: {rows: found.rows, counts, categories: FLYWHEEL_CATEGORIES,
+          platform_shop_id: payload.platform_shop_id, mode,
+          scan: {asked: wanted.length, batches: found.batches, scanned: found.scanned,
+            dropped: found.dropped},
+        },
+      });
+    }
     if (mode === "tags") {
       const filters = flywheelCategoryFilters(cfg.model);
       if (filters.some((filter) => !filter.condition)) {

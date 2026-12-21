@@ -2068,7 +2068,8 @@ def finish_flywheel_slots(connection, row, result):
     return state == "ok", detail[:200]
 
 
-def enqueue_flywheel_categories(connection, shop_id, day, *, shop_name, platform_shop_id, automatic=True):
+def enqueue_flywheel_categories(connection, shop_id, day, *, shop_name, platform_shop_id, automatic=True,
+                                product_ids=None, mode=""):
     recent = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")
     existing = connection.execute(
         "SELECT rpa_id FROM rpa_queue WHERE shop_id=? AND action='flywheel_categories'"
@@ -2078,6 +2079,13 @@ def enqueue_flywheel_categories(connection, shop_id, day, *, shop_name, platform
         return existing["rpa_id"]
     rpa_id = uuid4().hex
     payload = {"shop_id": shop_id, "day": day, "shop_name": shop_name, "platform_shop_id": platform_shop_id}
+    # 2026-12-21：带 product_ids 时扩展只查这些商品的标签+坑位（整表 807 页会被千牛打断）
+    ids = [str(one) for one in (product_ids or []) if str(one or "").strip()]
+    if ids:
+        payload["product_ids"] = ids
+        payload["mode"] = "gmv"
+    elif mode:
+        payload["mode"] = str(mode)
     stamp = db.now()
     connection.execute(
         "INSERT INTO rpa_queue VALUES (?, '', ?, 'flywheel_categories', ?, 'queued', NULL, '', '{}', ?, ?)",

@@ -1256,18 +1256,43 @@ def flywheel_categories():
             day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
             if day != flywheel.business_day():
                 raise ValueError("素材中心只能读取当前分类快照")
-            # 一次 45 个素材中心请求，当天拉一次就够；连点会把千牛打到「访问太频繁」（2026-12-21 中招）
+            # 一次几十个素材中心请求，当天拉一次就够；连点会把千牛打到「访问太频繁」（2026-12-21 中招）
             snapshot = flywheel.category_snapshot(shop, day)
             if snapshot["exists"] and snapshot["cooldown_minutes"] and not payload.get("force"):
                 raise ValueError(
-                    f"今天 {snapshot['pulled_at'][11:]} 刚拉过（{snapshot['rows']} 个带标签的商品），"
+                    f"今天 {snapshot['pulled_at'][11:]} 刚拉过（{snapshot['rows']} 个商品），"
                     f"素材中心会限流，请 {snapshot['cooldown_minutes']} 分钟后再拉；"
                     f"确实要立刻重拉就带上 force")
-            rpa_id = engine.enqueue_flywheel_categories(connection, shop, day, **scope, automatic=False)
+            mode = str(payload.get("mode") or "gmv")
+            product_ids = []
+            threshold = ""
+            if mode == "gmv":
+                # 只查「窗口内 GMV 达标」的商品：整表 807 页会在第 108 页被千牛打断，
+                # 而 GMV 达标的只有几百个 → 10 个/请求，几十个请求就够。
+                try:
+                    style_catalog.sync_gmv(connection, shop)
+                except (style_catalog.StyleCatalogError, OSError, ValueError):
+                    pass
+                product_ids, threshold = flywheel.gmv_pool_ids(
+                    connection, shop, day,
+                    gmv_day=payload.get("gmv_day") or None,
+                    gmv_days=payload.get("gmv_days") or 7,
+                    min_gmv=payload.get("min_gmv"))
+                if not product_ids:
+                    raise ValueError(f"窗口里没有 GMV 超过 {threshold} 元的商品，没东西可拉")
+            rpa_id = engine.enqueue_flywheel_categories(connection, shop, day, **scope, automatic=False,
+                                                        product_ids=product_ids, mode=mode)
         except ValueError as error:
             return jsonify(error=str(error)), 400
     engine.wake()
-    return jsonify(ok=True, rpa_id=rpa_id, message="已排队读取素材中心的四类商品")
+    if product_ids:
+        batches = (len(product_ids) + 9) // 10
+        message = (f"已排队读取 {len(product_ids)} 个 GMV 超过 {threshold} 元商品的标签和坑位"
+                   f"（约 {batches} 个请求，半分钟到两分钟）")
+    else:
+        message = "已排队读取素材中心的四类商品"
+    return jsonify(ok=True, rpa_id=rpa_id, message=message,
+                   products=len(product_ids), threshold=str(threshold) if threshold != "" else "")
 
 
 @bp.get("/api/flywheel/categories/<rpa_id>")

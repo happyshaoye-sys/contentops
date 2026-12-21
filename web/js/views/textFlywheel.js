@@ -141,7 +141,7 @@ export async function render(root, ctx) {
             ${field("业务日（分类和坑位快照）",
               `<div class="toolbar">${chip("pass", "今天")}${chip("plain", esc(draft.day))}
                 <span data-fw-snapshot></span></div>`,
-              "分类和坑位只能读当天：点「拉素材分类」，全店商品的标签和空余坑位一次读回来。往天的记录看下面的执行记录。")}
+              "分类和坑位只能读当天：点「拉素材分类」，读的是「当前 GMV 窗口里达标的商品」的标签和空余坑位（几十个请求，半分钟到两分钟）。往天的记录看下面的执行记录。")}
             ${field("GMV 统计截止日",
               `<input type="date" data-fw-gmv-day max="${esc(draft.day)}" value="${esc(draft.gmvDay)}">`,
               "单日只查这一天。近 7 天包含截止日及前 6 天。")}
@@ -352,8 +352,11 @@ export async function render(root, ctx) {
         draft.preview = preview;
         draft.selected.clear();
       } else if (action === "fw-categories") {
-        const result = await api.post("/api/flywheel/categories", { shop, day: draft.day });
-        toast(result.message + "（全量拉取要 5~8 分钟，页面会一直等）", "ok");
+        // 把当前选的 GMV 截止日/范围带上：拉的是「这个窗口里 GMV 达标的商品」的标签和坑位
+        const result = await api.post("/api/flywheel/categories", {
+          shop, day: draft.day, gmv_day: draft.gmvDay, gmv_days: draft.gmvDays,
+        });
+        toast(result.message || "已排队读取分类", "ok");
         draft.preview = null;
         // 全量翻页 807 页、限速约 3 请求/秒：等最多 20 分钟
         const end = Date.now() + 20 * 60 * 1000;

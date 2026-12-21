@@ -230,6 +230,25 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual(row["phase"], "done")
         self.assertEqual(row["detail"], "搜推提交成功 2/3 篇，坑位已满 1 篇，本批已结束")
 
+    def test_gmv_pool_ids_lists_only_gmv_qualified_products(self):
+        """拉素材分类只查 GMV 达标商品（整表 807 页会被千牛打断）。"""
+        db.set_setting(self.c, "flywheel_min_gmv", 500)
+        document = self.gmv([("100001", 900, self.yesterday), ("100002", 400, self.yesterday),
+                             ("100003", 1200, self.yesterday)])
+        flywheel.slot_candidates(self.c, SHOP, self.day, document)     # 把 GMV 落库
+        ids, threshold = flywheel.gmv_pool_ids(self.c, SHOP, self.day,
+                                               gmv_day=self.yesterday, gmv_days=1)
+        self.assertEqual(str(threshold), "500")
+        self.assertEqual(ids, ["100003", "100001"])                     # 按 GMV 降序，400 那个不算
+        lower, _ = flywheel.gmv_pool_ids(self.c, SHOP, self.day, gmv_day=self.yesterday,
+                                         gmv_days=1, min_gmv=100)
+        self.assertEqual(lower, ["100003", "100001", "100002"])
+        capped, _ = flywheel.gmv_pool_ids(self.c, SHOP, self.day, gmv_day=self.yesterday,
+                                          gmv_days=1, min_gmv=0, limit=2)
+        self.assertEqual(len(capped), 2)
+        with self.assertRaisesRegex(ValueError, "还没有商品 GMV"):
+            flywheel.gmv_pool_ids(self.c, SHOP, self.day, gmv_day=self.day, gmv_days=1)
+
     def test_pool_of_selects_all_store_or_by_material_center_labels(self):
         text = ("商品ID,搜推高价值,店铺优选,超级新品,重点待新增精选素材,空余坑位\n"
                 "100001,1,0,0,0,3\n100002,0,1,0,1,5\n100003,0,0,0,0,2\n")
