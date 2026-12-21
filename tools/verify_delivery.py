@@ -120,7 +120,8 @@ def main() -> int:
         ("contentops/engine.py", "flywheel.tick()", "图文飞轮：挂在调度循环里"),
         ("contentops/engine.py", "def finish_flywheel_slots", "图文飞轮：坑位快照回执处理器"),
         ("product-page-extension/background.js", "runFlywheelSlots", "图文飞轮：扩展批量读坑位接口"),
-        ("web/js/views/textFlywheel.js", "fw-slots", "图文飞轮：页面「拉坑位快照」按钮"),
+        ("web/js/views/textFlywheel.js", "fw-categories", "图文飞轮：页面「拉素材分类」按钮"),
+        ("contentops/flywheel_inputs.py", "allow_same_slots", "图文飞轮：坑位直接读分类快照的空余坑位列"),
         ("web/js/views/settings.js", "flywheel_gmv_days", "图文飞轮：设置页有两个参数"),
         ("contentops/db.py", "flywheel_gmv", "图文飞轮：每日 GMV 落库表"),
         ("web/js/views/textFlywheel.js", "filePayload", "图文飞轮：上传按 base64 交给中台解析"),
@@ -178,6 +179,21 @@ def main() -> int:
             record(marker in text, label, f"{path} 里找不到 {marker}")
         except OSError as error:
             record(False, label, f"读不到 {path}：{error}")
+
+    # 图文飞轮：三个已经没用的控件要一直保持「没有」（2026-12-21）
+    #   ① 「拉坑位快照」按钮 ② 搜推坑位快照文件框 ③ 可选日期的快照日期下拉
+    #   坑位现在随分类快照一起读回来（categories.csv 的空余坑位列），启动也只认当天。
+    flywheel_view = ROOT / "web/js/views/textFlywheel.js"
+    try:
+        view_text = flywheel_view.read_text(encoding="utf-8")
+        for marker, label in (
+            ('data-act="fw-slots"', "图文飞轮：坑位快照按钮（已删）"),
+            ('data-fw-file="slots"', "图文飞轮：坑位快照文件框（已删）"),
+            ("data-fw-day", "图文飞轮：快照日期下拉（已改成只读业务日）"),
+        ):
+            record(marker not in view_text, label, f"textFlywheel.js 里还有 {marker}")
+    except OSError as error:
+        record(False, "图文飞轮：没用的控件已删", f"读不到 {flywheel_view}：{error}")
 
     print("\n" + "=" * 62)
     print("五、前端模块能否整体加载（一个模块语法错 → 整个 SPA 卡在「调度引擎连接中…」）")

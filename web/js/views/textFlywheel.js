@@ -110,7 +110,7 @@ function paintStatus(section, status) {
 export async function render(root, ctx) {
   const shop = ctx.state.shop;
   if (!shop || shop === "local") {
-    root.innerHTML = notice("请先选择实际店铺，再导入该店铺的商品 GMV 与搜推坑位快照。");
+    root.innerHTML = notice("请先选择实际店铺，再上传该店铺的商品 GMV。");
     return;
   }
 
@@ -119,6 +119,8 @@ export async function render(root, ctx) {
   if (ctx.state.route !== "text-flywheel" || ctx.state.shop !== shop) return;
   if (!drafts.has(shop)) drafts.set(shop, { day: status.day, files: {} });
   const draft = drafts.get(shop);
+  // 业务日只能是今天：素材中心接口不给历史分类，启动排期也只认当天（flywheel.queue_day）
+  draft.day = status.day;
   const yesterday = new Date(Date.parse(status.day) - 86400000).toISOString().slice(0, 10);
   draft.gmvDay ||= status.latest_gmv_day || yesterday;
   draft.gmvDays ||= 1;
@@ -131,8 +133,9 @@ export async function render(root, ctx) {
         </div></div>
         <div class="card-body grid">
           <div class="field-row">
-            ${field("分类和坑位快照日期",
-              `<input type="date" data-fw-day max="${esc(status.day)}" value="${esc(draft.day)}">`)}
+            ${field("业务日（分类和坑位快照）",
+              `<div class="toolbar">${chip("pass", "今天")}${chip("plain", esc(draft.day))}</div>`,
+              "分类和坑位只能读当天：点「拉素材分类」，标签和空余坑位一次读回来。往天的记录看下面的执行记录。")}
             ${field("GMV 统计截止日",
               `<input type="date" data-fw-gmv-day max="${esc(draft.day)}" value="${esc(draft.gmvDay)}">`,
               "单日只查这一天。近 7 天包含截止日及前 6 天。")}
@@ -144,18 +147,15 @@ export async function render(root, ctx) {
           <div class="field-row">
             ${fileField("商品 GMV（CSV 或 .xlsx）", "gmv", draft,
               "需要商品 ID 和商品 GMV。上传多天数据时加上统计日期，每个商品每天一行。同一天重新上传会覆盖该日数据。")}
-            ${fileField("搜推坑位快照（可留空）", "slots", draft,
-              "一般不用传：点「拉坑位快照」自动生成。手动传需要 商品 ID + 空余坑位，或 已用坑位 + 坑位上限；不传就用当天目录的 slots.csv")}
-            ${fileField("商品分类 CSV（可留空）", "categories", draft,
-              "点「拉素材分类」获取，或上传含商品 ID 和四个标签列的采集表。")}
+            ${fileField("商品分类 CSV（兜底，正常不用传）", "categories", draft,
+              "正常走「拉素材分类」。只有素材中心接口不通（登录失效/被限流）时才手工传：商品 ID + 四个标签列 + 空余坑位。")}
           </div>
           <div class="toolbar">
             <button class="btn" type="button" data-act="fw-categories">拉素材分类</button>
-            <button class="btn" type="button" data-act="fw-slots">拉坑位快照</button>
             <button class="btn" type="button" data-act="fw-preview">预览排期</button>
             <button class="btn btn-primary" type="button" data-act="fw-start">启动今天的排期</button>
           </div>
-          <small class="hint">预览只计算计划。拉坑位快照只查已匹配标签且 GMV 达标的商品。</small>
+          <small class="hint">预览只计算计划，不落任何数据。空余坑位随分类快照一起读回来，不用单独拉。</small>
         </div>
       </div>
       <div data-fw-preview hidden></div>
@@ -185,7 +185,6 @@ export async function render(root, ctx) {
     const dated = draft.day && draft.gmvDay && draft.gmvDay <= draft.day;
     section.querySelector('[data-act="fw-categories"]').disabled = busy || draft.day !== status.day;
     section.querySelector('[data-act="fw-preview"]').disabled = busy || !dated;
-    section.querySelector('[data-act="fw-slots"]').disabled = busy || !dated;
     const rows = selectedProducts();
     section.querySelector('[data-act="fw-start"]').disabled =
       busy || startedToday || draft.day !== status.day || !draft.preview?.supports_selection || !rows.length;
@@ -218,9 +217,6 @@ export async function render(root, ctx) {
       else draft.selected.delete(input.dataset.fwPick);
       syncControls();
       return;
-    } else if (input.matches("[data-fw-day]")) {
-      draft.day = input.value;
-      section.querySelector("[data-fw-gmv-day]").max = draft.day;
     } else if (input.matches("[data-fw-gmv-day]")) {
       draft.gmvDay = input.value;
     } else if (input.matches("[data-fw-gmv-days]")) {
@@ -256,10 +252,10 @@ export async function render(root, ctx) {
     paintPreview();
   });
 
-  async function payload(extra = {}, keys = ["gmv", "slots", "categories"]) {
+  async function payload(extra = {}, keys = ["gmv", "categories"]) {
     const body = { shop, day: draft.day, gmv_day: draft.gmvDay, gmv_days: draft.gmvDays, ...extra };
     const read = draft.read || {};
-    for (const [key, field] of [["gmv", "gmv_file"], ["slots", "slots_file"], ["categories", "categories_file"]]) {
+    for (const [key, field] of [["gmv", "gmv_file"], ["categories", "categories_file"]]) {
       if (!keys.includes(key)) continue;
       const file = draft.files[key];
       if (!file) continue;
@@ -289,7 +285,7 @@ export async function render(root, ctx) {
 
   async function refresh() {
     status = await api.get(url);
-    section.querySelector("[data-fw-day]").max = status.day;
+    draft.day = status.day;
     paintStatus(section, status);
   }
 
@@ -327,13 +323,6 @@ export async function render(root, ctx) {
           await new Promise((resolve) => setTimeout(resolve, 2500));
         }
         if (section.isConnected) toast("分类读取仍在后台进行", "warn");
-      } else if (action === "fw-slots") {
-        // 只要 GMV（坑位快照是这条链路自己去读的），带上上传的 GMV 让中台算达标商品
-        const body = await payload({}, ["gmv", "categories"]);
-        const result = await api.post("/api/flywheel/slots", body);
-        draft.preview = null;
-        toast(result.message || "已排队读取坑位快照", "ok");
-        await refresh();
       } else if (action === "fw-start") {
         const rows = selectedProducts();
         const total = rows.reduce((sum, row) => sum + row.count, 0);
