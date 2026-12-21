@@ -201,6 +201,10 @@ KNIT_TITLE_CATEGORIES = ("针织开衫", "开衫", "毛衣", "羊毛衫", "针�
 STYLE_POINTS = ("美拉德", "巴恩风", "机车", "工装")
 CATEGORY_ALIAS = {"马夹": "马甲", "半裙": "半身裙", "棉衣": "棉服"}
 TITLE_LIMIT = 20          # 搜推标题上限；光合 30，按小的来
+# 2026-12-20 运营反馈：光合标题「针织衫｜好搭」太敷衍（只有品类 + 空钩子，5 个字）。
+# 现在：① 品类前面尽量带上风格词/领型（慵懒连帽针织衫）；② 钩子换成有信息量的说法；
+#       ③ 拼出来不足 MIN_TITLE_LEN 字的候选直接跳过，换下一个句式/钩子再试。
+MIN_TITLE_LEN = 9
 TITLE_SHAPES = (
     "{core}｜{hook}",
     "{hook}！{core}",
@@ -208,8 +212,8 @@ TITLE_SHAPES = (
     "{core}，{hook}",
 )
 TITLE_TAILS = ("真心推荐", "有点上头", "很惊喜", "不踩雷", "说点实话")
-SHORT_HOOKS = ("不臃肿", "有点上头", "好搭", "不挑人", "真心推荐", "有氛围")
-SHORT_HOOKS_SUMMER = ("不闷汗", "清爽", "显瘦", "好搭", "不挑人")
+SHORT_HOOKS = ("不臃肿显瘦", "有点上头", "百搭不挑人", "真心推荐", "很有氛围感", "通勤也能穿")
+SHORT_HOOKS_SUMMER = ("薄而不透", "清爽不闷", "显瘦显腿长", "好搭不挑人", "轻盈好穿")
 # 第二句（细节）：有卖点写卖点；没有就别硬拼「门襟与走线」
 POINT_LINES = (
     "{point}是这件的记忆点，近看也耐看。",
@@ -265,44 +269,70 @@ def title_category(profile: dict) -> str:
     return "" if category in ("", "单品") else category
 
 
-def _core(points: list[str], material: str, category: str, style: str, budget: int) -> str:
-    """卖点 + 面料 + 品类，按长度预算逐步删减（先删第二个卖点，再删面料，再删第一个卖点）。"""
+def _core(points: list[str], material: str, category: str, style: str, budget: int,
+          extra: str = "") -> str:
+    """卖点 + 面料 + 品类，按长度预算逐步删减（先删第二个卖点，再删面料，再删第一个卖点）。
+
+    extra：领型（连帽/立领/翻领…）。没有卖点、面料又被品类吸收时（针织 + 针织衫），
+    以前直接退成裸品类「针织衫」；现在优先用 风格+领型+品类（慵懒连帽针织衫）。
+    """
     if material and category and (material in category or (
             material in ("针织", "花纱针织") and category in KNIT_TITLE_CATEGORIES)):
         material = ""                      # 「羽绒」+「羽绒服」、「针织」+「毛衣」不重复
     # 风格类卖点（美拉德 / 工装……）只在没有工艺和花型卖点时才进标题
     craft = [point for point in points if point not in STYLE_POINTS]
     points = craft or points
-    options = [
-        "".join(points[:2]) + material + category,
-        "".join(points[:1]) + material + category,
-        "".join(points[:2]) + category,
-        "".join(points[:1]) + category,
-        material + category,
-        (style if style and not points else "") + category,
-        category,
-    ]
+    options = []
+    for join_points in ("".join(points[:2]), "".join(points[:1])):
+        options.append(join_points + material + category)
+        options.append(join_points + category)
+    if material:
+        options.append(material + category)
+    if style and extra:
+        options.append(style + extra + category)
+    if extra:
+        options.append(extra + category)
+    if style:
+        options.append(style + category)
+    # 裸品类放到最后：没有卖点/面料时，先试「风格+领型+品类」「领型+品类」「风格+品类」
+    options = [option for option in options if option and option != category]
+    options.append(category)
+    seen = set()
     for option in options:
-        if option and len(option) <= budget:
+        if option in seen:
+            continue
+        seen.add(option)
+        if len(option) <= budget:
             return option
     return category[:budget]
 
 
 def compose_title(rng: random.Random, profile: dict, material: str, hook_pool: list[str],
                   index: int, style: str = "", base: int = 0) -> str:
-    """拼标题：保证 ≤ TITLE_LIMIT，商品没有品类时退回老句式。"""
+    """拼标题：保证 ≤ TITLE_LIMIT 且尽量 ≥ MIN_TITLE_LEN，商品没有品类时退回老句式。"""
     category = title_category(profile)
     if not category:
         return ""
     points = selling_points(profile.get("title") or "")
-    # 同一商品的几条变体按 index 轮换钩子和句式（base 每个商品随机一次），不会两条撞同一个钩子
-    shape = TITLE_SHAPES[(base + index) % len(TITLE_SHAPES)]
-    hook = hook_pool[(base + index) % len(hook_pool)]
-    tail = _pick(rng, TITLE_TAILS)
-    fixed = len(shape.replace("{core}", "").replace("{hook}", hook).replace("{tail}", tail))
-    core = _core(points, material, category, style, TITLE_LIMIT - fixed)
-    title = shape.format(core=core, hook=hook, tail=tail)
-    return title if len(title) <= TITLE_LIMIT else core[:TITLE_LIMIT]
+    collar = str(profile.get("collar_zh") or "")
+    extra = collar if collar not in ("", "常规", "长袖") else ""
+    # 同一商品的几条变体按 index 轮换钩子和句式（base 每个商品随机一次），不会两条撞同一个钩子。
+    # 拼出来太短（＜ MIN_TITLE_LEN）就换下一组句式/钩子再试，别拿「针织衫｜好搭」凑数。
+    longest = ""
+    for step in range(max(1, len(hook_pool) * len(TITLE_SHAPES))):
+        shape = TITLE_SHAPES[(base + index + step) % len(TITLE_SHAPES)]
+        hook = hook_pool[(base + index + step) % len(hook_pool)]
+        tail = TITLE_TAILS[(base + index + step) % len(TITLE_TAILS)]
+        fixed = len(shape.replace("{core}", "").replace("{hook}", hook).replace("{tail}", tail))
+        core = _core(points, material, category, style, TITLE_LIMIT - fixed, extra=extra)
+        title = shape.format(core=core, hook=hook, tail=tail)
+        if len(title) > TITLE_LIMIT:
+            title = core[:TITLE_LIMIT]
+        if len(title) > len(longest):
+            longest = title
+        if MIN_TITLE_LEN <= len(title) <= TITLE_LIMIT:
+            return title
+    return longest or category[:TITLE_LIMIT]
 
 
 def detail_line(rng: random.Random, profile: dict, collar: str, has_collar: bool, detail: str,

@@ -260,38 +260,39 @@ MISS_TTL = 120
 
 
 def product_title(product_id: str, shop_id: str = "", connection=None, fresh: bool = False) -> str:
-    """商品标题：素材库采集的标题 → 生产任务里的标题 → 聚水潭/生意参谋的标题。
+    """商品标题：素材库 / 生产任务 / 聚水潭-生意参谋 三个来源里**信息量最大的那个**。
 
-    最后那一档是 2026-12-19 加的：视频飞轮里有一批商品没在素材库采过，
-    以前一律「没标题 → 文案校验拦下」；现在从款号目录同步来的 product_titles 兜底。
+    2026-12-20 改：以前按「素材库 → tasks → 聚水潭」取第一个非空的，结果 1106735834470
+    素材库里存的是「百家好外套B1476H55642」（只有品类+款号），文案只能写出「外套，厚度能到初冬」；
+    聚水潭那份是「百家好冬季复古美拉德毛领短外套女宽松气质加绒加厚毛绒夹克上衣」。
+    现在把三个来源都拿到，挑最长的那个（标题越长信息越全：风格/面料/领型/卖点都在里面）。
     """
     key = (str(product_id or ""), str(shop_id or ""))
     if key in _TITLE_CACHE:
         return _TITLE_CACHE[key]
     if not fresh and time.monotonic() - _MISS_CACHE.get(key, -1e9) < MISS_TTL:
         return ""
-    title = ""
+    candidates = []
     try:
         from . import buyershow
-        title = usable_title(buyershow._product_title(key[0], key[1]))
+        candidates.append(usable_title(buyershow._product_title(key[0], key[1])))
     except Exception:  # noqa: BLE001 - 取不到标题就当没有，由规则 4 兜底
-        title = ""
-    if not title and connection is not None:
+        pass
+    if connection is not None:
         try:
             for row in connection.execute(
                     "SELECT title FROM tasks WHERE product_id=? AND COALESCE(title,'')<>''"
                     " ORDER BY updated_at DESC LIMIT 5", (key[0],)):
-                title = usable_title(row["title"])
-                if title:
-                    break
+                candidates.append(usable_title(row["title"]))
         except Exception:  # noqa: BLE001
-            title = ""
-    if not title and connection is not None:
+            pass
         try:
             from . import style_catalog
-            title = usable_title(style_catalog.title_of(connection, key[0]))
+            candidates.append(usable_title(style_catalog.title_of(connection, key[0])))
         except Exception:  # noqa: BLE001
-            title = ""
+            pass
+    candidates = [title for title in candidates if title]
+    title = max(candidates, key=len) if candidates else ""
     if title:
         _TITLE_CACHE[key] = title
         _MISS_CACHE.pop(key, None)

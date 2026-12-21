@@ -307,26 +307,14 @@ def product_from_name(name: str) -> str:
 
 def _product_title(connection, product_id, shop_id=""):
     """取商品标题（只用传进来的连接 + 文件系统，别在这条事务里再开 db.connect——
-    WAL 下嵌套连接会把写锁顶住，实测报 database is locked）。"""
-    try:
-        import workflow as flow
-        from . import scene_planner
+    WAL 下嵌套连接会把写锁顶住，实测报 database is locked）。
 
-        materials = flow.load_browser_materials(str(product_id), str(shop_id or "")) or {}
-        title = str(materials.get("title") or "").strip()
-        if title and scene_planner.title_ok(title):
-            return title
-    except Exception:  # noqa: BLE001
-        pass
-    row = connection.execute(
-        "SELECT title FROM tasks WHERE product_id=? AND COALESCE(title,'')<>''"
-        " ORDER BY updated_at DESC LIMIT 1", (str(product_id),)).fetchone()
-    if row is not None and str(row["title"] or "").strip():
-        return str(row["title"] or "")
-    # 2026-12-19：素材库没采过的商品，用款号目录（聚水潭/生意参谋）同步来的标题兜底
+    2026-12-20：交给 copy_guard.product_title 统一挑「信息量最大」的那个标题
+    （素材库只存了「百家好外套B1476H55642」这种时，聚水潭那份长标题更好用）。
+    """
     try:
-        from . import style_catalog
-        return style_catalog.title_of(connection, product_id)
+        from . import copy_guard
+        return copy_guard.product_title(str(product_id), str(shop_id or ""), connection, fresh=True)
     except Exception:  # noqa: BLE001 - 兜底失败就当没有标题
         return ""
 
