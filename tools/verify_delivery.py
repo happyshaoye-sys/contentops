@@ -171,6 +171,11 @@ def main() -> int:
         ("product-page-extension/background.js", "statWindow", "素材分类：请求带 statWindow=30d"),
         ("product-page-extension/background.js", "flywheelCategoryExpect",
          "素材分类：和平台自己报的条数对账"),
+        # 连点「拉素材分类」把千牛打到「访问太频繁」（2026-12-21）：加 30 分钟冷却 + 页面显示快照状态
+        ("contentops/flywheel.py", "CATEGORY_COOLDOWN", "图文飞轮：拉素材分类 30 分钟冷却"),
+        ("contentops/flywheel.py", "def category_snapshot", "图文飞轮：分类快照状态（几点拉的、多少行）"),
+        ("web/js/views/textFlywheel.js", "data-fw-snapshot", "图文飞轮：页面显示今天快照拉没拉"),
+        ("web/js/views/textFlywheel.js", "cooldown_minutes", "图文飞轮：冷却中按钮置灰并倒计时"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

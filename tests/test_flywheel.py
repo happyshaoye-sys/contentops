@@ -1,8 +1,10 @@
 """图文飞轮：滚动 GMV 窗口、空位 1:1、坑位快照落文件。内存库，不连店铺。"""
 import io
 import json
+import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from datetime import date, timedelta
 from decimal import Decimal
@@ -261,6 +263,32 @@ class FlywheelTests(unittest.TestCase):
         text = path.read_text(encoding="utf-8-sig")
         self.assertEqual(flywheel_inputs.read_categories(text), {"100001": ["搜推高价值", "店铺优选"]})
         self.assertEqual(flywheel_inputs.read_slots(text), {"100001": 2})
+
+    def test_category_snapshot_reports_freshness_and_cooldown(self):
+        # 没有快照：没有、行数 0、没有冷却
+        self.assertEqual(flywheel.category_snapshot(SHOP, self.day),
+                         {"exists": False, "rows": 0, "pulled_at": "", "cooldown_minutes": 0})
+        rpa_id = engine.enqueue_flywheel_categories(self.c, SHOP, self.day, shop_name="测试店",
+                                                    platform_shop_id="183654511")
+        engine.finish_rpa(self.c, rpa_id, {"state": "ok", "facts": {
+            "platform_shop_id": "183654511", "categories": list(flywheel_inputs.MATERIAL_CATEGORIES),
+            "rows": [{"product_id": "100001", "used_slots": 2, "max_slots": 4, "tags": ["搜推高价值"]},
+                     {"product_id": "100002", "used_slots": 0, "max_slots": 3, "tags": ["店铺优选"]}],
+        }})
+        fresh = flywheel.category_snapshot(SHOP, self.day)
+        self.assertTrue(fresh["exists"])
+        self.assertEqual(fresh["rows"], 2)
+        self.assertTrue(fresh["pulled_at"])
+        self.assertGreater(fresh["cooldown_minutes"], 0)   # 刚拉完：还在 30 分钟冷却里
+        self.assertLessEqual(fresh["cooldown_minutes"], 30)
+        # 把文件时间往前拨 31 分钟：冷却结束，可以再拉
+        path = flywheel_inputs.categories_path(db.DATA / "flywheel", SHOP, self.day)
+        old = time.time() - 31 * 60
+        os.utime(path, (old, old))
+        stale = flywheel.category_snapshot(SHOP, self.day)
+        self.assertTrue(stale["exists"])
+        self.assertEqual(stale["rows"], 2)
+        self.assertEqual(stale["cooldown_minutes"], 0)
 
 
 if __name__ == "__main__":

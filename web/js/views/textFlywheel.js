@@ -134,7 +134,8 @@ export async function render(root, ctx) {
         <div class="card-body grid">
           <div class="field-row">
             ${field("业务日（分类和坑位快照）",
-              `<div class="toolbar">${chip("pass", "今天")}${chip("plain", esc(draft.day))}</div>`,
+              `<div class="toolbar">${chip("pass", "今天")}${chip("plain", esc(draft.day))}
+                <span data-fw-snapshot></span></div>`,
               "分类和坑位只能读当天：点「拉素材分类」，标签和空余坑位一次读回来。往天的记录看下面的执行记录。")}
             ${field("GMV 统计截止日",
               `<input type="date" data-fw-gmv-day max="${esc(draft.day)}" value="${esc(draft.gmvDay)}">`,
@@ -183,7 +184,18 @@ export async function render(root, ctx) {
   function syncControls() {
     const startedToday = status.runs?.some((run) => run.day === status.day);
     const dated = draft.day && draft.gmvDay && draft.gmvDay <= draft.day;
-    section.querySelector('[data-act="fw-categories"]').disabled = busy || draft.day !== status.day;
+    // 当天快照刚拉过就别再点：一次 45 个素材中心请求，连点会被平台限流
+    const snapshot = status.categories || {};
+    const cooldown = Number(snapshot.cooldown_minutes) || 0;
+    const categoriesButton = section.querySelector('[data-act="fw-categories"]');
+    categoriesButton.disabled = busy || draft.day !== status.day || cooldown > 0;
+    categoriesButton.textContent = cooldown > 0 ? `拉素材分类（${cooldown} 分钟后再拉）` : "拉素材分类";
+    const snapshotLabel = section.querySelector("[data-fw-snapshot]");
+    if (snapshotLabel) {
+      snapshotLabel.innerHTML = snapshot.exists
+        ? `${chip("pass", "已拉")}<span class="hint"> ${esc(String(snapshot.pulled_at || "").slice(11))} 拉的 · ${fmt.n(snapshot.rows)} 个带标签的商品</span>`
+        : chip("warn", "今天还没拉");
+    }
     section.querySelector('[data-act="fw-preview"]').disabled = busy || !dated;
     const rows = selectedProducts();
     section.querySelector('[data-act="fw-start"]').disabled =
@@ -318,6 +330,7 @@ export async function render(root, ctx) {
           if (task.status === "failed") throw new Error(task.message);
           if (task.status === "done") {
             toast(task.message, "ok");
+            await refresh();   // 刷出「已拉 + 几点拉的」和 30 分钟冷却
             return;
           }
           await new Promise((resolve) => setTimeout(resolve, 2500));

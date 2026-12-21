@@ -20,6 +20,10 @@ GMV_DAYS_LIMIT = 90
 SLOT_PROBE_MAX = 300
 TAGGED_MIN_GMV = Decimal("500")
 SLOT_CHECK_MAX_AGE = timedelta(minutes=5)
+# 「拉素材分类」一次要打 45 个素材中心请求（2026-12-21 实测 40 秒），当天拉一次就够了。
+# 同一天连点会把千牛打到「亲，访问太频繁，请稍后重试。」（2026-12-21 13:16、13:28 连点两次后中招），
+# 所以手动拉有 30 分钟冷却；自动排期只在缺快照时才拉，不受影响。
+CATEGORY_COOLDOWN = timedelta(minutes=30)
 _next_intake = 0.0
 _source_errors = {}
 
@@ -229,6 +233,26 @@ def _summary(connection, row):
             "uncertain": status["uncertain"], "slot_full": status["slot_full"]}
 
 
+def category_snapshot(shop, day):
+    """当天商品分类快照的状态：有没有、多少行、几点拉的、还要等几分钟才能再拉。"""
+    path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
+    try:
+        stat = path.stat()
+    except OSError:
+        return {"exists": False, "rows": 0, "pulled_at": "", "cooldown_minutes": 0}
+    rows = 0
+    try:
+        rows = sum(1 for line in path.read_text(encoding="utf-8-sig").splitlines()[1:] if line.strip())
+    except OSError:
+        rows = 0
+    left = (CATEGORY_COOLDOWN
+            - (datetime.now(timezone.utc) - datetime.fromtimestamp(stat.st_mtime, timezone.utc)))
+    seconds = max(0.0, left.total_seconds())
+    return {"exists": True, "rows": rows,
+            "pulled_at": datetime.fromtimestamp(stat.st_mtime, CHINA_TZ).strftime("%Y-%m-%d %H:%M"),
+            "cooldown_minutes": int(seconds // 60) + (1 if seconds % 60 else 0) if seconds else 0}
+
+
 def status(connection, shop):
     day = business_day()
     policy = connection.execute("SELECT auto FROM flywheel_policy WHERE shop_id=?", (shop,)).fetchone()
@@ -243,6 +267,7 @@ def status(connection, shop):
             "options": {"min_gmv": _money_text(options["min_gmv"]), "gmv_days": options["days"]},
             "gmv": {**window, "products": len(totals),
                     "above_min": sum(1 for value in totals.values() if value > options["min_gmv"])},
+            "categories": category_snapshot(shop, day),
             "source": {"error": _source_errors.get((shop, day), "")}}
 
 

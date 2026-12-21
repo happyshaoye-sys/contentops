@@ -1245,6 +1245,13 @@ def flywheel_categories():
             day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
             if day != flywheel.business_day():
                 raise ValueError("素材中心只能读取当前分类快照")
+            # 一次 45 个素材中心请求，当天拉一次就够；连点会把千牛打到「访问太频繁」（2026-12-21 中招）
+            snapshot = flywheel.category_snapshot(shop, day)
+            if snapshot["exists"] and snapshot["cooldown_minutes"] and not payload.get("force"):
+                raise ValueError(
+                    f"今天 {snapshot['pulled_at'][11:]} 刚拉过（{snapshot['rows']} 个带标签的商品），"
+                    f"素材中心会限流，请 {snapshot['cooldown_minutes']} 分钟后再拉；"
+                    f"确实要立刻重拉就带上 force")
             rpa_id = engine.enqueue_flywheel_categories(connection, shop, day, **scope, automatic=False)
         except ValueError as error:
             return jsonify(error=str(error)), 400
