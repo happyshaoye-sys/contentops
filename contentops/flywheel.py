@@ -582,6 +582,75 @@ def write_categories(shop, day, rows):
     return len(seen)
 
 
+ATTENTION_LOOKBACK_DAYS = 14     # 「需核对」的批次继续跟这么多天（回执晚到也能自动收尾）
+
+
+def _settled_state(connection, row):
+    """按最新的帖子状态算出这批该是 running / attention / done（不改库，只给结论）。"""
+    posts = connection.execute(
+        "SELECT * FROM buyershow_posts WHERE run_id=? ORDER BY product_id, idx", (row["run_id"],)).fetchall()
+    run = connection.execute("SELECT status FROM buyershow_runs WHERE run_id=?", (row["run_id"],)).fetchone()
+    planned = json.loads(row["plan"])["total"]
+    # 同一个商品有一篇坑位满了，这个商品剩下的篇就不会再提交（_publish_ready 里的 blockers 口径）
+    slot_blocked = {post["product_id"] for post in posts if post["soutui_status"] == "slot_full"}
+    unsure_blocked = {post["product_id"] for post in posts if post["soutui_status"] == "uncertain"}
+    published = slot_full = human = pending = 0
+    for post in posts:
+        status = str(post["soutui_status"] or "")
+        if status == "published":
+            published += 1
+            continue
+        if status == "slot_full":
+            slot_full += 1                # 平台坑位满，发不出去，不用人管（通常也已归档）
+            continue
+        if post["archived_at"]:
+            continue                      # 归档了：不再处理，也不算没做完
+        if status == "uncertain":
+            human += 1                    # 提交成功与否不确定，要人去平台看一眼
+            continue
+        auto = buyershow._auto_state(post)
+        if status == "queued" or auto.get("state") == "regen":
+            pending += 1
+            continue
+        if not status and post["status"] in ("new", "submitted", "generating", "generated", "unconfirmed"):
+            if post["product_id"] in slot_blocked or post["product_id"] in unsure_blocked:
+                continue                  # 同商品另一篇已经占掉坑位/待核对了，这篇不会再发
+            pending += 1
+            continue
+        if status == "failed" or post["status"] == "failed":
+            human += 1                    # 例：「图片已上传，但『确认』没点成」
+    head = f"搜推提交成功 {published}/{planned} 篇"
+    if slot_full:
+        head += f"，坑位已满 {slot_full} 篇"
+    if pending or (run and run[0] == "running"):
+        return "running", f"{head}，还有 {pending or 1} 篇在读图/等回执"
+    if human:
+        return "attention", f"{head}，{human} 篇要人看一眼（去生图中心）"
+    return "done", f"{head}，本批已结束"
+
+
+def settle(connection, *, days=ATTENTION_LOOKBACK_DAYS):
+    """把「需核对 / 处理中」的批次按最新帖子状态重算一遍（2026-12-21）。
+
+    修的是「状态不联动」：批次一旦被写成 attention 就没人再管了——tick() 只翻
+    queued/running 的行，所以 12-19 那批 93 篇全发完（published 93/93）了，
+    执行记录里还挂着「需核对 · 82/93」。现在每次 tick（以及打开页面）都会重算最近这些天
+    的 attention/running 批次：全都有结论就自动改成「已完成」，有失败的才继续「需核对」。
+    返回改了几行。
+    """
+    day_from = (date.fromisoformat(business_day()) - timedelta(days=days)).isoformat()
+    changed = 0
+    for row in connection.execute(
+            "SELECT * FROM flywheel_days WHERE run_id IS NOT NULL AND run_id<>''"
+            " AND phase IN ('attention','running','done') AND day>=? ORDER BY day DESC", (day_from,)).fetchall():
+        phase, detail = _settled_state(connection, row)
+        if phase == row["phase"] and detail == (row["detail"] or ""):
+            continue
+        _update(connection, row, phase, detail)
+        changed += 1
+    return changed
+
+
 def tick():
     moved = intake()
     with db.connect() as connection:
@@ -595,4 +664,8 @@ def tick():
             elif current["phase"] == "running":
                 moved = _publish_ready(connection, current) or moved
             connection.commit()
+        # 落过 attention 的批次也要继续跟：回执晚到、人工处理完，状态得自己跟上
+        if settle(connection):
+            connection.commit()
+            moved = True
     return moved

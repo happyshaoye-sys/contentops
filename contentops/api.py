@@ -1142,6 +1142,12 @@ def flywheel_status():
                 style_catalog.sync_gmv(connection, shop)
             except (style_catalog.StyleCatalogError, OSError, ValueError):
                 pass
+            # 执行记录的状态也跟着最新帖子状态重算（12-19 那批 93/93 发完了还挂在「需核对」）
+            try:
+                if flywheel.settle(connection):
+                    connection.commit()
+            except (ValueError, KeyError, TypeError):
+                pass
             return jsonify(flywheel.status(connection, shop))
         except ValueError as error:
             return jsonify(error=str(error)), 400

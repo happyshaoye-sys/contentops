@@ -186,6 +186,10 @@ def main() -> int:
         ("contentops/flywheel.py", "def pool_of", "图文飞轮：候选池按商品分类选（全量 / 标签）"),
         ("contentops/flywheel_inputs.py", "include_all", "图文飞轮：分类表能返回全量行"),
         ("contentops/flywheel.py", "def category_snapshot", "图文飞轮：快照状态报全量行数与带标签数"),
+        # 执行记录状态不联动（2026-12-21）：批次一旦写成「需核对」就不再重算
+        ("contentops/flywheel.py", "def settle", "图文飞轮：执行记录状态按帖子状态自动收尾"),
+        ("contentops/flywheel.py", "def _settled_state", "图文飞轮：完成/需核对/进行中的判定"),
+        ("contentops/api.py", "flywheel.settle(connection)", "图文飞轮：打开页面顺手重算执行记录状态"),
         ("web/js/views/textFlywheel.js", "data-fw-label", "图文飞轮：页面「商品分类」多选（全量 + 四个标签）"),
         # 连点「拉素材分类」把千牛打到「访问太频繁」（2026-12-21）：加 30 分钟冷却 + 页面显示快照状态
         ("contentops/flywheel.py", "CATEGORY_COOLDOWN", "图文飞轮：拉素材分类 30 分钟冷却"),

@@ -192,6 +192,44 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM flywheel_days").fetchone()[0], 0)
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM rpa_queue").fetchone()[0], 0)
 
+    def test_settle_turns_finished_batches_into_done(self):
+        """执行记录的状态要跟着帖子状态走：全发完就该「已完成」，失败才留「需核对」。"""
+        stamp = db.now()
+        self.c.execute(
+            "INSERT INTO flywheel_days (shop_id,day,plan,phase,detail,run_id,created_at,updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (SHOP, self.day, json.dumps({"total": 3, "products": []}), "attention",
+             "搜推提交成功回执 1/3 篇，其余篇见生图中心", f"run-{self.day}", stamp, stamp))
+        for idx, status in ((1, "published"), (2, "published"), (3, "queued")):
+            self.c.execute(
+                "INSERT INTO buyershow_posts (run_id, product_id, idx, status, soutui_status,"
+                " archived_at, title, body) VALUES (?,?,?,?,?,?,?,?)",
+                (f"run-{self.day}", "100001", idx, "generated", status, "", "t", "b"))
+        self.assertEqual(flywheel.settle(self.c), 1)
+        row = self.c.execute("SELECT phase, detail FROM flywheel_days WHERE day=?", (self.day,)).fetchone()
+        self.assertEqual(row["phase"], "running")     # 还有 1 篇在排队
+        self.assertIn("还有 1 篇", row["detail"])
+        # 排队那篇发完了 → 全部有结论 → 已完成（再跑一次不该重复改）
+        self.c.execute("UPDATE buyershow_posts SET soutui_status='published' WHERE idx=3")
+        self.assertEqual(flywheel.settle(self.c), 1)
+        row = self.c.execute("SELECT phase, detail FROM flywheel_days WHERE day=?", (self.day,)).fetchone()
+        self.assertEqual(row["phase"], "done")
+        self.assertEqual(row["detail"], "搜推提交成功 3/3 篇，本批已结束")
+        self.assertEqual(flywheel.settle(self.c), 0)
+        # 有一篇失败（比如「确认没点成」）→ 留「需核对」，并写清楚要人看几篇
+        self.c.execute("UPDATE buyershow_posts SET soutui_status='failed' WHERE idx=3")
+        self.assertEqual(flywheel.settle(self.c), 1)
+        row = self.c.execute("SELECT phase, detail FROM flywheel_days WHERE day=?", (self.day,)).fetchone()
+        self.assertEqual(row["phase"], "attention")
+        self.assertIn("1 篇要人看一眼", row["detail"])
+        # 坑位满不算要人管（已归档），整批仍然算结束
+        self.c.execute("UPDATE buyershow_posts SET soutui_status='slot_full', archived_at=? WHERE idx=3",
+                       (stamp,))
+        self.assertEqual(flywheel.settle(self.c), 1)
+        row = self.c.execute("SELECT phase, detail FROM flywheel_days WHERE day=?", (self.day,)).fetchone()
+        self.assertEqual(row["phase"], "done")
+        self.assertEqual(row["detail"], "搜推提交成功 2/3 篇，坑位已满 1 篇，本批已结束")
+
     def test_pool_of_selects_all_store_or_by_material_center_labels(self):
         text = ("商品ID,搜推高价值,店铺优选,超级新品,重点待新增精选素材,空余坑位\n"
                 "100001,1,0,0,0,3\n100002,0,1,0,1,5\n100003,0,0,0,0,2\n")
