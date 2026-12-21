@@ -31,6 +31,7 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
 function load() {
   return vm.runInNewContext(`${block}\n({flywheelCategoryMap, flywheelCategoryFilters,
     flywheelCategoryExpect, flywheelCategoryRow, collectFlywheelCategories,
+    flywheelInventoryRow, collectFlywheelInventory,
     FLYWHEEL_CATEGORIES, FLYWHEEL_CATE_PAGE_SIZE})`, {
     request: () => Promise.resolve({}),
     report: () => Promise.resolve({}),
@@ -197,4 +198,75 @@ test("条件认不全 / 四个分类一个商品都没有，都要报错", async
       filters: load().flywheelCategoryFilters(config),
     }),
     /四个分类一个商品都没读到/);
+});
+
+// ---------------------------------------------------------------- 整表翻页（全量商品池，2026-12-21）
+test("整表的一行 → 库存快照行：没有分类标签也要留（全量池靠它）", () => {
+  const {flywheelCategoryMap, flywheelInventoryRow} = load();
+  const map = flywheelCategoryMap(config);
+  assert.deepEqual(plain(flywheelInventoryRow(row("1101945472671", ["highValue", "promote"]), map)), {
+    product_id: "1101945472671", used_slots: 0, max_slots: 9, tags: [tags[0]],
+  });
+  assert.deepEqual(plain(flywheelInventoryRow(row("1100000000009", ["promote"]), map)), {
+    product_id: "1100000000009", used_slots: 0, max_slots: 9, tags: [],
+  });
+  assert.deepEqual(plain(flywheelInventoryRow(row("1100000000010", null), map)), {
+    product_id: "1100000000010", used_slots: 0, max_slots: 9, tags: [],
+  });
+  assert.equal(flywheelInventoryRow(row("1100000000011", ["highValue"], {maxSlotLimit: null}), map), null);
+});
+
+test("整表翻页：按 totalCount 翻完、空标签的行也收进来、四个分类条数跟平台对账", async () => {
+  const {collectFlywheelInventory, flywheelCategoryMap} = load();
+  const pages = [
+    [row("100001", ["highValue"]), row("100002", ["promote"])],
+    [row("100003", ["shopRecommend"]), row("100004", ["highValueNeedSa"])],
+    [row("100005", null)],
+  ];
+  const asked = [];
+  const result = await collectFlywheelInventory(async (numbers) => {
+    asked.push(...numbers);
+    return numbers.map((no) => ({ok: true, why: "OK",
+      model: {data: pages[no - 1] || [], totalCount: 5}}));
+  }, {codeMap: flywheelCategoryMap(config), pageSize: 2, wave: 2, deadline: 60000,
+      expect: {[tags[0]]: 1, [tags[1]]: 1, [tags[2]]: 0, [tags[3]]: 1}});
+  assert.deepEqual(asked, [1, 2, 3]);
+  assert.deepEqual(plain(result.rows.map((one) => one.product_id)),
+    ["100001", "100002", "100003", "100004", "100005"]);
+  assert.deepEqual(plain(result.counts), {
+    [tags[0]]: {listed: 1, expected: 1}, [tags[1]]: {listed: 1, expected: 1},
+    [tags[2]]: {listed: 0, expected: 0}, [tags[3]]: {listed: 1, expected: 1},
+  });
+  assert.equal(result.total, 5);
+  assert.equal(result.pages, 3);
+  assert.equal(result.dropped, 0);
+});
+
+test("整表翻页：分类条数对不上账就报错（说明漏页）", async () => {
+  const {collectFlywheelInventory, flywheelCategoryMap} = load();
+  await assert.rejects(
+    collectFlywheelInventory(async (numbers) => numbers.map(() => ({ok: true, why: "OK",
+      model: {data: [row("100001", ["highValue"])], totalCount: 1}})), {
+      codeMap: flywheelCategoryMap(config), pageSize: 1, wave: 2, deadline: 60000,
+      expect: {[tags[0]]: 269}}),
+    /分类对不上账：搜推高价值 读到 1 个（平台报 269 个）/);
+});
+
+test("整表翻页：某页打空重试一次；第 1 页读不到就报错", async () => {
+  const {collectFlywheelInventory, flywheelCategoryMap} = load();
+  const asked = [];
+  let failed = 1;
+  const result = await collectFlywheelInventory(async (numbers) => {
+    asked.push(...numbers);
+    return numbers.map((no) => {
+      if (no === 2 && failed > 0) { failed -= 1; return {ok: false, why: "FAIL_SYS_TRAFFIC_LIMIT"}; }
+      return {ok: true, why: "OK", model: {data: [row(`10000${no}`, null)], totalCount: 2}};
+    });
+  }, {codeMap: flywheelCategoryMap(config), pageSize: 1, wave: 2, deadline: 60000});
+  assert.deepEqual(plain(result.rows.map((one) => one.product_id)), ["100001", "100002"]);
+  assert.deepEqual(asked, [1, 2, 2]);
+  await assert.rejects(
+    collectFlywheelInventory(async (numbers) => numbers.map(() => ({ok: false, why: "打不动了"})), {
+      codeMap: flywheelCategoryMap(config)}),
+    /素材中心商品列表第 1 页读不到：打不动了/);
 });

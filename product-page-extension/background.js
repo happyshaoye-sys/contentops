@@ -12231,16 +12231,24 @@ const FLYWHEEL_CATEGORIES = ["搜推高价值", "店铺优选", "超级新品", 
  *      店铺优选          condition = {"shopRecommend":1}
  *      超级新品          condition = {"super":1}
  *      重点待新增精选素材 condition = {"tags":["highValueNeedSa"]}
- *      其余参数：pageSize=10、orderBys=""、statWindow="30d"、source="qn_material_center"；
- *   ③ 每行自带坑位 maxSlotLimit / selfContentCount，所以筛选翻页就够，不必扫整表；
- *   ④ 整表的 condition 里塞分类键（值是数组/字符串那类写法）会被忽略，且 pageSize 上限 14。
- * 为什么不能整表扫：2026-12-21 整表翻页（11289 ÷ 14 = 807 页）直接把千牛打到
- * 「亲，访问太频繁，请稍后重试。」；按分类筛选后四个分类合计只要 27+5+1+11 = 44 页。 */
+ *   ③ 每行自带 itemCateList（分类码）+ 坑位 maxSlotLimit / selfContentCount，
+ *      所以整表翻页一次能同时拿到「全店商品 + 分类标签 + 坑位」；
+ *   ④ 整表 condition 里塞分类键会被忽略；pageSize 上限 14（≥15 回空 model）。
+ * 两条路：
+ *   mode=all  整表翻页（11289 ÷ 14 = 807 页）——运营要「全量商品池」用这个；
+ *   mode=tags 四个分类各翻页（27+5+1+11 = 44 页）——只拿带标签的 279 个，备急用。
+ * 教训：807 页如果不限速（4 并发 + 40ms ≈ 每秒十几二十个请求）会立刻被千牛拦
+ *      「亲，访问太频繁，请稍后重试。」（2026-12-21 03:32 实测中招）。
+ *      所以整表模式限速到约 3 个请求/秒（2 并发 + 每请求 300ms），全程 5~8 分钟。 */
 const FLYWHEEL_CATE_CONFIG_API = "mtop.taobao.feeds.material.item.config";
 const FLYWHEEL_CATE_SCENE = {scene: "material_center", source: "qn_material_center"};
-const FLYWHEEL_CATE_PAGE_SIZE = 10;
-const FLYWHEEL_CATE_WAVE = 10;      // 每次注入页面读多少页（内部 3 并发）
+const FLYWHEEL_CATE_PAGE_SIZE = 10;          // 分类筛选每页 10（照页面自己的请求抄的）
+const FLYWHEEL_CATE_ALL_PAGE_SIZE = 14;      // 整表翻页用平台允许的最大页大小
+const FLYWHEEL_CATE_WAVE = 10;               // 每次注入页面读多少页（内部 3 并发）
+const FLYWHEEL_CATE_ALL_WAVE = 28;           // 整表模式每次注入读多少页（2 并发 × 约 3 请求/秒）
+const FLYWHEEL_CATE_ALL_DELAY = 300;         // 整表模式每个请求后的等待（毫秒），限速用
 const FLYWHEEL_CATE_DEADLINE = 6 * 60 * 1000;
+const FLYWHEEL_CATE_ALL_DEADLINE = 16 * 60 * 1000;
 // 兜底映射：config 读不到某个分类时用它顶上（kind=quick 走 tags 筛选，cate 走 {code:1}）
 const FLYWHEEL_CATE_CODES = [["highValue", "搜推高价值", "cate"],
   ["shopRecommend", "店铺优选", "cate"], ["super", "超级新品", "cate"],
@@ -12290,6 +12298,87 @@ function flywheelCategoryExpect(model) {
     if (FLYWHEEL_CATEGORIES.includes(label) && Number.isFinite(count)) expect[label] = count;
   }
   return expect;
+}
+
+/** 整表的一行 → 库存快照的一行（标签可以是空的：全量池里大部分商品没进四个分类）。
+ *  坑位读不到返回 null（宁可少数几个商品，也不要 0/0 的假坑位）。 */
+function flywheelInventoryRow(raw, map) {
+  const product_id = String((raw && raw.itemId) != null ? raw.itemId : "").trim();
+  const limit = raw && raw.maxSlotLimit != null ? Number(raw.maxSlotLimit) : NaN;
+  const usedRaw = raw && raw.selfContentCount != null ? Number(raw.selfContentCount)
+    : (raw && raw.selfContentLen != null ? Number(raw.selfContentLen) : NaN);
+  if (!/^[0-9]{6,20}$/.test(product_id) || !Number.isFinite(limit) || !Number.isFinite(usedRaw)
+    || limit < 0 || usedRaw < 0) return null;
+  const codes = Array.isArray(raw && raw.itemCateList) ? raw.itemCateList : [];
+  const tags = FLYWHEEL_CATEGORIES.filter((name) =>
+    codes.some((code) => map.get(String(code)) === name));
+  return {product_id, used_slots: Math.min(usedRaw, limit), max_slots: limit, tags};
+}
+
+/** 整表翻页：readWave([页号…]) → 等长的 [{ok, why, model}]，model = {data, totalCount}。
+ *  第 1 页拿 totalCount 定页数，剩下按 wave 批次翻；失败页重试一次，仍失败就报错。
+ *  四个分类的条数跟 config 报的 count 对账（对不上说明漏页，不能当成功）。 */
+async function collectFlywheelInventory(readWave, options = {}) {
+  const pageSize = Number(options.pageSize) || FLYWHEEL_CATE_ALL_PAGE_SIZE;
+  const wave = Number(options.wave) || FLYWHEEL_CATE_ALL_WAVE;
+  const map = options.codeMap || flywheelCategoryMap(null);
+  const expect = options.expect || {};
+  const onProgress = typeof options.onProgress === "function" ? options.onProgress : () => {};
+  const deadline = Date.now() + (Number(options.deadline) || FLYWHEEL_CATE_ALL_DEADLINE);
+  const byId = new Map();
+  let scanned = 0;
+  let dropped = 0;
+  const why = (reply, fallback) => String((reply && reply.why) || fallback || "无返回").slice(0, 120);
+  const absorb = (reply) => {
+    const rows = (reply && reply.model && Array.isArray(reply.model.data) && reply.model.data) || [];
+    for (const raw of rows) {
+      scanned += 1;
+      const row = flywheelInventoryRow(raw, map);
+      if (!row) { dropped += 1; continue; }
+      const existing = byId.get(row.product_id);
+      if (!existing) { byId.set(row.product_id, row); continue; }
+      existing.tags = FLYWHEEL_CATEGORIES.filter(
+        (tag) => existing.tags.includes(tag) || row.tags.includes(tag));
+    }
+    return rows.length;
+  };
+  const head = (await readWave([1])) || [];
+  if (!head[0] || !head[0].ok) throw new Error(`素材中心商品列表第 1 页读不到：${why(head[0])}`);
+  const firstRows = absorb(head[0]);
+  const total = Number((head[0].model && head[0].model.totalCount) || 0);
+  if (!total) throw new Error("素材中心商品列表没有给出商品总数");
+  const size = firstRows || pageSize;
+  const pages = Math.max(1, Math.ceil(total / size));
+  onProgress(`第 1/${pages} 页`, true, `整表 ${total} 个商品｜已读 ${byId.size} 个`);
+  for (let start = 2; start <= pages; start += wave) {
+    if (Date.now() > deadline) {
+      throw new Error(`翻素材中心超时（读到第 ${start - 1}/${pages} 页，已读 ${byId.size} 个）`);
+    }
+    const batch = [];
+    for (let no = start; no <= Math.min(pages, start + wave - 1); no += 1) batch.push(no);
+    const replies = (await readWave(batch)) || [];
+    for (let index = 0; index < batch.length; index += 1) {
+      const reply = replies[index];
+      if (reply && reply.ok) { absorb(reply); continue; }
+      const retry = ((await readWave([batch[index]])) || [])[0];
+      if (retry && retry.ok) { absorb(retry); continue; }
+      throw new Error(`素材中心第 ${batch[index]} 页读不到：${why(retry || reply)}`);
+    }
+    onProgress(`第 ${batch[0]}–${batch[batch.length - 1]}/${pages} 页`, true,
+      `已读 ${byId.size} 个商品（扫过 ${scanned} 行）`);
+  }
+  const counts = {};
+  const mismatch = [];
+  for (const label of FLYWHEEL_CATEGORIES) {
+    const listed = [...byId.values()].filter((row) => row.tags.includes(label)).length;
+    counts[label] = {listed, ...(expect[label] != null ? {expected: expect[label]} : {})};
+    if (expect[label] != null && listed !== expect[label]) {
+      mismatch.push(`${label} 读到 ${listed} 个（平台报 ${expect[label]} 个）`);
+    }
+  }
+  if (mismatch.length) throw new Error(`分类对不上账：${mismatch.join("；")}`);
+  if (!byId.size) throw new Error("整表扫完一个商品都没读到（素材中心的字段可能变了）");
+  return {rows: [...byId.values()], counts, total, pages, scanned, dropped};
 }
 
 /** 列表的一行 → 分类快照的一行。label = 这一行是从哪个分类筛出来的（权威来源），
@@ -12444,8 +12533,8 @@ function flywheelCategoryConfigPage(api, scene, expectedShop, timeoutMs) {
   });
 }
 
-/** 页面里批量读商品列表页（4 并发），只回传分类需要的字段，避免几 MB 消息体。 */
-function flywheelCategoryListPage(api, paramsList, timeoutMs) {
+/** 页面里批量读商品列表页（并发 + 每个请求之间等 delayMs），只回传需要的字段，避免几 MB 消息体。 */
+function flywheelCategoryListPage(api, paramsList, timeoutMs, delayMs = 40, workers = 4) {
   return new Promise((resolve) => {
     const lib = window.lib && window.lib.mtop;
     const mtop = (lib && typeof lib.request === "function") ? lib
@@ -12477,16 +12566,18 @@ function flywheelCategoryListPage(api, paramsList, timeoutMs) {
     });
     const out = new Array(list.length);
     let next = 0;
+    const pause = Math.max(0, Math.min(2000, Number(delayMs) || 0));
     const worker = async () => {
       for (;;) {
         const mine = next;
         next += 1;
         if (mine >= list.length) return;
         out[mine] = await one(list[mine]);
-        await new Promise((done) => setTimeout(done, 40));   // 别把 mtop 打太急
+        if (pause) await new Promise((done) => setTimeout(done, pause));   // 限速：别把 mtop 打太急
       }
     };
-    Promise.all(Array.from({length: Math.min(4, list.length)}, worker))
+    const lanes = Math.max(1, Math.min(8, Number(workers) || 1));
+    Promise.all(Array.from({length: Math.min(lanes, list.length)}, worker))
       .then(() => resolve(out))
       .catch((error) => resolve(list.map(() => ({ok: false, why: String(error.message || error)}))));
   });
@@ -12520,26 +12611,53 @@ async function runFlywheelCategories(item, config, payload) {
       [FLYWHEEL_CATE_CONFIG_API, FLYWHEEL_CATE_SCENE, payload.shop_name, 20000]);
     if (!cfg || !cfg.ok) throw new Error(`分类配置读不到：${String((cfg && cfg.why) || "无返回").slice(0, 120)}`);
     const codeMap = flywheelCategoryMap(cfg.model);
-    const filters = flywheelCategoryFilters(cfg.model);
-    if (filters.some((filter) => !filter.condition)) {
-      throw new Error("素材中心的分类配置里认不全这四个分类的筛选条件");
+    const expect = flywheelCategoryExpect(cfg.model);
+    // mode=tags：只按四个分类筛（44 页，快，只有带标签的商品）；
+    // 其它（默认）：整表翻页（807 页，慢但拿到全店商品 + 标签 + 坑位）。
+    const mode = String((payload && payload.mode) || "all") === "tags" ? "tags" : "all";
+    if (mode === "tags") {
+      const filters = flywheelCategoryFilters(cfg.model);
+      if (filters.some((filter) => !filter.condition)) {
+        throw new Error("素材中心的分类配置里认不全这四个分类的筛选条件");
+      }
+      progress("分类配置", true, filters.map((filter) =>
+        `${filter.label}=${JSON.stringify(filter.condition)}`).join("｜"));
+      const collected = await collectFlywheelCategories(
+        (requests) => run(flywheelCategoryListPage,
+          [FLYWHEEL_SLOTS_API, requests.map((one) => ({
+            pageNo: one.pageNo, pageSize: FLYWHEEL_CATE_PAGE_SIZE, scene: "material_center",
+            condition: JSON.stringify(one.condition), orderBys: "", statWindow: "30d",
+            source: "qn_material_center"})), 20000, 60, 3]),
+        {codeMap, filters, expect, onProgress: progress});
+      return await report(config, item.rpa_id, {
+        state: "ok",
+        message: `读到 ${collected.rows.length} 个带标签的商品（按四个分类筛选翻页，共 ${collected.pages} 页）`,
+        facts: {rows: collected.rows, counts: collected.counts, categories: FLYWHEEL_CATEGORIES,
+          platform_shop_id: payload.platform_shop_id, mode,
+          scan: {totals: collected.totals, pages: collected.pages, scanned: collected.scanned},
+        },
+      });
     }
-    progress("分类配置", true, filters.map((filter) =>
-      `${filter.label}=${JSON.stringify(filter.condition)}`).join("｜"));
-    const collected = await collectFlywheelCategories(
-      (requests) => run(flywheelCategoryListPage,
-        [FLYWHEEL_SLOTS_API, requests.map((one) => ({
-          pageNo: one.pageNo, pageSize: FLYWHEEL_CATE_PAGE_SIZE, scene: "material_center",
-          condition: JSON.stringify(one.condition), orderBys: "", statWindow: "30d",
-          source: "qn_material_center"})), 20000]),
-      {codeMap, filters, expect: flywheelCategoryExpect(cfg.model), onProgress: progress});
+    progress("整表翻页", true, `全店商品逐页读（限速约 3 请求/秒，807 页要 5~8 分钟）`);
+    const inventory = await collectFlywheelInventory(
+      (pages) => run(flywheelCategoryListPage,
+        [FLYWHEEL_SLOTS_API, pages.map((no) => ({
+          pageNo: no, pageSize: FLYWHEEL_CATE_ALL_PAGE_SIZE, scene: "material_center",
+          condition: "{}", orderBys: "", statWindow: "30d", source: "qn_material_center"})),
+          20000, FLYWHEEL_CATE_ALL_DELAY, 2]),
+      {codeMap, expect, onProgress: progress});
     await report(config, item.rpa_id, {
       state: "ok",
-      message: `读到 ${collected.rows.length} 个带标签的商品（按四个分类筛选翻页，共 ${collected.pages} 页）`,
-      facts: {rows: collected.rows, counts: collected.counts, categories: FLYWHEEL_CATEGORIES,
-        platform_shop_id: payload.platform_shop_id,
-        scan: {totals: collected.totals, pages: collected.pages, scanned: collected.scanned}},
+      message: `全量读到 ${inventory.rows.length} 个商品（四个分类 `
+        + `${FLYWHEEL_CATEGORIES.map((label) => inventory.counts[label].listed).join("/")} 个｜`
+        + `共 ${inventory.pages} 页）`,
+      facts: {rows: inventory.rows, counts: inventory.counts, categories: FLYWHEEL_CATEGORIES,
+        platform_shop_id: payload.platform_shop_id, mode,
+        scan: {total: inventory.total, pages: inventory.pages, scanned: inventory.scanned,
+          dropped: inventory.dropped},
+      },
     });
+    return;
   } catch (error) {
     await report(config, item.rpa_id, {
       state: "failed", message: `素材中心分类读取失败：${String(error.message || error).slice(0, 200)}`,

@@ -178,14 +178,42 @@ class FlywheelTests(unittest.TestCase):
         report = self.gmv([("100001", 600, self.yesterday), ("100002", 500, self.yesterday),
                            ("100003", 900, self.yesterday), ("100004", 1000, self.yesterday)])
         flywheel.make_plan(self.c, SHOP, self.day, self.gmv([("100002", 900, self.day)]), {})
-        db.set_setting(self.c, "flywheel_min_gmv", 100)
+        # 门槛走设置项（2026-12-21 起）：默认 500 只留 100001；调到 100 就把 100002（500 元）也放进来
+        db.set_setting(self.c, "flywheel_min_gmv", 500)
         plan = flywheel.make_plan(self.c, SHOP, self.day, report, {**slots, "100003": 2},
                                   categories=categories, gmv_day=self.yesterday)
         self.assertEqual(plan["window"]["matched_gmv"], 3)
         self.assertEqual([(r["product_id"], r["count"], r["tags"]) for r in plan["products"]],
                          [("100001", 3, ["搜推高价值", "店铺优选"])])
+        db.set_setting(self.c, "flywheel_min_gmv", 100)
+        wider = flywheel.make_plan(self.c, SHOP, self.day, [], {**slots, "100003": 2},
+                                   categories=categories, gmv_day=self.yesterday)
+        self.assertEqual([r["product_id"] for r in wider["products"]], ["100001", "100002"])
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM flywheel_days").fetchone()[0], 0)
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM rpa_queue").fetchone()[0], 0)
+
+    def test_pool_of_selects_all_store_or_by_material_center_labels(self):
+        text = ("商品ID,搜推高价值,店铺优选,超级新品,重点待新增精选素材,空余坑位\n"
+                "100001,1,0,0,0,3\n100002,0,1,0,1,5\n100003,0,0,0,0,2\n")
+        # 不带分类参数 = 老口径（自动排期走这个）：只要带四个标签的
+        self.assertEqual(flywheel.pool_of(text, None),
+                         {"100001": ["搜推高价值"], "100002": ["店铺优选", "重点待新增精选素材"]})
+        # 「全量」= 全店商品，连四个标签都没有的也进来（tags 空列表）
+        everything = flywheel.pool_of(text, ["全量"])
+        self.assertEqual(sorted(everything), ["100001", "100002", "100003"])
+        self.assertEqual(everything["100003"], [])
+        # 只勾某几个标签
+        self.assertEqual(sorted(flywheel.pool_of(text, ["店铺优选"])), ["100002"])
+        self.assertEqual(sorted(flywheel.pool_of(text, ["搜推高价值", "重点待新增精选素材"])),
+                         ["100001", "100002"])
+        # 全量 + 标签：标签更窄，按标签来
+        self.assertEqual(sorted(flywheel.pool_of(text, ["all", "搜推高价值"])), ["100001"])
+        with self.assertRaisesRegex(ValueError, "不认识的商品分类"):
+            flywheel.pool_of(text, ["瞎写的分类"])
+        with self.assertRaisesRegex(ValueError, "请至少选一个商品分类"):
+            flywheel.pool_of(text, ["  "])
+        with self.assertRaisesRegex(ValueError, "须为标签列表"):
+            flywheel.pool_of(text, "全量")
 
     def test_tagged_seven_days_uses_same_window_for_preview_and_slot_probe(self):
         cutoff = date.fromisoformat(self.yesterday)
@@ -267,27 +295,37 @@ class FlywheelTests(unittest.TestCase):
     def test_category_snapshot_reports_freshness_and_cooldown(self):
         # 没有快照：没有、行数 0、没有冷却
         self.assertEqual(flywheel.category_snapshot(SHOP, self.day),
-                         {"exists": False, "rows": 0, "pulled_at": "", "cooldown_minutes": 0})
+                         {"exists": False, "rows": 0, "tagged": 0, "pulled_at": "", "cooldown_minutes": 0})
         rpa_id = engine.enqueue_flywheel_categories(self.c, SHOP, self.day, shop_name="测试店",
                                                     platform_shop_id="183654511")
         engine.finish_rpa(self.c, rpa_id, {"state": "ok", "facts": {
             "platform_shop_id": "183654511", "categories": list(flywheel_inputs.MATERIAL_CATEGORIES),
             "rows": [{"product_id": "100001", "used_slots": 2, "max_slots": 4, "tags": ["搜推高价值"]},
-                     {"product_id": "100002", "used_slots": 0, "max_slots": 3, "tags": ["店铺优选"]}],
+                     {"product_id": "100002", "used_slots": 0, "max_slots": 3, "tags": ["店铺优选"]},
+                     # 全量快照里没进分类的商品：四列全 0，照样要写进文件（全量池靠它）
+                     {"product_id": "100003", "used_slots": 1, "max_slots": 3, "tags": []}],
         }})
         fresh = flywheel.category_snapshot(SHOP, self.day)
         self.assertTrue(fresh["exists"])
-        self.assertEqual(fresh["rows"], 2)
+        self.assertEqual((fresh["rows"], fresh["tagged"]), (3, 2))
         self.assertTrue(fresh["pulled_at"])
         self.assertGreater(fresh["cooldown_minutes"], 0)   # 刚拉完：还在 30 分钟冷却里
         self.assertLessEqual(fresh["cooldown_minutes"], 30)
-        # 把文件时间往前拨 31 分钟：冷却结束，可以再拉
+        # 全量快照的两种读法：默认只要带标签的；include_all 连没标签的一起返回
         path = flywheel_inputs.categories_path(db.DATA / "flywheel", SHOP, self.day)
+        text = path.read_text(encoding="utf-8-sig")
+        self.assertEqual(flywheel_inputs.read_categories(text),
+                         {"100001": ["搜推高价值"], "100002": ["店铺优选"]})
+        self.assertEqual(flywheel_inputs.read_categories(text, include_all=True),
+                         {"100001": ["搜推高价值"], "100002": ["店铺优选"], "100003": []})
+        self.assertEqual(flywheel_inputs.read_slots(text, allow_same_slots=True),
+                         {"100001": 2, "100002": 3, "100003": 2})
+        # 把文件时间往前拨 31 分钟：冷却结束，可以再拉
         old = time.time() - 31 * 60
         os.utime(path, (old, old))
         stale = flywheel.category_snapshot(SHOP, self.day)
         self.assertTrue(stale["exists"])
-        self.assertEqual(stale["rows"], 2)
+        self.assertEqual((stale["rows"], stale["tagged"]), (3, 2))
         self.assertEqual(stale["cooldown_minutes"], 0)
 
 

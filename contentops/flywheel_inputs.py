@@ -187,8 +187,12 @@ def read_slots(text: str, *, day=None, shop=None, shop_name=None, platform_shop_
     return products
 
 
-def read_categories(text):
-    """Read one or several memberships per product from a material-center snapshot."""
+def read_categories(text, *, include_all=False):
+    """Read one or several memberships per product from a material-center snapshot.
+
+    include_all=False（默认）：只返回带四个分类标签的商品（老口径，自动排期用它）。
+    include_all=True：连没进分类的商品也返回（tags 可能是空列表），给「全量」商品池用。
+    """
     rows = csv.reader(io.StringIO(text))
     headers = [_text(value).lstrip("\ufeff").casefold() for value in next(rows, ())]
     product_column = _column(headers, _PRODUCT, required=True)
@@ -209,7 +213,7 @@ def read_categories(text):
                 tags.add(tag)
             elif value not in ("", "0"):
                 raise ValueError(f"分类表第 {line} 行「{tag}」须填 0 或 1")
-        if tags:
+        if tags or include_all:
             memberships.setdefault(product_id, set()).update(tags)
     return {pid: [tag for tag in MATERIAL_CATEGORIES if tag in tags] for pid, tags in memberships.items()}
 

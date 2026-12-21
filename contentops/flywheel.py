@@ -137,6 +137,32 @@ def _reservations(connection, shop, day, *, exclude_day=None):
     return reservations
 
 
+def pool_of(category_text, labels):
+    """按「商品分类」挑候选池（2026-12-21 全量快照之后才有得选）。
+
+      · labels=None → 老行为：只要带四个分类标签的商品（自动排期走这个）；
+      · labels 里有「全量」→ 全店商品，不看标签；
+      · 只写某几个标签 → 只要带这些标签的商品。
+    返回 {商品ID: [标签…]}，全量时没标签的商品值是空列表。
+    """
+    if labels is None:
+        return flywheel_inputs.read_categories(category_text)
+    if not isinstance(labels, list) or any(not isinstance(item, str) for item in labels):
+        raise ValueError("商品分类须为标签列表")
+    raw = [str(item).strip() for item in labels if str(item).strip()]
+    everything = any(item.lower() in ("全量", "all") for item in raw)
+    wanted = [item for item in raw if item.lower() not in ("全量", "all")]
+    unknown = [item for item in wanted if item not in flywheel_inputs.MATERIAL_CATEGORIES]
+    if unknown:
+        raise ValueError(f"不认识的商品分类：{'、'.join(unknown)}")
+    if not everything and not wanted:
+        raise ValueError("请至少选一个商品分类，或者选「全量」")
+    rows = flywheel_inputs.read_categories(category_text, include_all=True)
+    if everything and not wanted:
+        return rows
+    return {pid: tags for pid, tags in rows.items() if set(tags) & set(wanted)}
+
+
 def _candidate_totals(connection, shop, day, document, categories, gmv_day, gmv_days):
     if categories is None:
         options = gmv_options(connection)
@@ -155,8 +181,13 @@ def _candidate_totals(connection, shop, day, document, categories, gmv_day, gmv_
     totals, window = _gmv_window(connection, shop, gmv_day, gmv_days)
     if not window["covered_days"]:
         raise ValueError("所选统计范围还没有商品 GMV")
-    window.update(tagged_products=len(categories), matched_gmv=len(totals.keys() & categories.keys()))
-    return {pid: totals[pid] for pid in categories if pid in totals}, window, TAGGED_MIN_GMV
+    # 候选池 = 这次选中的商品范围（全量模式就是全店商品）；tagged_products 是老名字，留着兼容
+    window.update(tagged_products=len(categories), pool=len(categories),
+                  matched_gmv=len(totals.keys() & categories.keys()))
+    # 2026-12-21：门槛改走设置项（原来这里硬写 TAGGED_MIN_GMV=500，设置页那个「图文飞轮 GMV 门槛」
+    # 对标签排期根本不生效）。默认还是 500，运营在设置页调低就能把池子放大。
+    minimum = gmv_options(connection)["min_gmv"]
+    return {pid: totals[pid] for pid in categories if pid in totals}, window, minimum
 
 
 def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_day=None, gmv_days=1):
@@ -234,21 +265,29 @@ def _summary(connection, row):
 
 
 def category_snapshot(shop, day):
-    """当天商品分类快照的状态：有没有、多少行、几点拉的、还要等几分钟才能再拉。"""
+    """当天商品分类快照的状态：有没有、多少行（全量）、其中带标签多少、几点拉的、还要等几分钟才能再拉。"""
     path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
     try:
         stat = path.stat()
     except OSError:
-        return {"exists": False, "rows": 0, "pulled_at": "", "cooldown_minutes": 0}
+        return {"exists": False, "rows": 0, "tagged": 0, "pulled_at": "", "cooldown_minutes": 0}
     rows = 0
+    tagged = 0
     try:
-        rows = sum(1 for line in path.read_text(encoding="utf-8-sig").splitlines()[1:] if line.strip())
+        text = path.read_text(encoding="utf-8-sig")
+        body = text.splitlines()[1:]
+        rows = sum(1 for line in body if line.strip())
+        # 带标签 = 四列里至少有一个 1（列序：商品ID,四个标签列,空余坑位）
+        for line in body:
+            cells = line.split(",")
+            if any(cell.strip() == "1" for cell in cells[1:5]):
+                tagged += 1
     except OSError:
         rows = 0
     left = (CATEGORY_COOLDOWN
             - (datetime.now(timezone.utc) - datetime.fromtimestamp(stat.st_mtime, timezone.utc)))
     seconds = max(0.0, left.total_seconds())
-    return {"exists": True, "rows": rows,
+    return {"exists": True, "rows": rows, "tagged": tagged,
             "pulled_at": datetime.fromtimestamp(stat.st_mtime, CHINA_TZ).strftime("%Y-%m-%d %H:%M"),
             "cooldown_minutes": int(seconds // 60) + (1 if seconds % 60 else 0) if seconds else 0}
 
@@ -512,15 +551,21 @@ def write_slots(shop, day, rows):
 
 
 def write_categories(shop, day, rows):
+    """把扩展读回的分类快照写进 data/flywheel/<shop>/<day>/categories.csv。
+
+    2026-12-21 起是**全量**快照：全店商品都写进来，没进四个分类的商品四列写 0
+    （运营既能选「全量」生图，也能只看带标签的那批）。同一个文件顺带就是坑位快照：
+    末尾的「空余坑位」列是这批商品当前的空位。
+    """
     path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
     tags = flywheel_inputs.MATERIAL_CATEGORIES
     lines = [",".join(("商品ID", *tags, "空余坑位"))]
     seen = set()
     for row in rows:
-        pid, labels = row["product_id"], row["tags"]
+        pid, labels = row["product_id"], row.get("tags") or []
         if not isinstance(pid, str) or not re.fullmatch(r"[0-9]{6,20}", pid) or pid in seen:
             raise ValueError("分类快照商品 ID 无效或重复")
-        if not isinstance(labels, list) or not labels or any(label not in tags for label in labels):
+        if not isinstance(labels, list) or any(label not in tags for label in labels):
             raise ValueError(f"商品 {pid} 的分类无效")
         seen.add(pid)
         free = slot_availability([row], [pid])[pid]

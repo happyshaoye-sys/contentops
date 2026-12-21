@@ -64,13 +64,13 @@ function previewMarkup(preview, selected) {
     <div class="card">
       <div class="card-head"><div><h3>排期预览</h3>
         <p>${esc(period)} ${rolling ? "累计" : "单日"} GMV 超过 ${fmt.money(win.min_gmv)}${coverage}</p>
-        <p>候选 ${fmt.n(products.length)} 个商品 · 共 ${fmt.n(total)} 套 · 查到坑位 ${fmt.n(matched)} 个 · 缺坑位数据 ${fmt.n(missingSlots)} 个${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
+        <p>商品池 ${fmt.n(win.pool || win.tagged_products || 0)} 个 · 其中匹配到 GMV ${fmt.n(win.matched_gmv || 0)} 个 · 候选 ${fmt.n(products.length)} 个商品 · 共 ${fmt.n(total)} 套 · 查到坑位 ${fmt.n(matched)} 个 · 缺坑位数据 ${fmt.n(missingSlots)} 个${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
         <p data-fw-selection aria-live="polite"></p>
       </div>${products.length ? `<label class="check-field"><input type="checkbox" data-fw-pick-all> 全选候选商品</label>` : ""}</div>
       ${table([
         { label: "勾选", render: (row) => `<input type="checkbox" data-fw-pick="${esc(row.product_id)}" aria-label="勾选商品 ${esc(row.product_id)}"${selected.has(row.product_id) ? " checked" : ""}>` },
         { label: "商品 ID", key: "product_id" },
-        { label: "素材中心标签", render: (row) => esc((row.tags || []).join("、")) },
+        { label: "素材中心标签", render: (row) => esc((row.tags || []).join("、") || "—") },
         { label: rolling ? "近 7 天 GMV" : "单日 GMV", align: "right", render: (row) => fmt.money(row.gmv) },
         { label: "快照空位", key: "available", align: "right" },
         { label: "已预留", key: "reserved", align: "right" },
@@ -125,18 +125,23 @@ export async function render(root, ctx) {
   draft.gmvDay ||= status.latest_gmv_day || yesterday;
   draft.gmvDays ||= 1;
   draft.selected ||= new Set();
+  // 商品分类（商品池）草稿：'全量' 或四个搜推后台标签里的某几个
+  if (!Array.isArray(draft.labels) || !draft.labels.length) draft.labels = ["全量"];
+  const tagChoices = ["搜推高价值", "店铺优选", "超级新品", "重点待新增精选素材"];
+  const labelBox = (name) => `<label class="check-field">
+    <input type="checkbox" data-fw-label="${esc(name)}"${draft.labels.includes(name) ? " checked" : ""}> ${esc(name)}</label>`;
   root.innerHTML = `
     <section class="grid" data-flywheel>
       <div class="card">
         <div class="card-head"><div><h3>手动排期</h3>
-          <p>匹配素材中心标签，筛选 GMV 超过 500 元且有空位的商品。一个空位排一套图。</p>
+          <p>按商品分类 + GMV + 搜推空位挑商品。一个空位排一套图。</p>
         </div></div>
         <div class="card-body grid">
           <div class="field-row">
             ${field("业务日（分类和坑位快照）",
               `<div class="toolbar">${chip("pass", "今天")}${chip("plain", esc(draft.day))}
                 <span data-fw-snapshot></span></div>`,
-              "分类和坑位只能读当天：点「拉素材分类」，标签和空余坑位一次读回来。往天的记录看下面的执行记录。")}
+              "分类和坑位只能读当天：点「拉素材分类」，全店商品的标签和空余坑位一次读回来。往天的记录看下面的执行记录。")}
             ${field("GMV 统计截止日",
               `<input type="date" data-fw-gmv-day max="${esc(draft.day)}" value="${esc(draft.gmvDay)}">`,
               "单日只查这一天。近 7 天包含截止日及前 6 天。")}
@@ -145,6 +150,12 @@ export async function render(root, ctx) {
               <option value="7"${draft.gmvDays === 7 ? " selected" : ""}>近 7 天累计</option>
             </select>`)}
           </div>
+          ${field("商品分类（决定商品池）",
+            `<div class="toolbar" data-fw-labels>
+              <label class="check-field"><input type="checkbox" data-fw-label="全量"${draft.labels.includes("全量") ? " checked" : ""}> 全量（全店商品）</label>
+              ${tagChoices.map(labelBox).join("")}
+            </div>`,
+            "「全量」= 不看分类标签，全店商品都能排；只勾某几个标签 = 按搜推后台的分类选（和勾选框互斥，勾了全量就不再按标签筛）。")}
           <div class="field-row">
             ${fileField("商品 GMV（CSV 或 .xlsx）", "gmv", draft,
               "需要商品 ID 和商品 GMV。上传多天数据时加上统计日期，每个商品每天一行。同一天重新上传会覆盖该日数据。")}
@@ -192,8 +203,11 @@ export async function render(root, ctx) {
     categoriesButton.textContent = cooldown > 0 ? `拉素材分类（${cooldown} 分钟后再拉）` : "拉素材分类";
     const snapshotLabel = section.querySelector("[data-fw-snapshot]");
     if (snapshotLabel) {
+      const tagged = Number(snapshot.tagged) || 0;
+      const rows = Number(snapshot.rows) || 0;
       snapshotLabel.innerHTML = snapshot.exists
-        ? `${chip("pass", "已拉")}<span class="hint"> ${esc(String(snapshot.pulled_at || "").slice(11))} 拉的 · ${fmt.n(snapshot.rows)} 个带标签的商品</span>`
+        ? `${chip("pass", "已拉")}<span class="hint"> ${esc(String(snapshot.pulled_at || "").slice(11))} 拉的 · `
+          + `${fmt.n(rows)} 个商品${tagged && tagged < rows ? `（带标签 ${fmt.n(tagged)}）` : ""}</span>`
         : chip("warn", "今天还没拉");
     }
     section.querySelector('[data-act="fw-preview"]').disabled = busy || !dated;
@@ -233,6 +247,23 @@ export async function render(root, ctx) {
       draft.gmvDay = input.value;
     } else if (input.matches("[data-fw-gmv-days]")) {
       draft.gmvDays = Number(input.value);
+    } else if (input.matches("[data-fw-label]")) {
+      // 全量 与 四个标签 互斥：勾全量就清掉标签，勾标签就取消全量
+      const name = input.dataset.fwLabel;
+      const picked = new Set(draft.labels || []);
+      if (input.checked) {
+        if (name === "全量") picked.clear();
+        else picked.delete("全量");
+        picked.add(name);
+      } else {
+        picked.delete(name);
+      }
+      if (!picked.size) picked.add("全量");   // 不能一个都不选：没选就当全量
+      draft.labels = ["全量", "搜推高价值", "店铺优选", "超级新品", "重点待新增精选素材"]
+        .filter((item) => picked.has(item));
+      for (const box of section.querySelectorAll("[data-fw-label]")) {
+        box.checked = draft.labels.includes(box.dataset.fwLabel);
+      }
     } else if (input.matches("[data-fw-file]")) {
       draft.preview = null;
       paintPreview();
@@ -265,7 +296,8 @@ export async function render(root, ctx) {
   });
 
   async function payload(extra = {}, keys = ["gmv", "categories"]) {
-    const body = { shop, day: draft.day, gmv_day: draft.gmvDay, gmv_days: draft.gmvDays, ...extra };
+    const body = { shop, day: draft.day, gmv_day: draft.gmvDay, gmv_days: draft.gmvDays,
+      category_labels: draft.labels || ["全量"], ...extra };
     const read = draft.read || {};
     for (const [key, field] of [["gmv", "gmv_file"], ["categories", "categories_file"]]) {
       if (!keys.includes(key)) continue;
@@ -321,9 +353,10 @@ export async function render(root, ctx) {
         draft.selected.clear();
       } else if (action === "fw-categories") {
         const result = await api.post("/api/flywheel/categories", { shop, day: draft.day });
-        toast(result.message, "ok");
+        toast(result.message + "（全量拉取要 5~8 分钟，页面会一直等）", "ok");
         draft.preview = null;
-        const end = Date.now() + 180000;
+        // 全量翻页 807 页、限速约 3 请求/秒：等最多 20 分钟
+        const end = Date.now() + 20 * 60 * 1000;
         const taskUrl = `/api/flywheel/categories/${encodeURIComponent(result.rpa_id)}?shop=${encodeURIComponent(shop)}`;
         while (section.isConnected && Date.now() < end) {
           const task = await api.get(taskUrl);
@@ -333,7 +366,7 @@ export async function render(root, ctx) {
             await refresh();   // 刷出「已拉 + 几点拉的」和 30 分钟冷却
             return;
           }
-          await new Promise((resolve) => setTimeout(resolve, 2500));
+          await new Promise((resolve) => setTimeout(resolve, 4000));
         }
         if (section.isConnected) toast("分类读取仍在后台进行", "warn");
       } else if (action === "fw-start") {

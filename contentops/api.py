@@ -1283,7 +1283,9 @@ def flywheel_plan():
             day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
             category_text = _flywheel_category_text(payload, shop, day)
             tagged = category_text is not None
-            categories = flywheel_inputs.read_categories(category_text) if tagged else None
+            # 候选池：不带 category_labels = 老口径（带四个分类标签的）；「全量」= 全店商品
+            categories = (flywheel.pool_of(category_text, payload.get("category_labels"))
+                          if tagged else None)
             gmv_day = flywheel.validate_day(payload.get("gmv_day") or day) if tagged else day
             gmv_days = _flywheel_gmv_days(payload, tagged)
             gmv = _flywheel_gmv(payload, connection, shop, gmv_day, scope, tagged_days=gmv_days)
