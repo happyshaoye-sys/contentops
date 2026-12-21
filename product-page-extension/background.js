@@ -12318,6 +12318,11 @@ async function collectFlywheelCategories(readWave, options = {}) {
     onProgress(`第 ${batch[0]}–${batch[batch.length - 1]}/${pages} 页`, true,
       `已归类 ${byId.size} 个商品（扫过 ${scanned} 行）`);
   }
+  // 整表扫完一行带标签的都没有，说明平台字段变了：报错，别写一份空快照
+  // （空快照会让飞轮按「没有分类」跑，看着像成功）
+  if (!byId.size) {
+    throw new Error(`整表 ${total} 个商品扫完没有一行带分类标签（itemCateList 字段可能变了）`);
+  }
   const counts = {};
   for (const label of FLYWHEEL_CATEGORIES) {
     counts[label] = {listed: [...byId.values()].filter((row) => row.tags.includes(label)).length};

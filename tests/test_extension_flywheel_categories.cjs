@@ -142,6 +142,11 @@ test("重试还失败就报错，不写残缺快照", async () => {
     /素材中心第 2 页读不到：FAIL_SYS_TRAFFIC_LIMIT/);
 });
 
+test("整表扫完一个带标签的都没有，报错而不是写空快照", async () => {
+  const pages = [[row("100001", ["promote"])], [row("100002", ["permanentP0P1"])]];
+  await assert.rejects(collect(pages, {total: 2}), /扫完没有一行带分类标签/);
+});
+
 test("第 1 页就读不到 / 总数缺失，直接报错", async () => {
   await assert.rejects(collect([], {total: 0, failures: {1: 5}}), /素材中心商品列表第 1 页读不到/);
   const {collectFlywheelCategories, flywheelCategoryMap} = load();
