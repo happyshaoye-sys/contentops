@@ -32,6 +32,11 @@ BINARY = ROOT / "tools" / "jimeng-canvas" / "bin" / "dreamina-canvas.exe"
 DEFAULT_MODEL = "seedream_4.7"
 DEFAULT_RATIO = "3:4"
 DEFAULT_RESOLUTION = "2K"
+# prompt 字数上限（2026-12-21 从 2000 提到 2600）。原来 2000：12-21 那 12 篇模特款 2097~2167 字，
+# 每篇被砍 97~167 字，正好砍掉整段中文否定清单（不要文字/水印/促销贴纸）——那是当初特意用中文写的一条。
+# 用 `dreamina-canvas node create image --dry-run` 试过：本地校验对 2167 字的 prompt 放行（ok:true），
+# 说明 2000 是我们自己设的保险值。**服务端收多长还没实测过**：真出图如果报参数错误，把这里调回 2000 即可。
+PROMPT_LIMIT = 2600
 
 
 class JimengError(RuntimeError):
@@ -177,7 +182,7 @@ def generate(prompt, resource_id="", *, count=4, model=DEFAULT_MODEL, ratio=DEFA
         "--mode", "i2i" if refs else "t2i",
         "--model", model,
         "--title", str(title)[:60],
-        "--prompt", prompt[:2000],
+        "--prompt", prompt[:PROMPT_LIMIT],
         "--ratio", ratio,
         "--resolution", resolution,
         "--count", str(int(count)),

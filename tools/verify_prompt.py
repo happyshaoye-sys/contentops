@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
 from contentops import buyershow  # noqa: E402
+from contentops.jimeng_image import PROMPT_LIMIT as LIMIT  # noqa: E402
 
 SCENE = {"en": "Beside a bedroom window under soft overcast daylight, a Chinese woman with "
                "long hair and an easygoing vibe stretches her arms. A over-the-shoulder "
@@ -87,7 +88,7 @@ for style in ("model", "product"):
     check("（收腰连帽羽绒服）" in locked, f"{style}：中文特征在锁定段里")
     check("(waist-defining cut hooded down jacket)" in locked, f"{style}：英文特征在锁定段里")
     check(locked.rstrip().endswith(STYLE_EXTRA), f"{style}：带特征时 style_extra 仍在结尾")
-    check(len(locked) < 2000, f"{style}：总长 < 2000（即梦 CLI 会截断）", f"{len(locked)} 字")
+    check(len(locked) < LIMIT, f"{style}：总长 < {LIMIT}（prompt 上限，超了会被截尾）", f"{len(locked)} 字")
     if style == "model":
         check(locked.index("商品锁定") < locked.index("\n\n场景："), "model：锁定段在「场景：」之前")
 
@@ -98,7 +99,7 @@ top = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, ST
 check("这件就是最外层" in top and "no coat, jacket" in top, "非外套：要求商品是最外层、不加外套围巾")
 check(top.index("穿搭：") < top.index("\n\n场景："), "穿搭段在「场景：」之前")
 check(top.rstrip().endswith(STYLE_EXTRA), "加了穿搭段 style_extra 仍在结尾")
-check(len(top) < 2000, "加了穿搭段总长 < 2000", f"{len(top)} 字")
+check(len(top) < LIMIT, f"加了穿搭段总长 < {LIMIT}", f"{len(top)} 字")
 outer = buyershow.wardrobe_rule("复古仿羊羔毛大翻领短外套女")
 check("不要再叠穿另一件外套" in outer, "外套：不许再叠一件外套")
 check(not buyershow.allows_outerwear("百家好简约高领毛衣女装") and buyershow.allows_outerwear("针织开衫"),
@@ -112,12 +113,16 @@ dual = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, S
 check("参考图 B 只借脸型、发型、体型和年龄" in dual, "双参考：写明参考图 B 只管人物")
 check("脸上的油光不要照搬" in dual, "双参考：写明别照搬参考图 B 的油光")
 check("Reference B is not a skin reference" in dual, "双参考：英文也写了别照搬皮肤质感")
-check("不要塑料油光肤质" not in dual, "老那句笼统的「不要塑料油光肤质」已经换掉")
+check("不要塑料油光肤质" in dual, "老那句「不要塑料油光肤质」放回来做同向加强")
+check("no plastic or oily skin" in dual, "英文的同向加强也在")
+check("参考图没拍到的部位（背面、侧面、里侧）" in dual, "参考图没拍到的部位按同色延续（防后背凭空多一块）")
+check("no invented colour-block panels, yokes or stripes" in dual, "英文的没拍到部位规则也在")
 single = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, STYLE_EXTRA)
 check("脸上的油光不要照搬" not in single, "没有参考图 B 时不出「别照搬油光」这句")
 check("脸部是哑光干爽的妆面" in single, "没有参考图 B 时仍然要求哑光")
-# 双参考是现在的主流写法，这里只报长度不判失败（超 2000 字会被即梦截尾，另案处理）
-print(f"  ℹ️ 双参考 + 穿搭的 prompt 长度：{len(dual)} 字（即梦 CLI 取前 2000 字）")
+# 双参考是现在的主流写法：2026-12-21 之前 12-21 那批 12 篇全是 2097~2167 字，
+# 被 prompt[:2000] 砍掉整段中文否定清单；上限提到 2600 之后这里改成真判失败。
+check(len(dual) < LIMIT, f"双参考 + 穿搭 + 油光 + 未见部位规则总长 < {LIMIT}", f"{len(dual)} 字")
 
 print("\n=========== 空场景 ===========")
 try:

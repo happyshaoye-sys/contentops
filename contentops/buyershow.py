@@ -1228,14 +1228,21 @@ PRODUCT_LOCK_ZH = (
     "商品锁定：衣服必须就是参考图里这一件{features_zh}。颜色、图案及其位置、版型、"
     "领口/门襟/纽扣/袖口/下摆等细节都和参考图一致；不要改款、不要改色、不要换图案、"
     "不要挪动细节位置，不要自己加 logo 或花纹；不要改材质（毛绒不要画成毛呢、针织不要画成梭织）、"
-    "不要加减任何部件（无袖不能加袖子，有袖不能变无袖；参考图没有帽子就不要加帽子或帽兜，"
-    "没有连帽就不要画成连帽），商品结构一处都不能动。"
+    "不要加减任何部件（无袖不能加袖子，有袖不能变无袖；参考图没有帽子就不要加帽子或帽兜），"
+    # 2026-12-21：1098579695122 后背凭空多了一块深灰罗纹拼块 —— 参考图只有正面，
+    # 场景又是过肩（背面）视角，模型必须「补全」背面，而 features 里写着「撞色」没写位置，
+    # 它就把领口那圈深灰放大成了肩背轭部。所以写明：参考图没拍到的部位按同色延续，不许自己安排拼色。
+    "参考图没拍到的部位（背面、侧面、里侧）一律按同一颜色、同一面料延续，"
+    "不要自己加拼色块、横向拼接、轭部、条纹或口袋；撞色只出现在参考图已有的部位和位置，位置不许换；"
+    "商品结构一处都不能动。"
 )
 PRODUCT_LOCK_EN = (
     "The garment must be exactly the reference item{features_en}: keep the colour, the pattern "
     "and its placement, the silhouette, trims, seams and buttons identical; do not redesign or recolour it, "
     "do not change the fabric, and do not add or remove any part (a sleeveless piece stays sleeveless; "
-    "no hood or hat unless the reference has one)."
+    "no hood or hat unless the reference has one). Unseen surfaces (back, sides, inside) continue in the "
+    "same colour and fabric — no invented colour-block panels, yokes or stripes; colour blocking stays "
+    "exactly where the reference has it."
 )
 
 
@@ -1396,7 +1403,8 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
         if dual_reference:
             # 2026-12-21 压缩：原来这一句 426 字，把款式/材质/领型/门襟/纽扣/袖型/下摆又抄了一遍，
             # 紧接着的商品锁定段已经逐项写了同样的事（还带中英文），压成只讲「A 管商品、B 管人」。
-            # 腾出来的字数是给面部哑光那段用的：整条 prompt 超过 2000 字会被即梦截尾（见 jimeng_image.generate）。
+            # 腾出来的字数是给面部哑光、未见部位规则用的：整条 prompt 超过上限会被截尾
+            # （jimeng_image.PROMPT_LIMIT，2026-12-21 从 2000 提到 2600）。
             reference_line = (
                 "两张参考图分工固定：参考图 A 是商品图（白底图或实拍图），**只**用于锁定商品；"
                 "参考图 B 是模特图，**只**用于锁定人物——脸、发型、体型、年龄，把 B 里那位模特换到新场景里。"
@@ -1426,12 +1434,14 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             + (SKIN_REF_ZH if person_from_reference else "")
             # 2026-12-19：同一篇 4 张（同 prompt 同参考图）里有的脸自然、有的像锐化过。
             # 除了模型采样本身，2K 分辨率会放大「锐而干净」的观感，这里把反过度锐化写进提示词。
-            + "不要过度锐化、不要 HDR 或高对比滤镜；脸的细节不要比画面其他地方更锐，"
+            # 2026-12-21：上限从 2000 提到 2600 之后，老那句「不要塑料油光肤质」放回来做同向加强
+            # （它和「哑光干爽」不冲突，一个说不要什么、一个说要什么）。
+            + "不要过度锐化、不要 HDR 或高对比滤镜、不要塑料油光肤质；脸的细节不要比画面其他地方更锐，"
             "皮肤过渡要柔和自然。"
             + persona_en
             + (SKIN_REF_EN if person_from_reference else "")
             + SKIN_MATTE_EN
-            + "No over-sharpening, no HDR or high-contrast filter; "
+            + "No over-sharpening, no HDR or high-contrast filter, no plastic or oily skin; "
             "the face must not look crisper than the rest of the frame. "
             "用场景里已有的光源照亮人物和衣服，让脸、衣服和周围物件的受光方向、色温与阴影一致。"
             "阴天散射光下保留柔和阴影；如果场景有窗光，朝窗一侧较亮，背窗一侧自然暗下来。"

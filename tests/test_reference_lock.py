@@ -292,10 +292,18 @@ class PersonaPromptTest(unittest.TestCase):
         self.assertIn(buyershow.SKIN_MATTE_EN, plain)
         self.assertIn("额头、鼻梁、鼻头和颧骨、下巴", plain)
         self.assertNotIn("脸上的油光不要照搬", plain)      # 没有参考图 B 时不该出现
-        self.assertNotIn("不要塑料油光肤质", plain)        # 老那句笼统的已换掉
+        self.assertIn("不要塑料油光肤质", plain)            # 老那句留着做同向加强
         dual = self.build(person_from_reference=True, dual_reference=True)
         self.assertIn(buyershow.SKIN_REF_ZH, dual)
         self.assertIn(buyershow.SKIN_REF_EN, dual)
+
+    def test_unseen_surfaces_continue_in_same_colour(self):
+        """2026-12-21 后背凭空多一块深灰拼块：参考图没拍到的部位要按同色延续。"""
+        prompt = self.build()
+        self.assertIn("参考图没拍到的部位（背面、侧面、里侧）", prompt)
+        self.assertIn("不要自己加拼色块、横向拼接、轭部、条纹或口袋", prompt)
+        self.assertIn("撞色只出现在参考图已有的部位和位置", prompt)
+        self.assertIn("no invented colour-block panels, yokes or stripes", prompt)
 
 
 if __name__ == "__main__":
