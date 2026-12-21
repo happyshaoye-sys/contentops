@@ -1324,6 +1324,17 @@ def _features_for(item_row, product_id, shop_id=""):
     return features_en, features_zh
 
 
+# 面部油光（2026-12-21 运营反馈：模特脸上有明显油光/反光点）。
+# 原来只有一句「不要塑料油光肤质」，太笼统；油光要写成「正面目标（哑光干爽）+ 具体部位」才压得住：
+# 额头/鼻梁/鼻头/颧骨/下巴 是画面里最容易出现镜面高光的位置。
+# 另外很多篇是双参考（参考图 B 是模特图），油光很可能是从 B 直接抄过来的，所以还要写明别照搬。
+SKIN_MATTE_ZH = ("脸部是哑光干爽的妆面，像扑了散粉：额头、鼻梁、鼻头和颧骨、下巴不许有油光、汗光或湿润的高光点，"
+                 "不要水光肌、不要光泽肌。")
+SKIN_MATTE_EN = ("Matte, dry skin on the face: no oily shine, sweat glow or wet highlights on the forehead, "
+                 "nose, cheekbones or chin; powder-matte makeup, not dewy or glass skin. ")
+SKIN_REF_ZH = "参考图 B 只借脸型、发型、体型和年龄；脸上的油光不要照搬。"
+SKIN_REF_EN = "Reference B is not a skin reference — do not copy any shine from it. "
+
 PERSONA_SENTENCE = {
     "cn": ("模特是 20 多岁、身材纤细匀称的年轻中国女性，不要丰腴、不要中年感。",
            "Slim young Chinese woman in her twenties, unretouched skin with pores, "
@@ -1383,13 +1394,14 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             "from_reference" if person_from_reference else (persona if persona in PERSONA_SENTENCE else "cn")]
         reference_line = ""
         if dual_reference:
+            # 2026-12-21 压缩：原来这一句 426 字，把款式/材质/领型/门襟/纽扣/袖型/下摆又抄了一遍，
+            # 紧接着的商品锁定段已经逐项写了同样的事（还带中英文），压成只讲「A 管商品、B 管人」。
+            # 腾出来的字数是给面部哑光那段用的：整条 prompt 超过 2000 字会被即梦截尾（见 jimeng_image.generate）。
             reference_line = (
-                "两张参考图分工固定：参考图 A 是商品图（白底图或实拍图），**只**用于锁定商品——款式、材质（毛绒/毛呢/针织…）、"
-                "颜色、领型、门襟、纽扣或拉链、抽绳、袖型（无袖就是无袖）、下摆和整体比例，一处都不要改；"
+                "两张参考图分工固定：参考图 A 是商品图（白底图或实拍图），**只**用于锁定商品；"
                 "参考图 B 是模特图，**只**用于锁定人物——脸、发型、体型、年龄，把 B 里那位模特换到新场景里。"
-                "Reference A (product shot) defines the GARMENT ONLY — keep its material, colour, "
-                "collar, placket, buttons/zipper, drawstrings, sleeve type and hem exactly; never add sleeves or "
-                "change the fabric. Reference B (model shot) defines the PERSON ONLY — face, hair, build, age. ")
+                "Reference A (product shot) defines the GARMENT ONLY; "
+                "Reference B (model shot) defines the PERSON ONLY — face, hair, build, age. ")
         elif person_from_reference:
             reference_line = "人物按参考图 B（脸、发型、体型、年龄），商品按参考图还原。"
         # 按最终场景文本打光。场景规划的原始轴可能和最终文本不同。
@@ -1409,12 +1421,17 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             # 2026-12-17 运营反馈：模特太丰腴、有中年感；脸部磨皮严重
             + persona_zh +
             "皮肤像原相机直出，看得到毛孔和细小瑕疵，不要磨皮、美颜、网红脸。"
+            # 2026-12-21 面部油光：正面写「哑光干爽 + 具体部位」，代替原来那句笼统的「不要塑料油光肤质」
+            + SKIN_MATTE_ZH
+            + (SKIN_REF_ZH if person_from_reference else "")
             # 2026-12-19：同一篇 4 张（同 prompt 同参考图）里有的脸自然、有的像锐化过。
             # 除了模型采样本身，2K 分辨率会放大「锐而干净」的观感，这里把反过度锐化写进提示词。
-            "不要过度锐化、不要 HDR 或高对比滤镜、不要塑料油光肤质；脸的细节不要比画面其他地方更锐，"
+            + "不要过度锐化、不要 HDR 或高对比滤镜；脸的细节不要比画面其他地方更锐，"
             "皮肤过渡要柔和自然。"
-            + persona_en +
-            "No over-sharpening, no HDR or high-contrast filter, no plastic or oily skin; "
+            + persona_en
+            + (SKIN_REF_EN if person_from_reference else "")
+            + SKIN_MATTE_EN
+            + "No over-sharpening, no HDR or high-contrast filter; "
             "the face must not look crisper than the rest of the frame. "
             "用场景里已有的光源照亮人物和衣服，让脸、衣服和周围物件的受光方向、色温与阴影一致。"
             "阴天散射光下保留柔和阴影；如果场景有窗光，朝窗一侧较亮，背窗一侧自然暗下来。"

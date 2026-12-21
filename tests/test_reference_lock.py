@@ -285,6 +285,18 @@ class PersonaPromptTest(unittest.TestCase):
         self.assertIn("不要改材质", prompt)
         self.assertIn("无袖不能加袖子", prompt)
 
+    def test_face_matte_rule_and_reference_b_caveat(self):
+        """2026-12-21 面部油光：哑光要求中英都要有；双参考还要写明别照搬参考图 B 的油光。"""
+        plain = self.build()
+        self.assertIn(buyershow.SKIN_MATTE_ZH, plain)
+        self.assertIn(buyershow.SKIN_MATTE_EN, plain)
+        self.assertIn("额头、鼻梁、鼻头和颧骨、下巴", plain)
+        self.assertNotIn("脸上的油光不要照搬", plain)      # 没有参考图 B 时不该出现
+        self.assertNotIn("不要塑料油光肤质", plain)        # 老那句笼统的已换掉
+        dual = self.build(person_from_reference=True, dual_reference=True)
+        self.assertIn(buyershow.SKIN_REF_ZH, dual)
+        self.assertIn(buyershow.SKIN_REF_EN, dual)
+
 
 if __name__ == "__main__":
     unittest.main()

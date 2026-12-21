@@ -43,6 +43,9 @@ MODEL_ONLY = [
     ("用场景里已有的光源打光", "用场景里已有的光源照亮人物和衣服"),
     ("避免摄影棚式正面补光", "避免摄影棚式的正面补光"),
     ("场景：后缀", "\n\n场景："),
+    # 2026-12-21 面部油光：正面写哑光 + 具体部位，中英都要有
+    ("面部哑光（中文）", "脸部是哑光干爽的妆面，像扑了散粉"),
+    ("面部哑光（英文）", "Matte, dry skin on the face: no oily shine"),
 ]
 # 只有静物款必须有的块
 PRODUCT_ONLY = [
@@ -100,6 +103,21 @@ outer = buyershow.wardrobe_rule("复古仿羊羔毛大翻领短外套女")
 check("不要再叠穿另一件外套" in outer, "外套：不许再叠一件外套")
 check(not buyershow.allows_outerwear("百家好简约高领毛衣女装") and buyershow.allows_outerwear("针织开衫"),
       "外套判定：毛衣不是外套、开衫算外套")
+
+print("\n=========== 面部油光（2026-12-21：双参考要写明别照搬参考图 B 的油光）===========")
+dual = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, STYLE_EXTRA,
+                              features_en="blue sweater", features_zh="圆领毛衣",
+                              wardrobe=buyershow.wardrobe_rule("百家好简约圆领毛衣女"),
+                              person_from_reference=True, dual_reference=True)
+check("参考图 B 只借脸型、发型、体型和年龄" in dual, "双参考：写明参考图 B 只管人物")
+check("脸上的油光不要照搬" in dual, "双参考：写明别照搬参考图 B 的油光")
+check("Reference B is not a skin reference" in dual, "双参考：英文也写了别照搬皮肤质感")
+check("不要塑料油光肤质" not in dual, "老那句笼统的「不要塑料油光肤质」已经换掉")
+single = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, STYLE_EXTRA)
+check("脸上的油光不要照搬" not in single, "没有参考图 B 时不出「别照搬油光」这句")
+check("脸部是哑光干爽的妆面" in single, "没有参考图 B 时仍然要求哑光")
+# 双参考是现在的主流写法，这里只报长度不判失败（超 2000 字会被即梦截尾，另案处理）
+print(f"  ℹ️ 双参考 + 穿搭的 prompt 长度：{len(dual)} 字（即梦 CLI 取前 2000 字）")
 
 print("\n=========== 空场景 ===========")
 try:
