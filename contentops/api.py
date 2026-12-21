@@ -1287,8 +1287,9 @@ def flywheel_categories():
     engine.wake()
     if product_ids:
         batches = (len(product_ids) + 9) // 10
-        message = (f"已排队读取 {len(product_ids)} 个 GMV 超过 {threshold} 元商品的标签和坑位"
-                   f"（约 {batches} 个请求，半分钟到两分钟）")
+        message = (f"已排队读取分类快照：四个分类筛选（约 44 个请求）"
+                   f" + {len(product_ids)} 个 GMV 超过 {threshold} 元商品的补充（{batches} 个请求）"
+                   f"，合计约 {44 + batches} 个请求 / 2~3 分钟")
     else:
         message = "已排队读取素材中心的四类商品"
     return jsonify(ok=True, rpa_id=rpa_id, message=message,

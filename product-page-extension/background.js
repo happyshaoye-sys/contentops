@@ -12657,65 +12657,70 @@ async function runFlywheelCategories(item, config, payload) {
     if (!cfg || !cfg.ok) throw new Error(`分类配置读不到：${String((cfg && cfg.why) || "无返回").slice(0, 120)}`);
     const codeMap = flywheelCategoryMap(cfg.model);
     const expect = flywheelCategoryExpect(cfg.model);
-    // 三种读法（2026-12-21）：
-    //   gmv（默认，payload 带 product_ids）：只查这些 GMV 达标商品的标签+坑位（10 个/请求，
-    //        几十个请求，安全）；
-    //   tags：按四个分类筛（44 页，只有带标签的那 279 个）；
-    //   all：整表 807 页 —— 实测第 108 页就被打断（千牛「访问太频繁」），只有显式 mode="all" 才走。
+    // 读法（2026-12-21）：
+    //   ① 四个分类筛选（44 个请求）：拿准四个标签——「重点待新增精选素材」只在按标签筛时才知道，
+    //      它不在 itemCateList 里，所以按 GMV 达标查的那一遍拿不到它（实测那一列全是 0）；
+    //   ② GMV 达标商品（payload.product_ids，10 个/请求）：补全量池 + 坑位（GMV 达标但不在四个分类里的）；
+    //   ③ all：整表 807 页 —— 实测第 108 页就被千牛打断（TIMEOUT），只有显式 mode="all" 才走。
+    // 默认 ① + ② 合并成一份快照：~80 个请求 / 2~3 分钟。
     const wanted = (Array.isArray(payload && payload.product_ids) ? payload.product_ids : [])
       .map((one) => String(one == null ? "" : one).trim())
       .filter((id) => /^[0-9]{6,20}$/.test(id));
     const rawMode = String((payload && payload.mode) || "");
-    const mode = wanted.length ? "gmv" : (rawMode === "all" ? "all" : "tags");
-    if (mode === "gmv") {
-      const batch = 10;
-      const chunks = [];
-      for (let start = 0; start < wanted.length; start += batch) chunks.push(wanted.slice(start, start + batch));
-      progress("按 GMV 达标商品查", true,
-        `${wanted.length} 个商品 / ${chunks.length} 个请求（每批 10 个，约 3 请求/秒）`);
-      const found = await collectFlywheelByIds(
-        (chunk) => run(flywheelCategoryListPage,
-          [FLYWHEEL_SLOTS_API, [{
-            pageNo: 1, pageSize: chunk.length, scene: "material_center",
-            condition: JSON.stringify({itemIds: chunk}), orderBys: "", statWindow: "30d",
-            source: "qn_material_center"}], 20000, 300, 1]),
-        chunks, {codeMap, onProgress: progress});
-      const counts = {};
-      for (const label of FLYWHEEL_CATEGORIES) {
-        counts[label] = {listed: found.rows.filter((row) => row.tags.includes(label)).length};
-      }
-      return await report(config, item.rpa_id, {
-        state: "ok",
-        message: `读到 ${found.rows.length}/${wanted.length} 个商品的标签和坑位`
-          + `（${found.batches} 个请求，其中带四个分类标签 `
-          + `${FLYWHEEL_CATEGORIES.map((label) => counts[label].listed).join("/")} 个）`,
-        facts: {rows: found.rows, counts, categories: FLYWHEEL_CATEGORIES,
-          platform_shop_id: payload.platform_shop_id, mode,
-          scan: {asked: wanted.length, batches: found.batches, scanned: found.scanned,
-            dropped: found.dropped},
-        },
-      });
-    }
-    if (mode === "tags") {
+    if (rawMode !== "all") {
       const filters = flywheelCategoryFilters(cfg.model);
       if (filters.some((filter) => !filter.condition)) {
         throw new Error("素材中心的分类配置里认不全这四个分类的筛选条件");
       }
-      progress("分类配置", true, filters.map((filter) =>
+      progress("四分类筛选", true, filters.map((filter) =>
         `${filter.label}=${JSON.stringify(filter.condition)}`).join("｜"));
-      const collected = await collectFlywheelCategories(
+      const tagged = await collectFlywheelCategories(
         (requests) => run(flywheelCategoryListPage,
           [FLYWHEEL_SLOTS_API, requests.map((one) => ({
             pageNo: one.pageNo, pageSize: FLYWHEEL_CATE_PAGE_SIZE, scene: "material_center",
             condition: JSON.stringify(one.condition), orderBys: "", statWindow: "30d",
             source: "qn_material_center"})), 20000, 60, 3]),
         {codeMap, filters, expect, onProgress: progress});
+      const merged = new Map();
+      for (const row of tagged.rows) merged.set(row.product_id, {...row, tags: [...row.tags]});
+      let extra = {rows: [], batches: 0, asked: 0, scanned: 0, dropped: 0};
+      if (wanted.length) {
+        const batch = 10;
+        const chunks = [];
+        for (let start = 0; start < wanted.length; start += batch) {
+          chunks.push(wanted.slice(start, start + batch));
+        }
+        progress("按 GMV 达标商品补全量池", true,
+          `${wanted.length} 个商品 / ${chunks.length} 个请求（每批 10 个，约 3 请求/秒）`);
+        extra = await collectFlywheelByIds(
+          (chunk) => run(flywheelCategoryListPage,
+            [FLYWHEEL_SLOTS_API, [{
+              pageNo: 1, pageSize: chunk.length, scene: "material_center",
+              condition: JSON.stringify({itemIds: chunk}), orderBys: "", statWindow: "30d",
+              source: "qn_material_center"}], 20000, 300, 1]),
+          chunks, {codeMap, onProgress: progress});
+        for (const row of extra.rows) {
+          const existing = merged.get(row.product_id);
+          if (!existing) { merged.set(row.product_id, row); continue; }
+          existing.tags = FLYWHEEL_CATEGORIES.filter(
+            (tag) => existing.tags.includes(tag) || row.tags.includes(tag));
+        }
+      }
+      const rows = [...merged.values()];
+      const counts = {};
+      for (const label of FLYWHEEL_CATEGORIES) {
+        counts[label] = {listed: rows.filter((row) => row.tags.includes(label)).length};
+      }
       return await report(config, item.rpa_id, {
         state: "ok",
-        message: `读到 ${collected.rows.length} 个带标签的商品（按四个分类筛选翻页，共 ${collected.pages} 页）`,
-        facts: {rows: collected.rows, counts: collected.counts, categories: FLYWHEEL_CATEGORIES,
-          platform_shop_id: payload.platform_shop_id, mode,
-          scan: {totals: collected.totals, pages: collected.pages, scanned: collected.scanned},
+        message: `读到 ${rows.length} 个商品（四分类筛选 ${tagged.rows.length} 个 + GMV 达标补充 `
+          + `${extra.rows.length} 个；四类标签 `
+          + `${FLYWHEEL_CATEGORIES.map((label) => counts[label].listed).join("/")} 个｜`
+          + `两段合计 ${44 + extra.batches} 个请求左右）`,
+        facts: {rows, counts, categories: FLYWHEEL_CATEGORIES,
+          platform_shop_id: payload.platform_shop_id, mode: "tags+gmv",
+          scan: {tagged: tagged.rows.length, asked: wanted.length, batches: extra.batches,
+            scanned: tagged.scanned + extra.scanned, dropped: extra.dropped},
         },
       });
     }
@@ -12733,7 +12738,7 @@ async function runFlywheelCategories(item, config, payload) {
         + `${FLYWHEEL_CATEGORIES.map((label) => inventory.counts[label].listed).join("/")} 个｜`
         + `共 ${inventory.pages} 页）`,
       facts: {rows: inventory.rows, counts: inventory.counts, categories: FLYWHEEL_CATEGORIES,
-        platform_shop_id: payload.platform_shop_id, mode,
+        platform_shop_id: payload.platform_shop_id, mode: "all",
         scan: {total: inventory.total, pages: inventory.pages, scanned: inventory.scanned,
           dropped: inventory.dropped},
       },

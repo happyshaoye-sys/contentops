@@ -2083,7 +2083,7 @@ def enqueue_flywheel_categories(connection, shop_id, day, *, shop_name, platform
     ids = [str(one) for one in (product_ids or []) if str(one or "").strip()]
     if ids:
         payload["product_ids"] = ids
-        payload["mode"] = "gmv"
+        payload["mode"] = "tags+gmv"      # 四分类筛选 + GMV 达标补充（2026-12-21 合并两种拉法）
     elif mode:
         payload["mode"] = str(mode)
     stamp = db.now()
