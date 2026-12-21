@@ -10,6 +10,10 @@ let cached = null;   // { status, plan, picked: Set }
 // （2026-12-19 踩过：点「看最近 7 天」预览出 49 条，但紧接着重画把输入框刷回 1，
 //  再点「发布勾选」就按 1 天扫 → 扫到 0 个 → 看着像没反应）。
 let lookbackDraft = null;
+// 扫描目录的草稿值（2026-12-21）：同样的坑——以前目录框只从 service 里返回的 policy 渲染，
+// 刷新/预览/任何一次 paint() 都会把你刚敲进去的目录冲掉，看着像「手动改不了」。
+// 现在目录一改就记在 dirsDraft 里，重画照草稿渲染；没保存时页面上明说「已改，未保存」。
+let dirsDraft = null;
 
 function catalogLine(state) {
   const catalog = state.catalog || {};
@@ -87,8 +91,9 @@ function settingsMarkup(state) {
             "1 = 只看当天；想补发前几天积压就调大（最多 14）。")}
         </div>
         ${field("扫描目录（一行一个）",
-          `<textarea data-vf-dirs rows="5" spellcheck="false">${esc((policy.dirs || []).join("\n"))}</textarea>`,
-          "共享盘/本机绝对路径都行。")}
+          `<textarea data-vf-dirs rows="5" spellcheck="false">${esc((dirsDraft || policy.dirs || []).join("\n"))}</textarea>`,
+          "共享盘/本机绝对路径都行（\\\\服务器\\共享 或 D:\\目录），最多 20 个；改完点「保存设置」才生效。")}
+        <small class="hint" data-vf-dirs-dirty hidden></small>
         <div class="toolbar">
           <button class="btn" type="button" data-act="vf-plan">预览（只扫不发）</button>
           <button class="btn btn-sm" type="button" data-act="vf-plan7"
@@ -208,7 +213,22 @@ export async function render(root, ctx) {
     return;
   }
   lookbackDraft = Number(cached.status?.policy?.lookback_days || 1);
+  dirsDraft = null;   // 每次进页面以服务端存的目录为准；改了才写草稿
 
+  const savedDirs = () => (cached?.status?.policy?.dirs || []);
+  const sameDirs = (left, right) => left.length === right.length
+    && left.every((item, index) => item === right[index]);
+  // 目录改了没保存就明说：以前这里没提示，改完点「预览」一重画又变回旧目录，看着像改不了
+  const paintDirsDirty = () => {
+    const box = root.querySelector("[data-vf-dirs-dirty]");
+    if (!box) return;
+    const draft = dirsDraft || savedDirs();
+    const dirty = !sameDirs(draft, savedDirs());
+    box.hidden = !dirty;
+    box.textContent = dirty
+      ? `目录已改（现在 ${fmt.n(draft.length)} 个，保存着的是 ${fmt.n(savedDirs().length)} 个），还没保存 —— 点「保存设置」才生效`
+      : "";
+  };
   const paint = () => {
     root.innerHTML = `
       <section class="grid" data-video-flywheel>
@@ -217,12 +237,14 @@ export async function render(root, ctx) {
         ${planMarkup(cached.plan)}
         ${recentMarkup(cached.status)}
       </section>`;
+    paintDirsDirty();
   };
   paint();
 
   const section = () => root.querySelector("[data-video-flywheel]");
-  const readDirs = () => (section().querySelector("[data-vf-dirs]")?.value || "")
+  const parseDirs = (text) => String(text || "")
     .split("\n").map((line) => line.trim()).filter(Boolean);
+  const readDirs = () => parseDirs(section().querySelector("[data-vf-dirs]")?.value || "");
   const readLookback = () => Number(
     lookbackDraft || section().querySelector("[data-vf-lookback]")?.value || 1);
   const refresh = async () => {
@@ -246,6 +268,17 @@ export async function render(root, ctx) {
       if (event.target.matches?.("[data-vf-lookback]")) {
         lookbackDraft = Number(event.target.value || 1);
       }
+      if (event.target.matches?.("[data-vf-dirs]")) {
+        // 目录敲完先记草稿（重画不会冲掉），再提示「还没保存」
+        dirsDraft = parseDirs(event.target.value);
+        paintDirsDirty();
+      }
+    });
+    // 边打字边记草稿：不然「预览 / 刷新」那一下会把你正在敲的目录冲回旧值
+    root.addEventListener("input", (event) => {
+      if (!event.target.matches?.("[data-vf-dirs]")) return;
+      dirsDraft = parseDirs(event.target.value);
+      paintDirsDirty();
     });
   }
   guard(root, async (action) => {
@@ -254,11 +287,19 @@ export async function render(root, ctx) {
       if (action === "vf-refresh") {
         await refresh();
       } else if (action === "vf-save") {
-        await api.post("/api/video-flywheel/policy", {
-          shop, dirs: readDirs(), lookback_days: readLookback(),
+        const wanted = readDirs();
+        if (!wanted.length) {
+          toast("至少要有一个视频目录", "warn");
+          return;
+        }
+        const saved = await api.post("/api/video-flywheel/policy", {
+          shop, dirs: wanted, lookback_days: readLookback(),
           at_time: section().querySelector("[data-vf-time]").value.trim() || "23:00",
         });
-        toast("视频飞轮设置已保存", "ok");
+        // 以服务端存下的为准（它会去重、校验绝对路径）
+        dirsDraft = null;
+        lookbackDraft = Number(saved?.policy?.lookback_days || readLookback());
+        toast(`视频飞轮设置已保存（扫描目录 ${fmt.n((saved?.policy?.dirs || wanted).length)} 个）`, "ok");
         await refresh();
       } else if (action === "vf-plan" || action === "vf-plan7") {
         // 「看最近 7 天」= 把回溯天数顺手改成 7 再预览（页面上那个输入框也跟着变）

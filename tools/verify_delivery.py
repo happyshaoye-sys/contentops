@@ -157,6 +157,10 @@ def main() -> int:
         ("contentops/style_catalog.py", "def read_jst", "款号目录：读聚水潭商品资料"),
         ("contentops/style_catalog.py", "def read_sycm", "款号目录：读生意参谋商品表"),
         ("contentops/video_flywheel.py", "paths=None", "视频飞轮：只发勾选的文件"),
+        # 扫描目录「手动改不了」（2026-12-21）：目录框只从保存值渲染，任何一次重画都冲掉刚敲的内容
+        ("web/js/views/videoFlywheel.js", "dirsDraft", "视频飞轮：扫描目录改动静下来存草稿"),
+        ("web/js/views/videoFlywheel.js", "data-vf-dirs-dirty", "视频飞轮：目录改了没保存会明说"),
+        ("contentops/video_flywheel.py", "def _clean_dirs", "视频飞轮：扫描目录可改（校验绝对路径）"),
         # 拉素材分类改成 mtop 整表翻页（2026-12-21）：不再点页面上的四个分类勾选框
         ("product-page-extension/background.js", "mtop.taobao.feeds.material.item.config",
          "素材分类：分类 code 从 config 接口读"),
