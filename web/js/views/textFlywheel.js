@@ -141,7 +141,7 @@ export async function render(root, ctx) {
             ${field("业务日（分类和坑位快照）",
               `<div class="toolbar">${chip("pass", "今天")}${chip("plain", esc(draft.day))}
                 <span data-fw-snapshot></span></div>`,
-              "分类和坑位只能读当天：点「拉素材分类」，读的是「当前 GMV 窗口里达标的商品」的标签和空余坑位（几十个请求，半分钟到两分钟）。往天的记录看下面的执行记录。")}
+              "分类和坑位只能读当天：点「拉素材分类」＝四个分类筛选（拿准四个标签）+ 当前 GMV 窗口里达标商品的补充（拿全量池和坑位），合计约 50~80 个请求 / 2~3 分钟。往天的记录看下面的执行记录。")}
             ${field("GMV 统计截止日",
               `<input type="date" data-fw-gmv-day max="${esc(draft.day)}" value="${esc(draft.gmvDay)}">`,
               "单日只查这一天。近 7 天包含截止日及前 6 天。")}
