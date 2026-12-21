@@ -12222,23 +12222,29 @@ const FLYWHEEL_SLOTS_TTID = "11320@taobao_WEB_9.99.99";
 const FLYWHEEL_SLOTS_PAGE = "https://myseller.taobao.com/home.htm/material-center/material-management?tab=recommend";
 const FLYWHEEL_CATEGORIES = ["搜推高价值", "店铺优选", "超级新品", "重点待新增精选素材"];
 
-/* 2026-12-21 实测（探针 tools/_fw_cate_probe*.py）：
- *   ① 分类 code ↔ 中文名只在 mtop.taobao.feeds.material.item.config 里
- *      （itemCateQuickOptions：highValue/shopRecommend/super；quickOptions：highValueNeedSa）；
- *   ② material.item.list 的每一行自带 itemCateList（该商品的分类 code）与坑位字段
- *      maxSlotLimit / selfContentCount，所以分类与坑位可以一次翻页全拿到；
- *   ③ list 的 condition 塞分类键一律被忽略（试了 30+ 个键名，totalCount 恒为整表），
- *      一次 pageSize 上限 14（≥15 回空 model），末页越界也回空。
- * 于是「拉素材分类」改成整表翻页 + 本地按 itemCateList 归类，不再点页面上的四个勾选框
- * （DOM 方案 2026-12-19~21 四次里失败三次：筛选后表格/分页按钮等待超时）。 */
+/* 2026-12-21 实测（探针 tools/_fw_cate_probe*.py + 抓包 tools/_fw_cate_capture.py）：
+ *   ① 分类 code ↔ 中文名在 mtop.taobao.feeds.material.item.config 里
+ *      （itemCateQuickOptions：highValue/shopRecommend/super；
+ *        quickOptions：highValueNeedSa → 重点待新增精选素材）；
+ *   ② 按分类筛选的真实请求参数（抓页面自己发的请求拿到的，别再猜）：
+ *      搜推高价值        condition = {"highValue":1}
+ *      店铺优选          condition = {"shopRecommend":1}
+ *      超级新品          condition = {"super":1}
+ *      重点待新增精选素材 condition = {"tags":["highValueNeedSa"]}
+ *      其余参数：pageSize=10、orderBys=""、statWindow="30d"、source="qn_material_center"；
+ *   ③ 每行自带坑位 maxSlotLimit / selfContentCount，所以筛选翻页就够，不必扫整表；
+ *   ④ 整表的 condition 里塞分类键（值是数组/字符串那类写法）会被忽略，且 pageSize 上限 14。
+ * 为什么不能整表扫：2026-12-21 整表翻页（11289 ÷ 14 = 807 页）直接把千牛打到
+ * 「亲，访问太频繁，请稍后重试。」；按分类筛选后四个分类合计只要 27+5+1+11 = 44 页。 */
 const FLYWHEEL_CATE_CONFIG_API = "mtop.taobao.feeds.material.item.config";
 const FLYWHEEL_CATE_SCENE = {scene: "material_center", source: "qn_material_center"};
-const FLYWHEEL_CATE_PAGE_SIZE = 14;
-const FLYWHEEL_CATE_WAVE = 42;      // 每次注入页面读多少页（内部 4 并发）
-const FLYWHEEL_CATE_DEADLINE = 10 * 60 * 1000;
-// 兜底映射：config 读不到某个分类时用它顶上（名字必须和 FLYWHEEL_CATEGORIES 一致）
-const FLYWHEEL_CATE_CODES = [["highValue", "搜推高价值"], ["shopRecommend", "店铺优选"],
-  ["super", "超级新品"], ["highValueNeedSa", "重点待新增精选素材"]];
+const FLYWHEEL_CATE_PAGE_SIZE = 10;
+const FLYWHEEL_CATE_WAVE = 10;      // 每次注入页面读多少页（内部 3 并发）
+const FLYWHEEL_CATE_DEADLINE = 6 * 60 * 1000;
+// 兜底映射：config 读不到某个分类时用它顶上（kind=quick 走 tags 筛选，cate 走 {code:1}）
+const FLYWHEEL_CATE_CODES = [["highValue", "搜推高价值", "cate"],
+  ["shopRecommend", "店铺优选", "cate"], ["super", "超级新品", "cate"],
+  ["highValueNeedSa", "重点待新增精选素材", "quick"]];
 
 /** config 的 itemCateQuickOptions / quickOptions → Map(分类 code → 中文分类名)，只留四个分类。 */
 function flywheelCategoryMap(model) {
@@ -12256,10 +12262,41 @@ function flywheelCategoryMap(model) {
   return map;
 }
 
-/** 列表的一行 → 分类快照的一行（不带四个分类标签的返回 null）。 */
-function flywheelCategoryRow(raw, map) {
+/** 四个分类各自的筛选条件（顺序同 FLYWHEEL_CATEGORIES）。condition 是照着抓包抄的真参数：
+ *  分类码在 itemCateQuickOptions 里的用 {code:1}；在 quickOptions 里的用 {"tags":[code]}。 */
+function flywheelCategoryFilters(model) {
+  const byLabel = new Map();
+  const add = (code, name, kind) => {
+    const label = String(name || "").trim();
+    if (!code || byLabel.has(label) || !FLYWHEEL_CATEGORIES.includes(label)) return;
+    byLabel.set(label, kind === "quick" ? {tags: [code]} : {[code]: 1});
+  };
+  for (const entry of (model && model.itemCateQuickOptions) || []) {
+    add(String((entry && entry.code) || "").trim(), (entry && entry.name) || "", "cate");
+  }
+  for (const entry of (model && model.quickOptions) || []) {
+    add(String((entry && entry.code) || "").trim(), (entry && entry.name) || "", "quick");
+  }
+  for (const [code, name, kind] of FLYWHEEL_CATE_CODES) add(code, name, kind);
+  return FLYWHEEL_CATEGORIES.map((label) => ({label, condition: byLabel.get(label) || null}));
+}
+
+/** config 里每个分类自己报的条数（用来交叉校验读回来的行数，可选）。 */
+function flywheelCategoryExpect(model) {
+  const expect = {};
+  for (const entry of [...((model && model.itemCateQuickOptions) || []), ...((model && model.quickOptions) || [])]) {
+    const label = String((entry && entry.name) || "").trim();
+    const count = Number(entry && entry.count);
+    if (FLYWHEEL_CATEGORIES.includes(label) && Number.isFinite(count)) expect[label] = count;
+  }
+  return expect;
+}
+
+/** 列表的一行 → 分类快照的一行。label = 这一行是从哪个分类筛出来的（权威来源），
+ *  itemCateList 里若还带别的分类就取并集。坑位读不到返回 null。 */
+function flywheelCategoryRow(raw, label, map) {
   const codes = Array.isArray(raw && raw.itemCateList) ? raw.itemCateList : [];
-  const tags = FLYWHEEL_CATEGORIES.filter((name) =>
+  const tags = FLYWHEEL_CATEGORIES.filter((name) => name === label ||
     codes.some((code) => map.get(String(code)) === name));
   if (!tags.length) return null;
   const product_id = String((raw && raw.itemId) != null ? raw.itemId : "").trim();
@@ -12273,66 +12310,92 @@ function flywheelCategoryRow(raw, map) {
   return {product_id, used_slots: Math.min(usedRaw, limit), max_slots: limit, tags};
 }
 
-/** 整表翻页归类：readWave([页号…]) → 与页号等长的 [{ok, why, model}]。
- *  model = {data: [行…], totalCount}。失败页重试一次，仍有失败就报错（宁可失败也不要残缺快照）。 */
+/** 按分类筛选翻页收集。readWave([{label, condition, pageNo}…]) → 等长的 [{ok, why, model}]，
+ *  model = {data:[行…], totalCount}。
+ *  每个分类先读第 1 页拿 totalCount/pageCount，再翻剩下的页；失败页重试一次，
+ *  仍有失败就报错（宁可失败也不要写残缺快照）；读回来的行数还跟 config 报的条数对账。 */
 async function collectFlywheelCategories(readWave, options = {}) {
   const pageSize = Number(options.pageSize) || FLYWHEEL_CATE_PAGE_SIZE;
   const wave = Number(options.wave) || FLYWHEEL_CATE_WAVE;
+  const filters = options.filters || flywheelCategoryFilters(null);
   const map = options.codeMap || flywheelCategoryMap(null);
+  const expect = options.expect || {};
   const onProgress = typeof options.onProgress === "function" ? options.onProgress : () => {};
   const deadline = Date.now() + (Number(options.deadline) || FLYWHEEL_CATE_DEADLINE);
   const byId = new Map();
+  const listed = {};
+  const totals = {};
   let scanned = 0;
-  let total = 0;
-  let pages = 1;
+  let pages = 0;
   const why = (reply, fallback) => String((reply && reply.why) || fallback || "无返回").slice(0, 120);
-  const absorb = (reply) => {
-    const list = (reply && reply.model && Array.isArray(reply.model.data) && reply.model.data) || [];
-    for (const raw of list) {
+  const absorb = (label, reply) => {
+    const rows = (reply && reply.model && Array.isArray(reply.model.data) && reply.model.data) || [];
+    for (const raw of rows) {
       scanned += 1;
-      const row = flywheelCategoryRow(raw, map);
+      const row = flywheelCategoryRow(raw, label, map);
       if (!row) continue;
+      listed[label] = (listed[label] || 0) + 1;
       const existing = byId.get(row.product_id);
       if (!existing) { byId.set(row.product_id, row); continue; }
       existing.tags = FLYWHEEL_CATEGORIES.filter(
         (tag) => existing.tags.includes(tag) || row.tags.includes(tag));
     }
-    return list.length;
+    return rows.length;
   };
-  const head = (await readWave([1])) || [];
-  if (!head[0] || !head[0].ok) throw new Error(`素材中心商品列表第 1 页读不到：${why(head[0])}`);
-  const firstRows = absorb(head[0]);
-  total = Number((head[0].model && head[0].model.totalCount) || 0);
-  if (!total) throw new Error("素材中心商品列表没有给出商品总数");
-  pages = Math.max(1, Math.ceil(total / (firstRows || pageSize)));
-  onProgress(`第 1/${pages} 页`, true, `整表 ${total} 个商品｜已归类 ${byId.size} 个`);
-  for (let start = 2; start <= pages; start += wave) {
-    if (Date.now() > deadline) {
-      throw new Error(`翻素材中心超时（读到第 ${start - 1}/${pages} 页，已归类 ${byId.size} 个）`);
-    }
-    const batch = [];
-    for (let no = start; no <= Math.min(pages, start + wave - 1); no += 1) batch.push(no);
-    const replies = (await readWave(batch)) || [];
-    for (let index = 0; index < batch.length; index += 1) {
-      const reply = replies[index];
-      if (reply && reply.ok) { absorb(reply); continue; }
-      const retry = ((await readWave([batch[index]])) || [])[0];
-      if (retry && retry.ok) { absorb(retry); continue; }
-      throw new Error(`素材中心第 ${batch[index]} 页读不到：${why(retry || reply)}`);
-    }
-    onProgress(`第 ${batch[0]}–${batch[batch.length - 1]}/${pages} 页`, true,
-      `已归类 ${byId.size} 个商品（扫过 ${scanned} 行）`);
+  const missing = filters.filter((filter) => !filter.condition);
+  if (missing.length) {
+    throw new Error(`认不出这些分类怎么筛：${missing.map((filter) => filter.label).join("、")}`);
   }
-  // 整表扫完一行带标签的都没有，说明平台字段变了：报错，别写一份空快照
-  // （空快照会让飞轮按「没有分类」跑，看着像成功）
-  if (!byId.size) {
-    throw new Error(`整表 ${total} 个商品扫完没有一行带分类标签（itemCateList 字段可能变了）`);
+  // 四个分类的第 1 页一起读
+  const heads = (await readWave(filters.map((filter) => ({
+    label: filter.label, condition: filter.condition, pageNo: 1})))) || [];
+  const plans = filters.map((filter, index) => {
+    const reply = heads[index];
+    if (!reply || !reply.ok) throw new Error(`${filter.label} 第 1 页读不到：${why(reply)}`);
+    const got = absorb(filter.label, reply);
+    const total = Number((reply.model && reply.model.totalCount) || 0);
+    const size = got || pageSize;
+    pages += Math.max(1, total ? Math.ceil(total / size) : 1);
+    totals[filter.label] = total;
+    return {...filter, total, pages: Math.max(1, total ? Math.ceil(total / size) : 1)};
+  });
+  onProgress("分类第 1 页", true,
+    plans.map((plan) => `${plan.label} ${plan.total} 个`).join("｜"));
+  for (const plan of plans) {
+    for (let start = 2; start <= plan.pages; start += wave) {
+      if (Date.now() > deadline) {
+        throw new Error(`翻素材中心超时（${plan.label} 读到第 ${start - 1}/${plan.pages} 页）`);
+      }
+      const batch = [];
+      for (let no = start; no <= Math.min(plan.pages, start + wave - 1); no += 1) batch.push(no);
+      const replies = (await readWave(batch.map((no) => ({
+        label: plan.label, condition: plan.condition, pageNo: no})))) || [];
+      for (let index = 0; index < batch.length; index += 1) {
+        const reply = replies[index];
+        if (reply && reply.ok) { absorb(plan.label, reply); continue; }
+        const retry = ((await readWave([{label: plan.label, condition: plan.condition,
+          pageNo: batch[index]}])) || [])[0];
+        if (retry && retry.ok) { absorb(plan.label, retry); continue; }
+        throw new Error(`${plan.label} 第 ${batch[index]} 页读不到：${why(retry || reply)}`);
+      }
+      onProgress(`${plan.label} 第 ${batch[0]}–${batch[batch.length - 1]}/${plan.pages} 页`, true,
+        `该分类已读 ${listed[plan.label] || 0}/${plan.total} 个`);
+    }
   }
+  // 和平台自己报的条数对账：对不上说明有页没读到或平台字段变了，不能当成功
   const counts = {};
+  const mismatch = [];
   for (const label of FLYWHEEL_CATEGORIES) {
-    counts[label] = {listed: [...byId.values()].filter((row) => row.tags.includes(label)).length};
+    const got = listed[label] || 0;
+    counts[label] = {listed: got, total: totals[label] || 0,
+      ...(expect[label] != null ? {expected: expect[label]} : {})};
+    if (expect[label] != null && got !== expect[label]) {
+      mismatch.push(`${label} 读到 ${got} 个（平台报 ${expect[label]} 个）`);
+    }
   }
-  return {rows: [...byId.values()], counts, total, pages, scanned};
+  if (mismatch.length) throw new Error(`分类对不上账：${mismatch.join("；")}`);
+  if (!byId.size) throw new Error("四个分类一个商品都没读到（素材中心的分类条件可能变了）");
+  return {rows: [...byId.values()], counts, totals, pages, scanned};
 }
 
 /** 页面里读分类配置 + 核对店铺身份（lib.mtop 可能还没加载完，轮询等它出来）。 */
@@ -12443,12 +12506,6 @@ async function runFlywheelCategories(item, config, payload) {
   };
   try {
     if (!payload.shop_name) throw new Error("缺少要核对的店铺名称");
-    // 2026-12-21 实测：整表翻页（11289 个商品 ÷ 14 = 807 页）会触发平台
-    // 「亲，访问太频繁，请稍后重试。」。默认关掉，除非明确传 full_scan=true。
-    if (payload.full_scan !== true) {
-      throw new Error("整表翻页会触发平台风控（2026-12-21 实测 807 页被打限），已停用；"
-        + "下一步改成「按分类筛选后只翻几十页」");
-    }
     tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
     const loaded = await waitForTab(tab.id, 25000);
     if (!samePath(loaded.url, FLYWHEEL_SLOTS_PAGE)) {
@@ -12463,22 +12520,25 @@ async function runFlywheelCategories(item, config, payload) {
       [FLYWHEEL_CATE_CONFIG_API, FLYWHEEL_CATE_SCENE, payload.shop_name, 20000]);
     if (!cfg || !cfg.ok) throw new Error(`分类配置读不到：${String((cfg && cfg.why) || "无返回").slice(0, 120)}`);
     const codeMap = flywheelCategoryMap(cfg.model);
-    if (codeMap.size < FLYWHEEL_CATEGORIES.length) {
-      throw new Error(`素材中心的分类配置只认出 ${codeMap.size} 个分类（要 ${FLYWHEEL_CATEGORIES.length} 个）`);
+    const filters = flywheelCategoryFilters(cfg.model);
+    if (filters.some((filter) => !filter.condition)) {
+      throw new Error("素材中心的分类配置里认不全这四个分类的筛选条件");
     }
-    progress("分类配置", true, `${[...codeMap.entries()].map(([code, name]) => `${code}=${name}`).join("｜")}`);
+    progress("分类配置", true, filters.map((filter) =>
+      `${filter.label}=${JSON.stringify(filter.condition)}`).join("｜"));
     const collected = await collectFlywheelCategories(
-      (pages) => run(flywheelCategoryListPage,
-        [FLYWHEEL_SLOTS_API, pages.map((no) => ({
-          pageNo: no, pageSize: FLYWHEEL_CATE_PAGE_SIZE, scene: "material_center",
-          condition: "{}", orderBys: "", source: "qn_material_center"})), 20000]),
-      {codeMap, onProgress: progress});
+      (requests) => run(flywheelCategoryListPage,
+        [FLYWHEEL_SLOTS_API, requests.map((one) => ({
+          pageNo: one.pageNo, pageSize: FLYWHEEL_CATE_PAGE_SIZE, scene: "material_center",
+          condition: JSON.stringify(one.condition), orderBys: "", statWindow: "30d",
+          source: "qn_material_center"})), 20000]),
+      {codeMap, filters, expect: flywheelCategoryExpect(cfg.model), onProgress: progress});
     await report(config, item.rpa_id, {
       state: "ok",
-      message: `读到 ${collected.rows.length} 个带标签的商品（整表 ${collected.total} 个，扫了 ${collected.pages} 页）`,
+      message: `读到 ${collected.rows.length} 个带标签的商品（按四个分类筛选翻页，共 ${collected.pages} 页）`,
       facts: {rows: collected.rows, counts: collected.counts, categories: FLYWHEEL_CATEGORIES,
         platform_shop_id: payload.platform_shop_id,
-        scan: {total: collected.total, pages: collected.pages, scanned: collected.scanned}},
+        scan: {totals: collected.totals, pages: collected.pages, scanned: collected.scanned}},
     });
   } catch (error) {
     await report(config, item.rpa_id, {

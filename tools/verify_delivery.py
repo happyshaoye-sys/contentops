@@ -165,6 +165,11 @@ def main() -> int:
          "素材分类：整表翻页收集（失败页重试，不写残缺快照）"),
         ("product-page-extension/background.js", "function flywheelCategoryListPage",
          "素材分类：页面 mtop 批量翻页"),
+        ("product-page-extension/background.js", "function flywheelCategoryFilters",
+         "素材分类：四个分类各自的筛选条件（照抓包抄的真参数）"),
+        ("product-page-extension/background.js", "statWindow", "素材分类：请求带 statWindow=30d"),
+        ("product-page-extension/background.js", "flywheelCategoryExpect",
+         "素材分类：和平台自己报的条数对账"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path
