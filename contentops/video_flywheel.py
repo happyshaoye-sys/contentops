@@ -436,7 +436,8 @@ def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, r
         path = item["path"]
         try:
             imported = videos.import_local(
-                connection, [{"path": path, "product_id": item["product_id"]}], shop_id=shop)
+                connection, [{"path": path, "product_id": item["product_id"]}], shop_id=shop,
+                source="video_flywheel")
         except Exception as error:  # noqa: BLE001 - 单个文件坏了不能拖垮整批
             failed.append({"path": path, "reason": f"导入失败：{error}"})
             _record_file(connection, shop, day, item, "", "failed", f"导入失败：{error}")
@@ -447,6 +448,10 @@ def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, r
             _record_file(connection, shop, day, item, "", "skip", reason)
             continue
         video_id = imported["imported"][0]["video_id"]
+        # 之前「本地导入」进来的同一个文件也标成视频飞轮：视频仓库能按来源筛出这批
+        connection.execute(
+            "UPDATE video_assets SET source='video_flywheel' WHERE path=? AND source='local_import'",
+            (path,))
         try:
             # videos.publish 自己会 BEGIN IMMEDIATE：先提交上面的登记事务，不然报
             # 「cannot start a transaction within a transaction」
@@ -467,6 +472,15 @@ def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, r
             reason = (published["skipped"] or [{}])[0].get("reason", "没排队")
             failed.append({"path": path, "reason": reason})
             _record_file(connection, shop, day, item, video_id, "skip", reason)
+            # 同时把这一行在结果里改成「跳过 + 原因」：文案被拦的条目要能在页面上看到，
+            # 才好点「按商品标题重写被拦文案」
+            for entry in summary["files"]:
+                if entry["path"] == path:
+                    entry["action"] = "skip"
+                    entry["reason"] = reason
+                    break
+    summary["matched"] = sum(1 for item in summary["files"] if item["action"] == "publish")
+    summary["skipped"] = sum(1 for item in summary["files"] if item["action"] != "publish")
     summary["queued"] = queued
     summary["failed"] = failed
     summary["dry_run"] = bool(dry_run)
@@ -484,6 +498,82 @@ def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, r
                  f"视频飞轮：{len(failed)} 条没发出去（" + "；".join(
                      f"{Path(row['path']).name[:24]}→{row['reason'][:40]}" for row in failed[:3]) + "）")
     return summary
+
+
+def rewrite_copy(connection, shop, paths=None):
+    """按商品标题重写视频文案（文案面料/品类检查过不去的那些条）。
+
+    被拦的典型原因：视频文案是素材大师「看图写话」写的（比如标题写「羊羔毛」而商品是「仿羊羔毛」），
+    页面提示「可以点『按商品标题重写文案』」，这里就是那个按钮：
+      用商品标题的画像重写 3 套，挑一套过得了 copy_guard 的写回 video_assets，
+      再把飞轮记录标成「可再发」，下次点发布就会带上新文案。
+    """
+    from . import copy_writer, scene_planner
+
+    ensure_tables(connection)
+    wanted = [str(item) for item in (paths or []) if str(item or "").strip()]
+    rows = connection.execute(
+        "SELECT path, product_id, status, reason FROM video_flywheel_files"
+        " ORDER BY updated_at DESC").fetchall()
+    targets = [row for row in rows if row["product_id"]
+               and "文案" in str(row["reason"] or "")
+               and (not wanted or row["path"] in wanted)]
+    rewritten, skipped = [], []
+    for row in targets:
+        path, product_id = row["path"], str(row["product_id"])
+        title = copy_guard.product_title(product_id, shop, connection, fresh=True)
+        if not title:
+            skipped.append({"path": path, "reason": "商品没有标题，先用聚水潭/生意参谋补标题"})
+            continue
+        asset = connection.execute("SELECT video_id FROM video_assets WHERE path=?",
+                                   (path,)).fetchone()
+        if asset is None:
+            skipped.append({"path": path, "reason": "视频还没登记进视频仓库"})
+            continue
+        profile = scene_planner.profile_from_title(title)
+        variants = copy_writer.write(profile, [], 6, seed=f"video-flywheel|{product_id}|{path}")
+        picked = None
+        for variant in variants:
+            if not copy_guard.problems(title, variant["title"], variant["body"], variant["topics"]):
+                picked = variant
+                break
+        if picked is None:
+            skipped.append({"path": path, "reason": "重写后仍过不了文案检查"})
+            continue
+        connection.execute(
+            "UPDATE video_assets SET title=?, caption=?, topics=? WHERE video_id=?",
+            (picked["title"][:60], picked["body"][:1000],
+             json.dumps(picked["topics"], ensure_ascii=False), asset["video_id"]))
+        connection.execute(
+            "UPDATE video_flywheel_files SET reason=?, updated_at=? WHERE path=?",
+            ("文案已按商品标题重写，重新发布即可", db.now(), path))
+        rewritten.append({"path": path, "title": picked["title"]})
+    if rewritten:
+        db.log(connection, shop, "local", "视频飞轮 · 按商品标题重写文案", "完成",
+               detail=f"重写 {len(rewritten)} 条｜跳过 {len(skipped)} 条")
+    return {"rewritten": rewritten, "skipped": skipped}
+
+
+def mark_published(connection, video_id, published, receipt=""):
+    """光合结果回写到飞轮记录：排队态 → 已发布 / 失败（带作品号）。
+
+    调用方是 engine.finish_content_publish（视频仓库里本地导入的视频走那条回执）。
+    """
+    ensure_tables(connection)
+    row = connection.execute("SELECT path, status FROM video_flywheel_files WHERE video_id=?",
+                             (str(video_id or ""),)).fetchone()
+    if row is None:
+        row = connection.execute(
+            "SELECT f.path, f.status FROM video_flywheel_files f JOIN video_assets a"
+            " ON a.path=f.path WHERE a.video_id=?", (str(video_id or ""),)).fetchone()
+    if row is None:
+        return False
+    status = "published" if published else "failed"
+    connection.execute(
+        "UPDATE video_flywheel_files SET status=?, reason=?, updated_at=? WHERE path=?",
+        (status, (f"{receipt}" if receipt else ("光合已发布" if published else "光合发布失败"))[:300],
+         db.now(), row["path"]))
+    return True
 
 
 def _record_file(connection, shop, day, item, video_id, status, reason):
@@ -596,6 +686,7 @@ def status(connection, shop):
         "recent": files,
         "counts": {
             "queued": sum(1 for row in files if row["status"] == "queued"),
+            "published": sum(1 for row in files if row["status"] == "published"),
             "checked": sum(1 for row in files if row["status"] == "checked"),
             "failed": sum(1 for row in files if row["status"] == "failed"),
             "skip": sum(1 for row in files if row["status"] == "skip"),

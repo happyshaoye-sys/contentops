@@ -26,7 +26,8 @@ function catalogLine(state) {
 }
 
 const RESULT_CHIP = {
-  queued: ["pass", "已发光合"], checked: ["plain", "只填不发"], publish: ["pass", "待发"],
+  queued: ["pass", "已发光合"], published: ["pass", "已发布"],
+  checked: ["plain", "只填不发"], publish: ["pass", "待发"],
   failed: ["fail", "失败"], skip: ["warn", "跳过"],
 };
 
@@ -132,6 +133,8 @@ function planMarkup(plan) {
           <button class="btn btn-sm" type="button" data-act="vf-pick-all">全选可发（${fmt.n(publishable(plan).length)}）</button>
           <button class="btn btn-sm" type="button" data-act="vf-pick-none">清空勾选</button>
           <button class="btn btn-primary btn-sm" type="button" data-act="vf-run-picked">发布勾选</button>
+          ${blockedCopy(plan).length ? `<button class="btn btn-sm" type="button" data-act="vf-rewrite"
+            title="被「文案和商品不符」拦下的那几条，按商品标题重写文案">按商品标题重写被拦文案（${fmt.n(blockedCopy(plan).length)}）</button>` : ""}
           <span class="hint" data-vf-picked>已勾选 ${fmt.n(pickedOf(plan).length)} 条</span>
         </div>` : ""}
         ${table([
@@ -159,26 +162,30 @@ function pickedOf(plan) {
   return publishable(plan).filter((row) => picked.has(row.path)).map((row) => row.path);
 }
 
+/** 被「文案和商品不符」拦下的条（「按商品标题重写被拦文案」按钮用）。 */
+function blockedCopy(plan) {
+  return (plan?.files || []).filter((row) => String(row.reason || "").includes("文案和商品不符"));
+}
+
 function recentMarkup(state) {
-  const rows = (state.recent || []).map((row) => ({
-    ...row, name: String(row.path || "").split(/[\\/]/).pop(),
-    at: String(row.updated_at || "").slice(5, 16).replace("T", " "),
-  }));
+  // 2026-12-19 运营定了：视频飞轮只做「扫描 + 发布」的入口，发出去的每一条明细放视频仓库看
+  // （视频仓库里本来就有 video_assets / video_targets / 光合状态回采）。这里只留一句指路 + 今日跑批。
+  const counts = state.counts || {};
   return `
     <div class="card">
-      <div class="card-head"><div><h3>最近处理过的视频</h3>
-        <p>同一个文件只发一次（按文件路径记着），所以重跑不会重复发光合。</p>
+      <div class="card-head"><div><h3>发布明细去哪看</h3>
+        <p>视频飞轮只负责扫目录和排队发光合；已经发出去的每一条（来源 = <strong>视频飞轮</strong>）、
+          光合状态（已提交／已发布／失败）和回采都在「视频仓库」里看。</p>
       </div></div>
       <div class="card-body">
-        ${table([
-          { label: "处理时间", key: "at" },
-          { label: "文件名", render: (row) => `<span class="truncate" title="${esc(row.path)}">${esc(row.name)}</span>` },
-          { label: "款号", render: (row) => esc(row.style_code || "—") },
-          { label: "商品 ID", render: (row) => esc(row.product_id || "—") },
-          { label: "近 7 日 GMV", render: (row) => esc(row.gmv || "—"), align: "right" },
-          { label: "结果", render: resultChip },
-          { label: "原因", render: (row) => esc(row.reason || "") },
-        ], rows, { empty: "还没有处理过任何视频" })}
+        <div class="toolbar">
+          ${chip("plain", `已发光合 ${fmt.n(counts.queued || 0)} 条`)}
+          ${chip("pass", `已发布 ${fmt.n(counts.published || 0)} 条`)}
+          ${chip("fail", `失败 ${fmt.n(counts.failed || 0)} 条`)}
+          ${chip("warn", `跳过 ${fmt.n(counts.skip || 0)} 条`)}
+          <button class="btn btn-sm" type="button" data-act="vf-goto-videos">去视频仓库看</button>
+        </div>
+        <small class="hint">同一个文件只发一次（按文件路径记着），重跑不会重复发光合。</small>
       </div>
     </div>`;
 }
@@ -270,6 +277,20 @@ export async function render(root, ctx) {
         } else {
           toast(`扫到 ${fmt.n(cached.plan.scanned)} 个视频，能发 ${fmt.n(cached.plan.matched)} 条`, "ok");
         }
+      } else if (action === "vf-rewrite") {
+        const paths = blockedCopy(cached.plan).map((row) => row.path);
+        if (!paths.length) {
+          toast("当前没有被文案拦下的条目", "warn");
+          return;
+        }
+        const result = await api.post("/api/video-flywheel/rewrite", { shop, paths });
+        const done = (result.rewritten || []).length;
+        const skipped = (result.skipped || []).length;
+        toast(`按商品标题重写了 ${fmt.n(done)} 条文案${skipped ? `，${fmt.n(skipped)} 条没改成（看日志）` : ""}；`
+          + "重新点一次「预览 / 立即跑一次」再发", done ? "ok" : "warn");
+        await refresh();
+      } else if (action === "vf-goto-videos") {
+        location.hash = "#videos";
       } else if (action === "vf-catalog") {
         const result = await api.post("/api/video-flywheel/catalog", { shop });
         const catalog = result.catalog || {};

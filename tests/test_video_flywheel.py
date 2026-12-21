@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import unittest
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +17,10 @@ from contentops import db, flywheel, video_flywheel, videos  # noqa: E402
 
 CHINA_TZ = timezone(timedelta(hours=8))
 SHOP = "shop_a"
-DAY = "2026-12-19"
+# 业务日跟着「今天」走：这些用例是按文件 mtime 判断在不在扫描窗口里的，
+# 写死日期一跨天就假失败（2026-12-19 真踩过）。
+DAY = video_flywheel.business_day()
+GMV_DAY = (date.fromisoformat(DAY) - timedelta(days=1)).isoformat()
 
 
 def make_connection():
@@ -124,8 +127,9 @@ class PlanTest(unittest.TestCase):
         for product_id in ("1085430147946", "1091092826503", "1106735834470"):
             self.connection.execute(
                 "INSERT INTO flywheel_gmv (shop_id, day, product_id, gmv, updated_at)"
-                " VALUES (?, '2026-12-18', ?, ?, ?)",
-                (SHOP, product_id, 20911.32 if product_id == "1085430147946" else 1500.0, db.now()))
+                " VALUES (?, ?, ?, ?, ?)",
+                (SHOP, GMV_DAY, product_id,
+                 20911.32 if product_id == "1085430147946" else 1500.0, db.now()))
         self.folder = self.root / "12.19"
         self.folder.mkdir()
         self.now = datetime.now(CHINA_TZ).timestamp()
@@ -235,10 +239,10 @@ class RunTest(unittest.TestCase):
             " VALUES (?, '1091092826503', 'B1476F56262', ?)", (SHOP, db.now()))
         self.connection.execute(
             "INSERT INTO flywheel_gmv (shop_id, day, product_id, gmv, updated_at)"
-            " VALUES (?, '2026-12-18', '1085430147946', 20911.32, ?)", (SHOP, db.now()))
+            " VALUES (?, ?, '1085430147946', 20911.32, ?)", (SHOP, GMV_DAY, db.now()))
         self.connection.execute(
             "INSERT INTO flywheel_gmv (shop_id, day, product_id, gmv, updated_at)"
-            " VALUES (?, '2026-12-18', '1091092826503', 1584.23, ?)", (SHOP, db.now()))
+            " VALUES (?, ?, '1091092826503', 1584.23, ?)", (SHOP, GMV_DAY, db.now()))
         self.connection.execute(
             "INSERT INTO tasks (task_id, product_id, title, updated_at)"
             " VALUES ('t1', '1085430147946', 'BasicHouse/百家好羊毛混纺短外套女秋冬', ?)", (db.now(),))
@@ -246,6 +250,11 @@ class RunTest(unittest.TestCase):
         self.folder.mkdir()
         self.video = self.folder / "吕媛_抖音B1476F56262抖音AI冬日穿搭12月19日.mp4"
         self.video.write_bytes(b"fake-mp4-bytes")
+        # 标题缓存是模块级的：上一条用例写进去的「仿羊羔毛」标题会漏到下一条，先清干净
+        video_flywheel.copy_guard._TITLE_CACHE.clear()
+        video_flywheel.copy_guard._MISS_CACHE.clear()
+        self.addCleanup(video_flywheel.copy_guard._TITLE_CACHE.clear)
+        self.addCleanup(video_flywheel.copy_guard._MISS_CACHE.clear)
 
     def test_run_registers_and_queues_guanghe_video(self):
         summary = video_flywheel.run(self.connection, SHOP, DAY, dry_run=False,
@@ -273,6 +282,49 @@ class RunTest(unittest.TestCase):
         self.assertEqual((row["status"], row["product_id"], row["style_code"]),
                          ("queued", "1085430147946", "B1476F56262"))
         self.assertEqual(row["gmv"], "20911.32")
+
+    def test_copy_block_is_visible_and_rewrite_fixes_it(self):
+        """文案被「仿羊羔毛」这类检查拦下时：结果里要能看到原因，并能按商品标题重写后再发。"""
+        self.connection.execute("DELETE FROM tasks")
+        self.connection.execute(
+            "INSERT INTO tasks (task_id, product_id, title, updated_at)"
+            " VALUES ('t2', '1085430147946', 'Basic House/百家好仿羊羔毛短外套女秋冬', ?)",
+            (db.now(),))
+        # 视频仓库里的文案来自素材大师「看图写话」：把「仿羊羔毛」写成「羊羔毛」
+        self.connection.execute(
+            "INSERT INTO buyershow_items (run_id, product_id, copies, updated_at)"
+            " VALUES ('old', '1085430147946', ?, ?)",
+            (json.dumps([{"title": "复古羊羔毛短外套", "body": "软糯厚实的羊羔毛质感，很显瘦。",
+                          "topics": ["#羊羔毛外套"]}], ensure_ascii=False), db.now()))
+        blocked = video_flywheel.run(self.connection, SHOP, DAY, dry_run=False, lookback_days=1,
+                                     dirs=[str(self.root)])
+        self.assertEqual(len(blocked["queued"]), 0)
+        row = next(item for item in blocked["files"] if item["path"] == str(self.video))
+        self.assertEqual(row["action"], "skip")
+        self.assertIn("文案和商品不符", row["reason"], "被拦的条目要能在结果里看到")
+        self.assertIn("羊羔毛", row["reason"])
+
+        result = video_flywheel.rewrite_copy(self.connection, SHOP, [str(self.video)])
+        self.assertEqual(len(result["rewritten"]), 1, "应该能按商品标题重写出一套过检的文案")
+        asset = self.connection.execute(
+            "SELECT title, caption FROM video_assets WHERE path=?", (str(self.video),)).fetchone()
+        self.assertNotIn("羊毛", asset["title"])
+        retry = video_flywheel.run(self.connection, SHOP, DAY, dry_run=False, lookback_days=1,
+                                   dirs=[str(self.root)], rescan=True)
+        self.assertEqual(len(retry["queued"]), 1, "重写之后应该就能发出去了")
+
+    def test_published_result_writes_back_to_the_record(self):
+        video_flywheel.run(self.connection, SHOP, DAY, dry_run=False, lookback_days=1,
+                           dirs=[str(self.root)])
+        asset = self.connection.execute(
+            "SELECT video_id FROM video_assets WHERE path=?", (str(self.video),)).fetchone()
+        self.assertTrue(video_flywheel.mark_published(
+            self.connection, asset["video_id"], True, "光合作品 123456"))
+        row = self.connection.execute(
+            "SELECT status, reason FROM video_flywheel_files WHERE path=?",
+            (str(self.video),)).fetchone()
+        self.assertEqual(row["status"], "published", "光合结果要回写到飞轮记录")
+        self.assertIn("光合作品 123456", row["reason"])
 
     def test_picked_paths_widen_the_window_so_they_are_never_dropped(self):
         """勾了老成片但页面把回溯天数传成 1：服务端要按勾选文件自己的时间把窗口撑开。"""

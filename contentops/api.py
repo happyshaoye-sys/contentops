@@ -1421,6 +1421,22 @@ def video_flywheel_run():
     return jsonify(ok=True, **result)
 
 
+@bp.post("/api/video-flywheel/rewrite")
+def video_flywheel_rewrite():
+    """按商品标题重写被文案检查拦下的视频文案。body: {shop?, paths?}"""
+    payload = json_payload()
+    shop = payload.get("shop") or const.DEFAULT_SHOP
+    paths = payload.get("paths")
+    with db.connect() as connection:
+        try:
+            flywheel.validate_shop(connection, shop)
+            result = video_flywheel.rewrite_copy(
+                connection, shop, paths if isinstance(paths, list) else None)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    return jsonify(ok=True, **result)
+
+
 @bp.post("/api/video-flywheel/catalog")
 def video_flywheel_catalog():
     """把款号目录（聚水潭商品资料 + 生意参谋商品表）同步一次。

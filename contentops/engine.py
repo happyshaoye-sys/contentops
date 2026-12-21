@@ -2316,6 +2316,21 @@ def finish_content_publish(connection, row, result):
         connection.execute(
             "UPDATE tasks SET status='published', receipt=?, published_at=?, updated_at=? WHERE id=?",
             (receipt[:200], db.now(), db.now(), task_id))
+    # 2026-12-19：视频仓库 / 视频飞轮「本地导入」的视频，光合结果也要回写 ——
+    # 原来这里只回写买家秀篇，那批视频的坑位状态和飞轮记录一直停在「已排队」。
+    if payload.get("do_submit") and not buyershow_ref.get("run_id"):
+        published = submitted or state in ("submitted", "published")
+        receipt_text = (f"光合作品 {work_id}" if work_id
+                        else (message[:120] or ("已提交" if published else "发布失败")))
+        for target in connection.execute(
+                "SELECT video_id FROM video_targets WHERE target='guanghe' AND rpa_id=?",
+                (row["rpa_id"],)).fetchall():
+            connection.execute(
+                "UPDATE video_targets SET status=?, message=?, updated_at=?"
+                " WHERE video_id=? AND target='guanghe'",
+                ("published" if published else "failed", receipt_text[:300], db.now(),
+                 target["video_id"]))
+            video_flywheel.mark_published(connection, target["video_id"], published, receipt_text)
     db.log(connection, row["shop_id"], "rpa",
            "光合发布" if payload.get("do_submit") else "光合自检填充",
            "已发布" if (payload.get("do_submit") and submitted) else ("需人工核对" if state != "failed" else "失败"),

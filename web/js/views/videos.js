@@ -19,7 +19,7 @@ const statusChip = (status) => chip(
   ["done", "submitted", "published"].includes(status) ? "pass" : ["failed", "rejected"].includes(status) ? "err"
     : ["queued", "running", "review", "occupied", "available", "full", "pending_attach", "waiting_review"].includes(status) ? "warn" : "plain",
   STATUS_LABEL[status] || status || "未发布");
-const SOURCE_LABEL = { local_import: "本地导入", jimeng: "即梦" };
+const SOURCE_LABEL = { local_import: "本地导入", jimeng: "即梦", video_flywheel: "视频飞轮" };
 const PRODUCT_ID = /^[0-9]{6,20}$/;
 
 export async function render(root, ctx) {

@@ -364,10 +364,13 @@ def _auto_copy(connection, product_id, shop_id, index=0):
             "from": "本地文案生成"}
 
 
-def import_local(connection, items, shop_id="", default_title="", default_caption=""):
+def import_local(connection, items, shop_id="", default_title="", default_caption="",
+                 source="local_import"):
     """把本地视频批量登记进仓库（只登记路径，不复制文件）。
 
     items: [{path, product_id?, title?, caption?}]；product_id 由前端从文件名解析，解析不到必须手填。
+    source：来源标记（本地导入 = local_import，视频飞轮自动扫进来的 = video_flywheel），
+    视频仓库页面按它显示来源、也方便筛。
     """
     from . import const
 
@@ -394,7 +397,7 @@ def import_local(connection, items, shop_id="", default_title="", default_captio
         caption = (str(item.get("caption") or "").strip() or str(default_caption or "").strip()
                    or copy["body"])
         video_id = register(connection, path=str(path), product_id=product_id, shop_id=shop,
-                            source="local_import", note="本机导入",
+                            source=str(source or "local_import"), note="本机导入",
                             title=title[:60], caption=caption[:1000], topics=copy["topics"])
         association = connection.execute(
             "SELECT product_id, shop_id FROM video_assets WHERE video_id=?", (video_id,)).fetchone()
