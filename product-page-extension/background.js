@@ -12217,22 +12217,252 @@ const FLYWHEEL_SLOTS_TTID = "11320@taobao_WEB_9.99.99";
 const FLYWHEEL_SLOTS_PAGE = "https://myseller.taobao.com/home.htm/material-center/material-management?tab=recommend";
 const FLYWHEEL_CATEGORIES = ["搜推高价值", "店铺优选", "超级新品", "重点待新增精选素材"];
 
+/* 2026-12-21 实测（探针 tools/_fw_cate_probe*.py）：
+ *   ① 分类 code ↔ 中文名只在 mtop.taobao.feeds.material.item.config 里
+ *      （itemCateQuickOptions：highValue/shopRecommend/super；quickOptions：highValueNeedSa）；
+ *   ② material.item.list 的每一行自带 itemCateList（该商品的分类 code）与坑位字段
+ *      maxSlotLimit / selfContentCount，所以分类与坑位可以一次翻页全拿到；
+ *   ③ list 的 condition 塞分类键一律被忽略（试了 30+ 个键名，totalCount 恒为整表），
+ *      一次 pageSize 上限 14（≥15 回空 model），末页越界也回空。
+ * 于是「拉素材分类」改成整表翻页 + 本地按 itemCateList 归类，不再点页面上的四个勾选框
+ * （DOM 方案 2026-12-19~21 四次里失败三次：筛选后表格/分页按钮等待超时）。 */
+const FLYWHEEL_CATE_CONFIG_API = "mtop.taobao.feeds.material.item.config";
+const FLYWHEEL_CATE_SCENE = {scene: "material_center", source: "qn_material_center"};
+const FLYWHEEL_CATE_PAGE_SIZE = 14;
+const FLYWHEEL_CATE_WAVE = 42;      // 每次注入页面读多少页（内部 4 并发）
+const FLYWHEEL_CATE_DEADLINE = 10 * 60 * 1000;
+// 兜底映射：config 读不到某个分类时用它顶上（名字必须和 FLYWHEEL_CATEGORIES 一致）
+const FLYWHEEL_CATE_CODES = [["highValue", "搜推高价值"], ["shopRecommend", "店铺优选"],
+  ["super", "超级新品"], ["highValueNeedSa", "重点待新增精选素材"]];
+
+/** config 的 itemCateQuickOptions / quickOptions → Map(分类 code → 中文分类名)，只留四个分类。 */
+function flywheelCategoryMap(model) {
+  const wanted = new Set(FLYWHEEL_CATEGORIES);
+  const map = new Map();
+  const entries = [...((model && model.itemCateQuickOptions) || []), ...((model && model.quickOptions) || [])];
+  for (const entry of entries) {
+    const code = String((entry && entry.code) || "").trim();
+    const name = String((entry && entry.name) || "").trim();
+    if (code && wanted.has(name)) map.set(code, name);
+  }
+  for (const [code, name] of FLYWHEEL_CATE_CODES) {
+    if (!map.has(code) && wanted.has(name) && ![...map.values()].includes(name)) map.set(code, name);
+  }
+  return map;
+}
+
+/** 列表的一行 → 分类快照的一行（不带四个分类标签的返回 null）。 */
+function flywheelCategoryRow(raw, map) {
+  const codes = Array.isArray(raw && raw.itemCateList) ? raw.itemCateList : [];
+  const tags = FLYWHEEL_CATEGORIES.filter((name) =>
+    codes.some((code) => map.get(String(code)) === name));
+  if (!tags.length) return null;
+  const product_id = String((raw && raw.itemId) != null ? raw.itemId : "").trim();
+  // 缺字段（null/undefined）＝读不到，不能当成 0 个坑位（Number(null) 是 0，要挡掉）
+  const limit = raw && raw.maxSlotLimit != null ? Number(raw.maxSlotLimit) : NaN;
+  const usedRaw = raw && raw.selfContentCount != null ? Number(raw.selfContentCount)
+    : (raw && raw.selfContentLen != null ? Number(raw.selfContentLen) : NaN);
+  if (!/^[0-9]{6,20}$/.test(product_id) || !Number.isFinite(limit) || !Number.isFinite(usedRaw)
+    || limit < 0 || usedRaw < 0) return null;
+  // 平台偶尔给出「已用 > 上限」（2026-12-18 实测）：按满了处理，和中台 write_slots 一个口径
+  return {product_id, used_slots: Math.min(usedRaw, limit), max_slots: limit, tags};
+}
+
+/** 整表翻页归类：readWave([页号…]) → 与页号等长的 [{ok, why, model}]。
+ *  model = {data: [行…], totalCount}。失败页重试一次，仍有失败就报错（宁可失败也不要残缺快照）。 */
+async function collectFlywheelCategories(readWave, options = {}) {
+  const pageSize = Number(options.pageSize) || FLYWHEEL_CATE_PAGE_SIZE;
+  const wave = Number(options.wave) || FLYWHEEL_CATE_WAVE;
+  const map = options.codeMap || flywheelCategoryMap(null);
+  const onProgress = typeof options.onProgress === "function" ? options.onProgress : () => {};
+  const deadline = Date.now() + (Number(options.deadline) || FLYWHEEL_CATE_DEADLINE);
+  const byId = new Map();
+  let scanned = 0;
+  let total = 0;
+  let pages = 1;
+  const why = (reply, fallback) => String((reply && reply.why) || fallback || "无返回").slice(0, 120);
+  const absorb = (reply) => {
+    const list = (reply && reply.model && Array.isArray(reply.model.data) && reply.model.data) || [];
+    for (const raw of list) {
+      scanned += 1;
+      const row = flywheelCategoryRow(raw, map);
+      if (!row) continue;
+      const existing = byId.get(row.product_id);
+      if (!existing) { byId.set(row.product_id, row); continue; }
+      existing.tags = FLYWHEEL_CATEGORIES.filter(
+        (tag) => existing.tags.includes(tag) || row.tags.includes(tag));
+    }
+    return list.length;
+  };
+  const head = (await readWave([1])) || [];
+  if (!head[0] || !head[0].ok) throw new Error(`素材中心商品列表第 1 页读不到：${why(head[0])}`);
+  const firstRows = absorb(head[0]);
+  total = Number((head[0].model && head[0].model.totalCount) || 0);
+  if (!total) throw new Error("素材中心商品列表没有给出商品总数");
+  pages = Math.max(1, Math.ceil(total / (firstRows || pageSize)));
+  onProgress(`第 1/${pages} 页`, true, `整表 ${total} 个商品｜已归类 ${byId.size} 个`);
+  for (let start = 2; start <= pages; start += wave) {
+    if (Date.now() > deadline) {
+      throw new Error(`翻素材中心超时（读到第 ${start - 1}/${pages} 页，已归类 ${byId.size} 个）`);
+    }
+    const batch = [];
+    for (let no = start; no <= Math.min(pages, start + wave - 1); no += 1) batch.push(no);
+    const replies = (await readWave(batch)) || [];
+    for (let index = 0; index < batch.length; index += 1) {
+      const reply = replies[index];
+      if (reply && reply.ok) { absorb(reply); continue; }
+      const retry = ((await readWave([batch[index]])) || [])[0];
+      if (retry && retry.ok) { absorb(retry); continue; }
+      throw new Error(`素材中心第 ${batch[index]} 页读不到：${why(retry || reply)}`);
+    }
+    onProgress(`第 ${batch[0]}–${batch[batch.length - 1]}/${pages} 页`, true,
+      `已归类 ${byId.size} 个商品（扫过 ${scanned} 行）`);
+  }
+  const counts = {};
+  for (const label of FLYWHEEL_CATEGORIES) {
+    counts[label] = {listed: [...byId.values()].filter((row) => row.tags.includes(label)).length};
+  }
+  return {rows: [...byId.values()], counts, total, pages, scanned};
+}
+
+/** 页面里读分类配置 + 核对店铺身份（lib.mtop 可能还没加载完，轮询等它出来）。 */
+function flywheelCategoryConfigPage(api, scene, expectedShop, timeoutMs) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const pick = () => {
+      const lib = window.lib && window.lib.mtop;
+      if (lib && typeof lib.request === "function") return lib;
+      if (window.mtop && typeof window.mtop.request === "function") return window.mtop;
+      return null;
+    };
+    const shopName = () => {
+      const node = document.querySelector('[class^="shopName--"],[class*="shopName--"]');
+      return ((node && node.innerText) || "").trim();
+    };
+    const wait = (done) => {
+      const mtop = pick();
+      if (mtop && shopName()) { done(mtop); return; }
+      if (Date.now() - started > timeoutMs) { done(null); return; }
+      setTimeout(() => wait(done), 500);
+    };
+    wait((mtop) => {
+      if (!mtop) { resolve({ok: false, why: "素材中心页里没有 lib.mtop（页面没加载完或被登出）"}); return; }
+      const shop = shopName();
+      if (!shop) { resolve({ok: false, why: "没读到素材中心登录的店铺名"}); return; }
+      if (expectedShop && shop !== expectedShop) {
+        resolve({ok: false, why: `素材中心登录的是「${shop}」，与飞轮选的「${expectedShop}」不一致`});
+        return;
+      }
+      const timer = setTimeout(() => resolve({ok: false, why: "分类配置请求超时"}), timeoutMs + 5000);
+      mtop.request({api, v: "1.0", data: scene, type: "GET", dataType: "json", timeout: timeoutMs})
+        .then((res) => {
+          clearTimeout(timer);
+          const model = (res && res.data && (res.data.model || res.data)) || null;
+          resolve({ok: Boolean(model), why: model ? "OK" : "分类配置没有返回 model",
+            model: model || null, shop});
+        })
+        .catch((error) => {
+          clearTimeout(timer);
+          const ret = error && error.ret
+            ? (Array.isArray(error.ret) ? error.ret.join("|") : String(error.ret)) : "";
+          resolve({ok: false, why: ret || String((error && (error.message || error)) || "无返回")});
+        });
+    });
+  });
+}
+
+/** 页面里批量读商品列表页（4 并发），只回传分类需要的字段，避免几 MB 消息体。 */
+function flywheelCategoryListPage(api, paramsList, timeoutMs) {
+  return new Promise((resolve) => {
+    const lib = window.lib && window.lib.mtop;
+    const mtop = (lib && typeof lib.request === "function") ? lib
+      : ((window.mtop && typeof window.mtop.request === "function") ? window.mtop : null);
+    const list = Array.isArray(paramsList) ? paramsList : [];
+    if (!mtop) { resolve(list.map(() => ({ok: false, why: "页面里没有 lib.mtop"}))); return; }
+    const slim = (rows) => (Array.isArray(rows) ? rows : []).map((row) => ({
+      itemId: row && row.itemId,
+      itemCateList: (row && row.itemCateList) || null,
+      maxSlotLimit: row && row.maxSlotLimit,
+      selfContentCount: row && row.selfContentCount,
+      selfContentLen: row && Array.isArray(row.selfContents) ? row.selfContents.length : null,
+    }));
+    const one = (data) => new Promise((done) => {
+      const timer = setTimeout(() => done({ok: false, why: "列表请求超时"}), timeoutMs + 5000);
+      mtop.request({api, v: "1.0", data, type: "GET", dataType: "json", timeout: timeoutMs})
+        .then((res) => {
+          clearTimeout(timer);
+          const model = (res && res.data && (res.data.model || res.data)) || null;
+          if (!model) { done({ok: false, why: "列表没有返回 model"}); return; }
+          done({ok: true, why: "OK", model: {data: slim(model.data), totalCount: model.totalCount}});
+        })
+        .catch((error) => {
+          clearTimeout(timer);
+          const ret = error && error.ret
+            ? (Array.isArray(error.ret) ? error.ret.join("|") : String(error.ret)) : "";
+          done({ok: false, why: ret || String((error && (error.message || error)) || "无返回")});
+        });
+    });
+    const out = new Array(list.length);
+    let next = 0;
+    const worker = async () => {
+      for (;;) {
+        const mine = next;
+        next += 1;
+        if (mine >= list.length) return;
+        out[mine] = await one(list[mine]);
+        await new Promise((done) => setTimeout(done, 40));   // 别把 mtop 打太急
+      }
+    };
+    Promise.all(Array.from({length: Math.min(4, list.length)}, worker))
+      .then(() => resolve(out))
+      .catch((error) => resolve(list.map(() => ({ok: false, why: String(error.message || error)}))));
+  });
+}
+
 async function runFlywheelCategories(item, config, payload) {
   let tab;
+  const steps = [];
+  const progress = (name, ok, detail) => {
+    steps.push({name: String(name || "").slice(0, 60), ok: Boolean(ok),
+      detail: String(detail || "").slice(0, 200)});
+    if (steps.length > 40) steps.shift();
+    request(config, "/api/content/progress", {
+      method: "POST",
+      body: JSON.stringify({rpa_id: item.rpa_id, steps: steps.slice(-40)}),
+    }).catch(() => {});
+  };
   try {
+    if (!payload.shop_name) throw new Error("缺少要核对的店铺名称");
     tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
-    await waitForTab(tab.id, 25000);
-    const [entry] = await chrome.scripting.executeScript({
-      target: {tabId: tab.id}, args: [FLYWHEEL_CATEGORIES, payload.shop_name],
-      func: readFlywheelCategoryPages,
-    });
-    const {rows, counts, categories} = entry?.result || {};
-    if (!Array.isArray(rows) || categories?.length !== FLYWHEEL_CATEGORIES.length) {
-      throw new Error("素材中心分类读取没有完成");
+    const loaded = await waitForTab(tab.id, 25000);
+    if (!samePath(loaded.url, FLYWHEEL_SLOTS_PAGE)) {
+      throw new Error("没有进入素材管理列表，请检查执行端所在浏览器的千牛登录");
     }
+    const run = async (func, args) => {
+      const [entry] = await chrome.scripting.executeScript(
+        {target: {tabId: tab.id}, world: "MAIN", args, func});
+      return (entry && entry.result) || null;
+    };
+    const cfg = await run(flywheelCategoryConfigPage,
+      [FLYWHEEL_CATE_CONFIG_API, FLYWHEEL_CATE_SCENE, payload.shop_name, 20000]);
+    if (!cfg || !cfg.ok) throw new Error(`分类配置读不到：${String((cfg && cfg.why) || "无返回").slice(0, 120)}`);
+    const codeMap = flywheelCategoryMap(cfg.model);
+    if (codeMap.size < FLYWHEEL_CATEGORIES.length) {
+      throw new Error(`素材中心的分类配置只认出 ${codeMap.size} 个分类（要 ${FLYWHEEL_CATEGORIES.length} 个）`);
+    }
+    progress("分类配置", true, `${[...codeMap.entries()].map(([code, name]) => `${code}=${name}`).join("｜")}`);
+    const collected = await collectFlywheelCategories(
+      (pages) => run(flywheelCategoryListPage,
+        [FLYWHEEL_SLOTS_API, pages.map((no) => ({
+          pageNo: no, pageSize: FLYWHEEL_CATE_PAGE_SIZE, scene: "material_center",
+          condition: "{}", orderBys: "", source: "qn_material_center"})), 20000]),
+      {codeMap, onProgress: progress});
     await report(config, item.rpa_id, {
-      state: "ok", message: `读到 ${rows.length} 个带标签的商品`,
-      facts: {rows, counts, categories, platform_shop_id: payload.platform_shop_id},
+      state: "ok",
+      message: `读到 ${collected.rows.length} 个带标签的商品（整表 ${collected.total} 个，扫了 ${collected.pages} 页）`,
+      facts: {rows: collected.rows, counts: collected.counts, categories: FLYWHEEL_CATEGORIES,
+        platform_shop_id: payload.platform_shop_id,
+        scan: {total: collected.total, pages: collected.pages, scanned: collected.scanned}},
     });
   } catch (error) {
     await report(config, item.rpa_id, {
@@ -12241,109 +12471,6 @@ async function runFlywheelCategories(item, config, payload) {
   } finally {
     if (tab?.id) await chrome.tabs.remove(tab.id).catch(() => {});
   }
-}
-
-async function readFlywheelCategoryPages(categories, shopName) {
-  const collectPage = () => {
-    const rows = [...document.querySelectorAll("tr")].flatMap((tr) => {
-      const cells = [...tr.querySelectorAll("td")];
-      const id = cells[0]?.innerText.match(/商品\s*ID\s*(\d{6,20})/)?.[1];
-      if (!id) return [];
-      const slotCell = cells.at(-1);
-      const text = slotCell.innerText;
-      const explicit = text.match(/发布坑位到\s*(\d+)\s*篇[^。]*当前发布\s*(\d+)\s*篇/);
-      const used = [...text.matchAll(/^ID\s*\n\s*\d+/gm)].length;
-      const free = slotCell.querySelectorAll('button[aria-label^="发布素材"]').length;
-      if (!explicit && !used && !free) throw new Error(`商品 ${id} 的坑位不可读`);
-      return [{product_id: id, max_slots: explicit ? Number(explicit[1]) : used + free,
-        used_slots: explicit ? Number(explicit[2]) : used}];
-    });
-    const current = [...document.querySelectorAll("button.next-current")]
-      .map((button) => button.getAttribute("aria-label")?.match(/^第(\d+)页，共(\d+)页$/))
-      .filter(Boolean).at(-1);
-    const empty = !rows.length && /暂无优选商品可上传种草素材|暂无数据/.test(document.body.innerText);
-    return {rows, page: Number(current?.[1] || 1), pages: Number(current?.[2] || 1), empty,
-      key: rows.map((row) => row.product_id).join(",")};
-  };
-  const checkbox = (label) => [...document.querySelectorAll('label,[role="checkbox"]')].find((entry) => {
-    const text = (entry.innerText || entry.getAttribute("aria-label") || "").trim();
-    return entry.getClientRects().length && new RegExp(`^${label}\\s*\\d+`).test(text);
-  });
-  const checked = (entry) => entry.getAttribute("aria-checked") === "true" ||
-    entry.querySelector('input[type="checkbox"]')?.checked === true;
-  const wait = async (read, description) => {
-    const end = Date.now() + 11000;
-    for (;;) {
-      const result = read();
-      if (result) return result;
-      if (Date.now() >= end) throw new Error(`等待${description}超时`);
-      await new Promise((resolve) => setTimeout(resolve, 160));
-    }
-  };
-  const stablePage = (condition, label) => {
-    let previous = "";
-    let since = 0;
-    return wait(() => {
-      const page = collectPage();
-      if (!condition(page)) {
-        previous = "";
-        return null;
-      }
-      const key = `${page.page}/${page.pages}:${page.key}:${page.empty}`;
-      if (key !== previous) {
-        previous = key;
-        since = Date.now();
-      }
-      return Date.now() - since >= 300 ? page : null;
-    }, label);
-  };
-  const visibleShop = await wait(
-    () => document.querySelector('[class^="shopName--"]')?.innerText.trim(), "店铺身份");
-  if (!shopName || visibleShop !== shopName) throw new Error("素材中心登录的店铺与飞轮选择的店铺不一致");
-  const byId = new Map();
-  const counts = {};
-  let base = await stablePage((page) => !!page.key && categories.every(checkbox), "素材管理列表加载");
-  if (categories.some((label) => checked(checkbox(label)))) throw new Error("素材中心已有分类筛选，请清除后重试");
-  for (const label of categories) {
-    const control = checkbox(label);
-    const countText = control.innerText || control.getAttribute("aria-label") || "";
-    const badge = Number(countText.match(new RegExp(`^${label}\\s*(\\d+)`))?.[1]);
-    if (!Number.isFinite(badge)) throw new Error(`读不到 ${label} 的标签计数`);
-    control.click();
-    let page = await stablePage(
-      (view) => categories.every((tag) => {
-        const entry = checkbox(tag);
-        return entry && checked(entry) === (tag === label);
-      }) && view.page === 1 && (view.empty || (!!view.key && (view.pages !== base.pages || view.key !== base.key))),
-      `${label}筛选结果`);
-    const declaredPages = page.pages;
-    const categoryIds = new Set();
-    for (;;) {
-      for (const row of page.rows) {
-        const pid = row.product_id;
-        if (categoryIds.has(pid)) throw new Error(`${label} 翻页出现重复商品，请重试`);
-        categoryIds.add(pid);
-        const existing = byId.get(pid);
-        byId.set(pid, {...row, tags: [...(existing?.tags || []), label]});
-      }
-      if (page.page === declaredPages) break;
-      const next = [...document.querySelectorAll("button[aria-label]")]
-        .find((button) => button.getAttribute("aria-label") === `下一页，当前第${page.page}页` &&
-          !button.disabled && button.getClientRects().length);
-      if (!next) throw new Error(`没找到 ${label} 的下一页`);
-      const previous = page;
-      next.click();
-      page = await stablePage((view) => view.page === previous.page + 1 && view.pages === declaredPages &&
-        !!view.key && view.key !== previous.key, `${label}第 ${previous.page + 1} 页`);
-    }
-    counts[label] = {badge, listed: categoryIds.size};
-    checkbox(label).click();
-    base = await stablePage((view) => categories.every((tag) => {
-      const entry = checkbox(tag);
-      return entry && !checked(entry);
-    }) && view.page === 1 && view.pages === base.pages && !!view.key, "取消分类筛选");
-  }
-  return {rows: [...byId.values()], counts, categories};
 }
 
 function flywheelSlotParams(ids) {

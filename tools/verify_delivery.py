@@ -156,6 +156,15 @@ def main() -> int:
         ("contentops/style_catalog.py", "def read_jst", "款号目录：读聚水潭商品资料"),
         ("contentops/style_catalog.py", "def read_sycm", "款号目录：读生意参谋商品表"),
         ("contentops/video_flywheel.py", "paths=None", "视频飞轮：只发勾选的文件"),
+        # 拉素材分类改成 mtop 整表翻页（2026-12-21）：不再点页面上的四个分类勾选框
+        ("product-page-extension/background.js", "mtop.taobao.feeds.material.item.config",
+         "素材分类：分类 code 从 config 接口读"),
+        ("product-page-extension/background.js", "function flywheelCategoryRow",
+         "素材分类：按 itemCateList 归类 + 坑位"),
+        ("product-page-extension/background.js", "function collectFlywheelCategories",
+         "素材分类：整表翻页收集（失败页重试，不写残缺快照）"),
+        ("product-page-extension/background.js", "function flywheelCategoryListPage",
+         "素材分类：页面 mtop 批量翻页"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

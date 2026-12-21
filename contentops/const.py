@@ -5,7 +5,7 @@ from __future__ import annotations
 REVISION = "V2.4"
 DEFAULT_SHOP = "local"
 # 执行端最低版本：低于这个版本不认识新动作（分析匹配/批量提报），会被当成发布任务
-EXTENSION_MIN_VERSION = "3.78.51"
+EXTENSION_MIN_VERSION = "3.78.52"
 
 # ---------------------------------------------------------------- 任务状态机
 # 文档 6.1：待获取/生成中待检查待发布已发布失败/已熔断FAILED_NEEDS_ATTENTION
