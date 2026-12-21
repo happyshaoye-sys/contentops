@@ -23,13 +23,21 @@ from typing import Iterable
 # 2026-12-19 运营定调：**小红书口吻**（第一人称体验、说人话、少量 emoji），仍然只写商品标题里
 # 能核对的事实（品类/面料/领型/卖点），不编面料、不编数值。
 HOOKS = (
-    "谁懂，真的一点不臃肿", "上身有点小惊喜", "叠穿一件也不挤", "显瘦但不勒",
-    "宽松也不压个子", "领口一点都不松垮", "厚度刚刚好", "面料比预期好",
-    "配色不挑人", "出门被问了好几次",
+    # 显瘦 / 版型
+    "谁懂，真的一点不臃肿", "显瘦但不勒", "宽松也不压个子", "藏肉又不空荡", "腰线这块很加分",
+    # 厚度 / 保暖
+    "厚度刚刚好", "叠穿一件也不挤", "冷天穿它不冻", "风大的时候刚好", "上身暖得很直接",
+    # 质感 / 细节
+    "面料比预期好", "手感比想的软", "做工挑不出毛病", "摸着就不像便宜货", "细节比图片还清楚",
+    # 百搭 / 日常
+    "配色不挑人", "随便配都好看", "出门被问了好几次", "上身有点小惊喜", "领口一点都不松垮",
+    "通勤也能穿", "一整个秋冬都在穿",
 )
 HOOKS_BY_SEASON = {
-    "秋冬": ("秋冬穿它不臃肿", "厚度能穿到初冬", "套外套也不挤"),
-    "春夏": ("薄薄一件不闷汗", "清爽透气不黏身", "抬手也不勒"),
+    "秋冬": ("秋冬穿它不臃肿", "厚度能穿到初冬", "套外套也不挤", "秋风一起就穿它",
+             "入冬第一件是它", "冷空气来了正好", "初冬穿刚刚好", "这个季节最百搭"),
+    "春夏": ("薄薄一件不闷汗", "清爽透气不黏身", "抬手也不勒", "春游穿正合适",
+             "晴天上身很轻", "夏天穿也不闷", "通勤不闷汗", "上身轻得很舒服"),
 }
 
 MATERIAL_LINES = (
@@ -274,10 +282,19 @@ TITLE_SHAPES = (
     "{hook}！{core}",
     "这件{core}{tail}",
     "{core}，{hook}",
+    # 2026-12-20 第二批扩容：一个商品 8 篇，4 个句式不够轮
+    "{core}｜{tail}",
+    "{hook}，这件{core}",
+    "{core}{tail}",
 )
-TITLE_TAILS = ("真心推荐", "有点上头", "很惊喜", "不踩雷", "说点实话")
-SHORT_HOOKS = ("不臃肿显瘦", "有点上头", "百搭不挑人", "真心推荐", "很有氛围感", "通勤也能穿")
-SHORT_HOOKS_SUMMER = ("薄而不透", "清爽不闷", "显瘦显腿长", "好搭不挑人", "轻盈好穿")
+TITLE_TAILS = ("真心推荐", "有点上头", "很惊喜", "不踩雷", "说点实话",
+               "越穿越喜欢", "值得入手", "很百搭", "穿着踏实", "闭眼入不亏")
+SHORT_HOOKS = ("不臃肿显瘦", "有点上头", "百搭不挑人", "真心推荐", "很有氛围感", "通勤也能穿",
+               "显瘦不臃肿", "冷天也不怕", "手感比想的软", "细节很耐看", "上身很轻盈",
+               "随便配都好看", "厚度刚刚好", "不挑身高")
+SHORT_HOOKS_SUMMER = ("薄而不透", "清爽不闷", "显瘦显腿长", "好搭不挑人", "轻盈好穿",
+                      "透气不黏身", "一整天都清爽", "抬手也不勒", "配色很夏天",
+                      "上身很轻", "通勤不闷", "晒太阳也好看")
 # 第二句（细节）：有卖点写卖点；没有就别硬拼「门襟与走线」
 POINT_LINES = (
     "{point}是这件的记忆点，近看也耐看。",
@@ -530,6 +547,9 @@ TITLE_PATTERNS = (
     "{style}{category}，{hook}",
     "{hook}，{style}{category}",
     "{style}{category}：{hook}",
+    "{category}｜{hook}",
+    "{hook}！{style}{category}",
+    "{style}{category}，真的不亏",
 )
 # 画像里没有品类时（标题抓不到），用不带品类的句式，避免出现「简约单品」这种怪词
 TITLE_PATTERNS_NO_CAT = (
@@ -537,6 +557,10 @@ TITLE_PATTERNS_NO_CAT = (
     "{hook}，上身比想的还合身",
     "{hook}，秋冬出门就穿它",
     "{hook}，随手一穿就立住了",
+    "{hook}，越穿越顺手",
+    "{hook}，配什么都不出错",
+    "{hook}，细节做得很扎实",
+    "{hook}，看着就很有质感",
 )
 # 春夏款兜底标题：不写「秋冬」；条数与 TITLE_PATTERNS_NO_CAT 对齐
 TITLE_PATTERNS_NO_CAT_SUMMER = (
@@ -544,6 +568,10 @@ TITLE_PATTERNS_NO_CAT_SUMMER = (
     "{hook}，上身比想的还合身",
     "{hook}，这个夏天就穿它",
     "{hook}，随手一穿就立住了",
+    "{hook}，越穿越顺手",
+    "{hook}，配什么都不出错",
+    "{hook}，细节做得很扎实",
+    "{hook}，看着就很有质感",
 )
 # 通用钩子里带秋冬口吻的，春夏款不用
 AUTUMN_HOOKS = ("秋冬自带松弛感", "秋日衣橱必备", "一眼心动的软糯感", "软乎乎的质感谁懂")
@@ -670,6 +698,14 @@ def write(profile: dict, scenes: Iterable[dict] = (), count: int = 3, seed: str 
     hooks = list(HOOKS_BY_SEASON[season]) + [h for h in HOOKS if season == "秋冬" or h not in AUTUMN_HOOKS]
     style = profile.get("style_zh") or "简约"
     category = profile.get("category_zh") or "单品"
+    # 2026-12-20：钩子也要跟品类对得上 —— 外套商品配「套外套也不挤」很怪（外套套外套？），
+    # 裤/裙商品配「领口不松垮」也是穿不上的说法，直接把它们从这一批的钩子池里去掉。
+    is_outer = any(word in str(profile.get("title") or "") or word == category
+                   for word in ("羽绒服", "棉服", "大衣", "外套", "夹克", "风衣", "派克", "马甲"))
+    if is_outer:
+        hooks = [h for h in hooks if "套外套" not in h and "叠穿" not in h] or hooks
+    if category in BOTTOM_CATEGORIES:
+        hooks = [h for h in hooks if "领口" not in h and "肩线" not in h] or hooks
     material = copy_material(profile)       # 认不出就是空串，不再默认「针织」
     collar = profile.get("collar_zh") or "常规"
     detail = profile.get("detail_zh") or "门襟细节"
@@ -702,8 +738,10 @@ def write(profile: dict, scenes: Iterable[dict] = (), count: int = 3, seed: str 
     for index in range(count):
         hook = hooks[index % len(hooks)] if index < len(hooks) else rng.choice(hooks)
         title = ""
-        for _attempt in range(4):           # 三条变体标题别撞
-            title = compose_title(rng, profile, material, short_hooks + hooks[:3], index + _attempt * count,
+        # 一个商品 8 篇：标题别撞（原来是 4 次重试，钩子池小的时候还会撞一次）
+        for _attempt in range(8):
+            title = compose_title(rng, profile, material, short_hooks + hooks[:3],
+                                  index + _attempt * count + index * len(TITLE_SHAPES),
                                   style=str(profile.get("style_zh") or "").replace("色系", ""),
                                   base=title_base)
             if title not in used_titles:
