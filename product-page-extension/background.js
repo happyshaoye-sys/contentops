@@ -12756,6 +12756,7 @@ async function runFlywheelCategories(item, config, payload) {
 async function runFlywheelCateProbe(item, config, payload) {
   let tab;
   try {
+    // label 可以是分类名（点那个勾选框），也可以写成 "button:导出数据"（点那个按钮）
     const label = String(payload.label || FLYWHEEL_CATEGORIES[0]);
     const waitMs = Math.max(3000, Math.min(30000, Number(payload.wait_ms) || 9000));
     tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
@@ -12862,9 +12863,19 @@ function flywheelCateCapturePage(label, waitMs, readyMs) {
       if (typeof fetchOriginal === "function") window.fetch = fetchOriginal;
       for (const undo of hooked) { try { undo(); } catch (error) { /* ignore */ } }
     };
-    const findBox = () => [...document.querySelectorAll('label,[role="checkbox"]')]
-      .find((node) => node.getClientRects().length &&
-        new RegExp(`^${label}\\s*\\d+`).test((node.innerText || node.getAttribute("aria-label") || "").trim()));
+    // 点谁：label 写 "button:导出数据" 就点那个按钮，否则点同名的分类勾选框
+    const asButton = String(label || "").startsWith("button:");
+    const text = asButton ? String(label).slice("button:".length).trim() : String(label || "");
+    const findBox = () => {
+      if (asButton) {
+        return [...document.querySelectorAll("button,a,span,div")]
+          .filter((node) => node.getClientRects().length)
+          .find((node) => (node.innerText || "").trim() === text);
+      }
+      return [...document.querySelectorAll('label,[role="checkbox"]')]
+        .find((node) => node.getClientRects().length &&
+          new RegExp(`^${text}\\s*\\d+`).test((node.innerText || node.getAttribute("aria-label") || "").trim()));
+    };
     const shopOf = () => {
       const node = document.querySelector('[class^="shopName--"],[class*="shopName--"]');
       return ((node && node.innerText) || "").trim();
@@ -12875,13 +12886,21 @@ function flywheelCateCapturePage(label, waitMs, readyMs) {
       if (value || Date.now() - started > readyMs) { done(value); return; }
       setTimeout(() => waitFor(test, done), 300);
     };
+    // 导出若是「开新窗口 / 触发下载」，也记下来（不然只能看到 XHR）
+    const windowOpenOriginal = window.open;
+    window.open = function (url, ...rest) {
+      try { note({via: "window.open", url: clip(String(url || ""), 1200)}); } catch (error) { /* ignore */ }
+      return windowOpenOriginal.call(this, url, ...rest);
+    };
     waitFor(() => ((window.lib && window.lib.mtop) || window.mtop) && findBox(), (ready) => {
-      if (!ready) { restore(); resolve({requests, note: "没等到素材列表或分类勾选框",
-        shop: shopOf(), clicked: false}); return; }
+      if (!ready) { restore(); window.open = windowOpenOriginal;
+        resolve({requests, note: asButton ? `没等到「${text}」按钮` : "没等到素材列表或分类勾选框",
+          shop: shopOf(), clicked: false}); return; }
       let clicked = false;
       try { findBox().click(); clicked = true; } catch (error) { /* 下面统一报 */ }
       setTimeout(() => {
         restore();
+        window.open = windowOpenOriginal;
         resolve({requests, clicked, shop: shopOf(), note: ""});
       }, waitMs);
     });
