@@ -836,6 +836,11 @@ async function runItem(item) {
     await runFlywheelCategories(item, config, payload);
     return;
   }
+  if (item.action === "flywheel_cate_probe") {
+    // 诊断：开素材管理页，勾上一个分类，把页面自己发的请求抓下来（看分类筛选参数长什么样）
+    await runFlywheelCateProbe(item, config, payload);
+    return;
+  }
   if (item.action === "soutui_slots") {
     // 只读：探测这些商品的搜推坑位还能不能挂（不传图、不提交）
     await runSoutuiVideo(item, config, {...payload, form: "image", slot_probe: true});
@@ -12438,6 +12443,12 @@ async function runFlywheelCategories(item, config, payload) {
   };
   try {
     if (!payload.shop_name) throw new Error("缺少要核对的店铺名称");
+    // 2026-12-21 实测：整表翻页（11289 个商品 ÷ 14 = 807 页）会触发平台
+    // 「亲，访问太频繁，请稍后重试。」。默认关掉，除非明确传 full_scan=true。
+    if (payload.full_scan !== true) {
+      throw new Error("整表翻页会触发平台风控（2026-12-21 实测 807 页被打限），已停用；"
+        + "下一步改成「按分类筛选后只翻几十页」");
+    }
     tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
     const loaded = await waitForTab(tab.id, 25000);
     if (!samePath(loaded.url, FLYWHEEL_SLOTS_PAGE)) {
@@ -12476,6 +12487,146 @@ async function runFlywheelCategories(item, config, payload) {
   } finally {
     if (tab?.id) await chrome.tabs.remove(tab.id).catch(() => {});
   }
+}
+
+/** 诊断：开素材管理页 → 挂上 mtop/XHR/fetch 的钩子 → 点一个分类勾选框 → 把页面自己发的
+ *  请求（含 data / URL / body，以及列表响应的总数与首行标签）抓回来。
+ *  为什么要它：整表翻页（807 页）2026-12-21 实测触发「亲，访问太频繁，请稍后重试。」，
+ *  得改成「按分类筛选后只翻几十页」——但 condition 里怎么按分类筛，试 30+ 键名都不认，
+ *  只能让页面自己发一次、我们照着抄。只点一个勾选框，不会再打整表。 */
+async function runFlywheelCateProbe(item, config, payload) {
+  let tab;
+  try {
+    const label = String(payload.label || FLYWHEEL_CATEGORIES[0]);
+    const waitMs = Math.max(3000, Math.min(30000, Number(payload.wait_ms) || 9000));
+    tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
+    const loaded = await waitForTab(tab.id, 25000);
+    if (!samePath(loaded.url, FLYWHEEL_SLOTS_PAGE)) {
+      throw new Error("没有进入素材管理列表，请检查执行端所在浏览器的千牛登录");
+    }
+    const [entry] = await chrome.scripting.executeScript({
+      target: {tabId: tab.id}, world: "MAIN", args: [label, waitMs, 14000],
+      func: flywheelCateCapturePage,
+    });
+    const result = (entry && entry.result) || {};
+    if (result.error) throw new Error(result.error);
+    await report(config, item.rpa_id, {
+      state: "ok",
+      message: `抓到 ${result.requests?.length || 0} 条请求（点了「${label}」）`,
+      facts: {label, requests: result.requests || [], clicked: Boolean(result.clicked),
+        shop: result.shop || "", note: result.note || ""},
+    });
+  } catch (error) {
+    await report(config, item.rpa_id, {
+      state: "failed", message: `分类筛选抓包失败：${String(error.message || error).slice(0, 200)}`,
+    });
+  } finally {
+    if (tab?.id) await chrome.tabs.remove(tab.id).catch(() => {});
+  }
+}
+
+/** 注入页面：挂钩子 → 点分类勾选框 → 等页面自己发请求 → 还钩子 → 回抓到的请求。 */
+function flywheelCateCapturePage(label, waitMs, readyMs) {
+  return new Promise((resolve) => {
+    const requests = [];
+    const clip = (value, limit) => {
+      const text = typeof value === "string" ? value : String(value == null ? "" : value);
+      return text.length > limit ? `${text.slice(0, limit)}…` : text;
+    };
+    const note = (entry) => { if (requests.length < 80) requests.push(entry); };
+    const summary = (res) => {
+      const model = res && res.data && (res.data.model || res.data);
+      if (!model || !Array.isArray(model.data)) return "";
+      const first = model.data[0] || {};
+      return `totalCount=${model.totalCount}｜rows=${model.data.length}`
+        + `｜首行 itemCateList=${JSON.stringify(first.itemCateList || null)}`;
+    };
+    const hooked = [];
+    const hookMtop = (target, tag) => {
+      if (!target || typeof target.request !== "function" || target.__fwCateHooked) return;
+      const original = target.request;
+      target.request = function (options, ...rest) {
+        try {
+          note({via: tag, api: String((options && options.api) || ""),
+            v: String((options && options.v) || ""), type: String((options && options.type) || ""),
+            data: clip(JSON.stringify((options && options.data) || {}), 1200)});
+        } catch (error) { /* 抓包失败不能影响页面 */ }
+        const out = original.call(this, options, ...rest);
+        try {
+          if (out && typeof out.then === "function") {
+            out.then((res) => {
+              const text = summary(res);
+              if (text) note({via: `${tag}/响应`, api: String((options && options.api) || ""), data: text});
+            }, () => {});
+          }
+        } catch (error) { /* ignore */ }
+        return out;
+      };
+      target.__fwCateHooked = true;
+      hooked.push(() => { target.request = original; target.__fwCateHooked = false; });
+    };
+    const openOriginal = XMLHttpRequest.prototype.open;
+    const sendOriginal = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+      this.__fwCate = {method: String(method || ""), url: String(url || "")};
+      return openOriginal.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function (body) {
+      try {
+        const url = (this.__fwCate && this.__fwCate.url) || "";
+        const text = `${url} ${String(body == null ? "" : body)}`;
+        if (/mtop|h5api|material/i.test(text)) {
+          note({via: "xhr", method: (this.__fwCate || {}).method || "", url: clip(url, 1200),
+            body: clip(body, 1200)});
+        }
+      } catch (error) { /* ignore */ }
+      return sendOriginal.call(this, body);
+    };
+    const fetchOriginal = window.fetch;
+    hookMtop(window.lib && window.lib.mtop, "lib.mtop");
+    hookMtop(window.mtop, "window.mtop");
+    if (typeof fetchOriginal === "function") {
+      window.fetch = function (input, init) {
+        try {
+          const url = typeof input === "string" ? input : String((input && input.url) || "");
+          const body = String((init && init.body) || "");
+          if (/mtop|h5api|material/i.test(`${url} ${body}`)) {
+            note({via: "fetch", url: clip(url, 1200), body: clip(body, 1200)});
+          }
+        } catch (error) { /* ignore */ }
+        return fetchOriginal.apply(this, arguments);
+      };
+    }
+    const restore = () => {
+      XMLHttpRequest.prototype.open = openOriginal;
+      XMLHttpRequest.prototype.send = sendOriginal;
+      if (typeof fetchOriginal === "function") window.fetch = fetchOriginal;
+      for (const undo of hooked) { try { undo(); } catch (error) { /* ignore */ } }
+    };
+    const findBox = () => [...document.querySelectorAll('label,[role="checkbox"]')]
+      .find((node) => node.getClientRects().length &&
+        new RegExp(`^${label}\\s*\\d+`).test((node.innerText || node.getAttribute("aria-label") || "").trim()));
+    const shopOf = () => {
+      const node = document.querySelector('[class^="shopName--"],[class*="shopName--"]');
+      return ((node && node.innerText) || "").trim();
+    };
+    const started = Date.now();
+    const waitFor = (test, done) => {
+      const value = test();
+      if (value || Date.now() - started > readyMs) { done(value); return; }
+      setTimeout(() => waitFor(test, done), 300);
+    };
+    waitFor(() => ((window.lib && window.lib.mtop) || window.mtop) && findBox(), (ready) => {
+      if (!ready) { restore(); resolve({requests, note: "没等到素材列表或分类勾选框",
+        shop: shopOf(), clicked: false}); return; }
+      let clicked = false;
+      try { findBox().click(); clicked = true; } catch (error) { /* 下面统一报 */ }
+      setTimeout(() => {
+        restore();
+        resolve({requests, clicked, shop: shopOf(), note: ""});
+      }, waitMs);
+    });
+  });
 }
 
 function flywheelSlotParams(ids) {

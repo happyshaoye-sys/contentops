@@ -2090,6 +2090,13 @@ def finish_flywheel_categories(connection, row, result):
     facts = result.get("facts") or {}
     ok = result.get("state") == "ok"
     detail = str(result.get("message") or "")
+    if str(row.get("status") or "") == "cancelled":
+        # 任务已被取消（例如整表翻页触发平台风控，2026-12-21）：迟到的回执不许再写快照
+        detail = "分类读取任务已取消，回执不再落盘"
+        connection.execute("UPDATE rpa_queue SET result=?, updated_at=? WHERE rpa_id=?",
+                           (json.dumps({"state": "cancelled", "message": detail}, ensure_ascii=False),
+                            db.now(), row["rpa_id"]))
+        return False, detail
     if ok:
         try:
             if str(facts["platform_shop_id"]) != str(payload["platform_shop_id"]):
@@ -2721,6 +2728,17 @@ def finish_rpa(connection, rpa_id, result):
         return finish_flywheel_categories(connection, dict(row), result)
     if row["action"] == "page_mtop":
         return finish_page_mtop(connection, dict(row), result)
+    if row["action"] == "flywheel_cate_probe":
+        # 诊断：素材中心点一下分类勾选框，把页面自己发的请求抓回来（整表翻页会触发风控）
+        state = str((result or {}).get("state") or "failed")
+        connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
+                           ("done" if state == "ok" else "failed",
+                            json.dumps(_trim_result(result), ensure_ascii=False)[:120000], db.now(),
+                            row["rpa_id"]))
+        message = str((result or {}).get("message") or "")
+        db.log(connection, row["shop_id"], "rpa", "分类筛选抓包",
+               "成功" if state == "ok" else "失败", detail=message[:300])
+        return state == "ok", message[:200]
     if row["action"] in ("soutui_video", "soutui_image", "soutui_slots"):
         return finish_soutui_video(connection, dict(row), result)
     if row["action"] == "materials_cleanup":
