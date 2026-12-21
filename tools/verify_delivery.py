@@ -156,6 +156,9 @@ def main() -> int:
         ("web/js/views/videoFlywheel.js", "vf-run-picked", "视频飞轮：「发布勾选」按钮"),
         ("contentops/style_catalog.py", "def read_jst", "款号目录：读聚水潭商品资料"),
         ("contentops/style_catalog.py", "def read_sycm", "款号目录：读生意参谋商品表"),
+        # 生意参谋「商品-整体」里本来就有支付金额，原来读到就丢 → 图文飞轮 GMV 只能手工传（2026-12-21）
+        ("contentops/style_catalog.py", "def sync_gmv", "图文飞轮：生意参谋的支付金额自动补进 GMV"),
+        ("contentops/api.py", "style_catalog.sync_gmv(connection, shop)", "图文飞轮：打开页面/预览时补 GMV"),
         ("contentops/video_flywheel.py", "paths=None", "视频飞轮：只发勾选的文件"),
         # 扫描目录「手动改不了」（2026-12-21）：目录框只从保存值渲染，任何一次重画都冲掉刚敲的内容
         ("web/js/views/videoFlywheel.js", "dirsDraft", "视频飞轮：扫描目录改动静下来存草稿"),

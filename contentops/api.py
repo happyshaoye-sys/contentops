@@ -24,7 +24,7 @@ import workflow as flow
 
 from . import buyershow_client
 from . import (auth, bootstrap, buyershow, channels, const, copywriting, db, dedupe, engine, flywheel,
-               flywheel_inputs, media, specs, submissions, variants, video_flywheel, videos)
+               flywheel_inputs, media, specs, style_catalog, submissions, variants, video_flywheel, videos)
 
 LOGGER = logging.getLogger("contentops.api")
 bp = Blueprint("contentops", __name__)
@@ -1137,6 +1137,11 @@ def flywheel_status():
     with db.connect() as connection:
         try:
             flywheel.validate_shop(connection, shop)
+            # 打开页面顺手把生意参谋「商品-整体」里的 GMV 补进来（文件没变就只做几次 stat，很快）
+            try:
+                style_catalog.sync_gmv(connection, shop)
+            except (style_catalog.StyleCatalogError, OSError, ValueError):
+                pass
             return jsonify(flywheel.status(connection, shop))
         except ValueError as error:
             return jsonify(error=str(error)), 400
@@ -1288,6 +1293,11 @@ def flywheel_plan():
                           if tagged else None)
             gmv_day = flywheel.validate_day(payload.get("gmv_day") or day) if tagged else day
             gmv_days = _flywheel_gmv_days(payload, tagged)
+            # 排队前先从生意参谋「商品-整体」补一下最近几天的 GMV（文件没变就跳过，很快）
+            try:
+                style_catalog.sync_gmv(connection, shop)
+            except (style_catalog.StyleCatalogError, OSError, ValueError):
+                pass
             gmv = _flywheel_gmv(payload, connection, shop, gmv_day, scope, tagged_days=gmv_days)
             slots = _flywheel_slots(payload, shop, day, scope, category_text)
             if not starting:

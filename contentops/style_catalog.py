@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import csv
 import re
+import sqlite3
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -184,6 +186,109 @@ def read_sycm(path):
 
 
 # ---------------------------------------------------------------- 落库
+SYCM_GMV_DAYS = 14       # 生意参谋「商品-整体」按天补 GMV，只补最近这些天（一天一个文件）
+SYCM_SCAN_TTL = 600      # 扫共享盘很慢（14 个目录 stat 要 2~3 秒）：目录清单在进程里缓存 10 分钟
+_SYCM_SCAN = {"key": "", "at": 0.0, "files": {}}
+
+
+def sycm_day_files(connection, days=SYCM_GMV_DAYS):
+    """生意参谋「商品-整体」按天给出文件 → {日期: Path}（只要最近 days 天，同一天取最新的那份）。
+
+    目录结构：`…\\生意参谋\\商品\\<YYYY-MM-DD>\\商品-整体-<YYYY-MM-DD>.xlsx`。
+    注意同目录下还有一份 `商品_整体_<日期>_<日期>.xls`（原始导出的 3MB 大表，列名带下划线），
+    这里只认 `商品-整体-<日期>.xlsx`（已经整理过、列名和 read_sycm 对得上的那份）。
+    """
+    folder = _sycm_folder(connection)
+    key = f"{folder}|{int(days or 1)}"
+    now = time.monotonic()
+    if _SYCM_SCAN["key"] == key and now - _SYCM_SCAN["at"] < SYCM_SCAN_TTL:
+        return dict(_SYCM_SCAN["files"])
+    found = {}
+    if not folder.is_dir():
+        return {}
+    for child in folder.iterdir():
+        files = list(child.glob("商品-整体-*.xlsx")) if child.is_dir() else [child]
+        for file in files:
+            match = SYCM_PATTERN.match(file.name)
+            if not match:
+                continue
+            try:
+                stamp = (int(file.stat().st_mtime), file.name)
+            except OSError:
+                continue
+            day = match.group(1)
+            if day not in found or stamp > found[day][0]:
+                found[day] = (stamp, file)
+    ordered = sorted(found.items())[-max(1, int(days or 1)):]
+    result = {day: file for day, (_, file) in ordered}
+    _SYCM_SCAN.update({"key": key, "at": now, "files": dict(result)})
+    return result
+
+
+def _memory_db(connection):
+    """内存库（单元测试）返回 True：用来避免默认去读网络共享盘。"""
+    try:
+        row = connection.execute("PRAGMA database_list").fetchone()
+    except sqlite3.Error:
+        return True
+    return not str((row[2] if row is not None else "") or "").strip()
+
+
+def sync_gmv(connection, shop, *, days=SYCM_GMV_DAYS, force=False):
+    """把生意参谋「商品-整体」的「支付金额」写进 flywheel_gmv（图文飞轮的 GMV 来源之一）。
+
+    2026-12-21：原来 read_sycm 只把「商品名称」落库，支付金额读到就丢了 —— 所以 12-18/12-19 的
+    生意参谋文件早就在共享盘上，图文飞轮里 GMV 却还停在 12-17，只能手工传。
+    现在一天一个文件自动补进来：同一天如果已经有一份**更新的**手工上传（updated_at 比文件还新），
+    就不覆盖它；手工传的文件仍然优先。
+    """
+    files = sycm_day_files(connection, days)
+    if files and _sycm_folder(connection) == SYCM_FOLDER and _memory_db(connection):
+        # 没显式设过目录 + 内存库（测试）：别去碰网络共享盘——读 14 个 xlsx 要十秒，
+        # 还会把真实 GMV 灌进测试库把用例弄脏。真库（文件库）照常读。
+        files = {}
+    if not files:
+        return {"days": 0, "rows": 0, "latest": "", "skipped": True}
+    signature = ";".join(
+        f"{day}:{int(file.stat().st_mtime)}:{file.stat().st_size}" for day, file in files.items())
+    key = f"style_catalog_gmv:{shop}"
+    if not force and str(db.get_setting(connection, key, "") or "") == signature:
+        return {"days": 0, "rows": 0, "latest": max(files), "skipped": True}
+    stored_days = 0
+    rows = 0
+    kept = []
+    for day, file in files.items():
+        try:
+            _titles, gmv, inside_day = read_sycm(file)
+        except (StyleCatalogError, zipfile.BadZipFile, OSError, ValueError):
+            continue
+        target = inside_day or day
+        if not gmv:
+            continue
+        file_time = datetime.fromtimestamp(file.stat().st_mtime, timezone.utc).isoformat(
+            timespec="seconds")
+        existing = connection.execute(
+            "SELECT MAX(updated_at) FROM flywheel_gmv WHERE shop_id=? AND day=?",
+            (shop, target)).fetchone()[0]
+        if existing and str(existing) > file_time:
+            kept.append(target)
+            continue
+        stamp = db.now()
+        connection.execute("DELETE FROM flywheel_gmv WHERE shop_id=? AND day=?", (shop, target))
+        connection.executemany(
+            "INSERT INTO flywheel_gmv (shop_id,day,product_id,gmv,updated_at) VALUES (?,?,?,?,?)",
+            [(shop, target, product_id, str(amount), stamp) for product_id, amount in gmv.items()])
+        stored_days += 1
+        rows += len(gmv)
+    db.set_setting(connection, key, signature)
+    if stored_days:
+        db.log(connection, shop, "local", "图文飞轮 · 生意参谋 GMV", "完成",
+               detail=f"补了 {stored_days} 天 / {rows} 行，最新 {max(files)}"
+                      + (f"；手工传过更新的 {kept} 天没覆盖" if kept else ""))
+    return {"days": stored_days, "rows": rows, "latest": max(files), "skipped": False,
+            "kept": kept}
+
+
 def _store_titles(connection, titles, source):
     stamp = db.now()
     rows = [(product_id, title[:200], source, stamp)
@@ -242,15 +347,25 @@ def sync(connection, shop=const.DEFAULT_SHOP, *, jst=None, sycm_dir=None, shop_k
     except (StyleCatalogError, zipfile.BadZipFile, OSError):
         sycm_day = ""
     now_text = datetime.now(CHINA_TZ).isoformat(timespec="seconds")
+    # 生意参谋「商品-整体」里的支付金额顺手补进图文飞轮的 GMV（一天一个文件，原来读到就丢了）
+    gmv_result = {"days": 0, "rows": 0, "latest": "", "skipped": True}
+    try:
+        gmv_result = sync_gmv(connection, shop)
+    except (StyleCatalogError, zipfile.BadZipFile, OSError, ValueError, sqlite3.Error):
+        gmv_result = {"days": 0, "rows": 0, "latest": "", "skipped": True}
     db.set_setting(connection, f"style_catalog_synced:{shop}", now_text)
     db.set_setting(connection, f"style_catalog_mtime:{shop}", poll_jst(connection, path)[1])
     db.log(connection, shop, "local", "款号目录 · 同步聚水潭/生意参谋", "完成",
            detail=(f"款号 {len(pairs)} 个 / 商品 {len({pid for ids in pairs.values() for pid in ids})} 个"
                    f" / 新增映射 {new_count} / 标题 {title_count}"
-                   + (f" / 生意参谋 {sycm_day}" if sycm_day else "")))
+                   + (f" / 生意参谋 {sycm_day}" if sycm_day else "")
+                   + (f" / GMV 补 {gmv_result['days']} 天 {gmv_result['rows']} 行"
+                      if gmv_result.get("days") else "")))
     return {"skipped": False, "synced_at": now_text, "codes": len(pairs),
             "products": len({pid for ids in pairs.values() for pid in ids}),
-            "titles": title_count, "new_mappings": new_count, "sycm_day": sycm_day}
+            "titles": title_count, "new_mappings": new_count, "sycm_day": sycm_day,
+            "gmv_days": gmv_result.get("days", 0), "gmv_rows": gmv_result.get("rows", 0),
+            "gmv_latest": gmv_result.get("latest", "")}
 
 
 def poll_jst(connection, path=None):

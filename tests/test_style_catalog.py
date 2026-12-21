@@ -105,6 +105,29 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(state["codes"], 2)
         self.assertEqual(state["mappings"], 3)
 
+    def test_sync_fills_flywheel_gmv_from_sycm_file(self):
+        """生意参谋「商品-整体」的支付金额要落进图文飞轮的 GMV 表（2026-12-21 之前读到就丢了）。"""
+        self.connection.executescript(
+            "CREATE TABLE IF NOT EXISTS flywheel_gmv (shop_id TEXT, day TEXT, product_id TEXT,"
+            " gmv REAL, updated_at TEXT)")
+        result = style_catalog.sync(self.connection, SHOP, force=True)
+        self.assertEqual((result["gmv_days"], result["gmv_rows"]), (1, 2))
+        self.assertEqual(result["gmv_latest"], "2026-12-18")
+        rows = {row["product_id"]: row["gmv"] for row in self.connection.execute(
+            "SELECT product_id, gmv FROM flywheel_gmv WHERE shop_id=? AND day='2026-12-18'", (SHOP,))}
+        self.assertEqual(set(rows), {"1085430147946", "1107490353233"})
+        self.assertAlmostEqual(float(rows["1085430147946"]), 20911.32, places=2)
+        # 同一天要是有人工上传过更新的 GMV，就别被文件盖掉
+        self.connection.execute("DELETE FROM flywheel_gmv")
+        self.connection.execute(
+            "INSERT INTO flywheel_gmv (shop_id, day, product_id, gmv, updated_at)"
+            " VALUES (?,?,?,?,?)", (SHOP, "2026-12-18", "999999", "1.00", "2999-01-01T00:00:00+00:00"))
+        kept = style_catalog.sync_gmv(self.connection, SHOP, force=True)
+        self.assertEqual(kept["days"], 0)
+        self.assertEqual(kept["kept"], ["2026-12-18"])
+        self.assertEqual([row["product_id"] for row in self.connection.execute(
+            "SELECT product_id FROM flywheel_gmv")], ["999999"])
+
 
 class PickedPublishTest(unittest.TestCase):
     def setUp(self):
