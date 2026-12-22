@@ -1233,7 +1233,8 @@ PRODUCT_LOCK_ZH = (
     # 场景又是过肩（背面）视角，模型必须「补全」背面，而 features 里写着「撞色」没写位置，
     # 它就把领口那圈深灰放大成了肩背轭部。所以写明：参考图没拍到的部位按同色延续，不许自己安排拼色。
     "参考图没拍到的部位（背面、侧面、里侧）一律按同一颜色、同一面料延续，"
-    "不要自己加拼色块、横向拼接、轭部、条纹或口袋；撞色只出现在参考图已有的部位和位置，位置不许换；"
+    "不要自己加拼色块、横向拼接、轭部、条纹或口袋，也不要自己补图案、提花、印花、刺绣或 logo"
+    "（参考图没拍到的背面不要凭空加图案）；撞色只出现在参考图已有的部位和位置，位置不许换；"
     "商品结构一处都不能动。"
 )
 PRODUCT_LOCK_EN = (
@@ -1241,8 +1242,8 @@ PRODUCT_LOCK_EN = (
     "and its placement, the silhouette, trims, seams and buttons identical; do not redesign or recolour it, "
     "do not change the fabric, and do not add or remove any part (a sleeveless piece stays sleeveless; "
     "no hood or hat unless the reference has one). Unseen surfaces (back, sides, inside) continue in the "
-    "same colour and fabric — no invented colour-block panels, yokes or stripes; colour blocking stays "
-    "exactly where the reference has it."
+    "same colour and fabric — no invented colour-block panels, yokes, stripes, patterns, jacquard, "
+    "prints or embroidery; colour blocking stays exactly where the reference has it."
 )
 
 
@@ -1290,8 +1291,8 @@ PRODUCT_LOCK_BOTTOM_ZH = (
     "裤腿或裙摆的廓形、裤脚/下摆、口袋、门襟拉链或纽扣都和参考图一致；不要改款、不要改色、"
     "不要换图案、不要挪动细节位置，不要自己加 logo、花纹、腰带或破洞；不要改材质"
     "（牛仔不要画成呢料、毛呢不要画成针织）、不要加减任何部件；"
-    "参考图没拍到的部位（背面、里侧）按同一颜色、同一面料延续，不要自己加拼色块、横向拼接或口袋；"
-    "商品结构一处都不能动。"
+    "参考图没拍到的部位（背面、里侧）按同一颜色、同一面料延续，不要自己加拼色块、横向拼接或口袋，"
+    "也不要自己补图案、印花、刺绣或 logo；商品结构一处都不能动。"
 )
 PRODUCT_LOCK_BOTTOM_EN = (
     "The bottoms must be exactly the reference item{features_en}: keep the colour, the pattern and its "
@@ -1344,11 +1345,13 @@ def wardrobe_rule(title: str) -> str:
     return WARDROBE_TOP_ZH + " " + WARDROBE_TOP_EN
 
 
-def product_lock(features_en="", features_zh="", *, bottom=False):
+def product_lock(features_en="", features_zh="", *, bottom=False, placket=True):
     """拼商品锁定段。没有特征时也保留「与参考图一致」的要求（只是少了括号里的描述）。
 
     bottom=True（裤/裙）：换成腰头/裤长/裤腿/裤脚/口袋那套说法——原来照抄上衣的
     「领口/门襟/纽扣/袖口/下摆」，裤子根本没这些部位（2026-12-21）。
+    placket=False（套头款没有门襟/纽扣）：把「门襟/纽扣」从部位清单里去掉，并明说「不要自己加门襟、
+    纽扣或胸口刺绣」——1099703819912 圆领毛衣就是被「门襟+纽扣」勾出了两颗扣子（2026-12-22）。
     """
     en = str(features_en or "").strip()
     zh = str(features_zh or "").strip()
@@ -1357,6 +1360,19 @@ def product_lock(features_en="", features_zh="", *, bottom=False):
     if bottom:
         return (PRODUCT_LOCK_BOTTOM_ZH.format(features_zh=f"（{zh or en}）" if (zh or en) else "")
                 + " " + PRODUCT_LOCK_BOTTOM_EN.format(features_en=f" ({en})" if en else ""))
+    if not placket:
+        lock_zh = PRODUCT_LOCK_ZH.format(features_zh=f"（{zh or en}）" if (zh or en) else "")
+        lock_zh = lock_zh.replace("领口/门襟/纽扣/袖口/下摆", "领口/袖口/下摆")
+        lock_zh = lock_zh.replace(
+            "商品结构一处都不能动。",
+            "套头款：领口是罗纹收口，不要自己加门襟、纽扣、拉链，也不要加胸口刺绣或字母；商品结构一处都不能动。")
+        lock_en = PRODUCT_LOCK_EN.format(features_en=f" ({en})" if en else "")
+        lock_en = lock_en.replace("trims, seams and buttons identical", "trims and seams identical")
+        lock_en = lock_en.replace(
+            "no hood or hat unless the reference has one).",
+            "no hood or hat unless the reference has one; pullover: ribbed crew neck, "
+            "no invented placket, buttons, zip, chest embroidery or lettering).")
+        return lock_zh + " " + lock_en
     return (PRODUCT_LOCK_ZH.format(features_zh=f"（{zh or en}）" if (zh or en) else "")
             + " " + PRODUCT_LOCK_EN.format(features_en=f" ({en})" if en else ""))
 
@@ -1437,7 +1453,10 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     prompt = scene_planner.sanitize_headwear(prompt, product_title)
     # 2026-12-21：下装（裤/裙）——老场景里的「半身/过肩/领口特写/袖口特写」换成看得见裤子的说法
     prompt = scene_planner.sanitize_bottom(prompt, product_title)
+    # 2026-12-22：套头款没有门襟——老场景里的「领口与门襟特写」换成「领口与肩线特写」
+    prompt = scene_planner.sanitize_placket(prompt, product_title)
     bottom = is_bottom_product(product_title)
+    placket = scene_planner.has_placket(product_title)
     if vest:
         prompt = drop_sleeveless(prompt) or prompt
         style_extra = drop_sleeveless(style_extra)
@@ -1499,7 +1518,7 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             "避免摄影棚式的正面补光。"
             # 2026-12-21 下装：必须全身入镜（不加这句，半身机位就把裤子裁掉了）
             + (BOTTOM_FRAMING_ZH + BOTTOM_FRAMING_EN if bottom else "")
-            + product_lock(features_en, features_zh, bottom=bottom)
+            + product_lock(features_en, features_zh, bottom=bottom, placket=placket)
             + (f" {wardrobe}" if wardrobe else "")
             + f"\n\n场景：{prompt}"
         )
@@ -1520,7 +1539,7 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
         look_index = (int(look_seed[:8], 16) + max(0, idx - 1)) % len(looks)
         full_prompt = (f"{prompt}\n\nRealistic casual snapshot of this exact product. "
                        f"只拍商品本身，不出人，静物摆放. Look: {looks[look_index]}.\n"
-                       + product_lock(features_en, features_zh, bottom=bottom))
+                       + product_lock(features_en, features_zh, bottom=bottom, placket=placket))
     full_prompt += (
         " Not a studio render, no text overlay, no watermark."
         # 即梦对中文否定指令跟随更稳，尤其是参考图里的促销贴图。

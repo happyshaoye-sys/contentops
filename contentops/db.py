@@ -367,7 +367,14 @@ def connect():
     DATA.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DB_PATH, timeout=20)
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
+    # 每次连接都写 PRAGMA journal_mode=WAL 要拿写锁：别的连接正在写长事务时，
+    # 新连接会卡在这句上（页面就转圈）。先读一下，已经是 wal 就别再写（2026-12-22）。
+    try:
+        mode = connection.execute("PRAGMA journal_mode").fetchone()
+        if not mode or str(mode[0]).lower() != "wal":
+            connection.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
     connection.execute("PRAGMA foreign_keys=ON")
     try:
         yield connection

@@ -158,7 +158,6 @@ def main() -> int:
         ("contentops/style_catalog.py", "def read_sycm", "款号目录：读生意参谋商品表"),
         # 生意参谋「商品-整体」里本来就有支付金额，原来读到就丢 → 图文飞轮 GMV 只能手工传（2026-12-21）
         ("contentops/style_catalog.py", "def sync_gmv", "图文飞轮：生意参谋的支付金额自动补进 GMV"),
-        ("contentops/api.py", "style_catalog.sync_gmv(connection, shop)", "图文飞轮：打开页面/预览时补 GMV"),
         ("contentops/video_flywheel.py", "paths=None", "视频飞轮：只发勾选的文件"),
         # 扫描目录「手动改不了」（2026-12-21）：目录框只从保存值渲染，任何一次重画都冲掉刚敲的内容
         ("web/js/views/videoFlywheel.js", "dirsDraft", "视频飞轮：扫描目录改动静下来存草稿"),
@@ -198,6 +197,12 @@ def main() -> int:
          "搜推：剩 3 张能用就不重新生图"),
         # 一键发布光合（2026-12-21）
         ("web/js/views/buyershow.js", "bs-guanghe-all", "生图中心：一键发布光合（整批）"),
+        # 套头款门襟（2026-12-22 领口被加扣子）＋ 页面加载慢（GMV 同步挪到后台）
+        ("contentops/scene_planner.py", "def has_placket", "套头款：门襟判定"),
+        ("contentops/scene_planner.py", "def sanitize_placket", "套头款：老场景的「领口与门襟特写」换掉"),
+        ("contentops/buyershow.py", "套头款：领口是罗纹收口", "套头款：提示词不许加门襟/纽扣"),
+        ("contentops/engine.py", "def _sync_sycm_gmv", "生意参谋 GMV 改在调度循环里同步（不卡页面）"),
+        ("contentops/db.py", "PRAGMA journal_mode", "数据库连接不再每次抢写锁"),
         # 整表翻页 807 页被千牛打断（2026-12-21）：拉素材分类改成只查 GMV 达标商品（10 个/请求）
         ("contentops/flywheel.py", "def gmv_pool_ids", "图文飞轮：候选只取 GMV 达标的商品"),
         ("product-page-extension/background.js", "collectFlywheelByIds", "素材分类：按商品 ID 查标签+坑位"),

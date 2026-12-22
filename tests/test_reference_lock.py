@@ -303,7 +303,7 @@ class PersonaPromptTest(unittest.TestCase):
         self.assertIn("参考图没拍到的部位（背面、侧面、里侧）", prompt)
         self.assertIn("不要自己加拼色块、横向拼接、轭部、条纹或口袋", prompt)
         self.assertIn("撞色只出现在参考图已有的部位和位置", prompt)
-        self.assertIn("no invented colour-block panels, yokes or stripes", prompt)
+        self.assertIn("no invented colour-block panels, yokes, stripes, patterns", prompt)
 
 
 if __name__ == "__main__":

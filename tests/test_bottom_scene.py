@@ -5,7 +5,8 @@ from contentops import buyershow, scene_planner
 
 PANTS = "Basic House/百家好通勤宽松版型毛呢阔腿裤女"
 SKIRT = "百家好高腰A字半身裙女秋冬"
-TOPS = "百家好简约圆领毛衣女装"
+# 上衣对照款用「衬衫」：不是下装、不是外套、有门襟——老的那套锁定/穿搭照旧
+TOPS = "百家好宽松长袖衬衫女"
 DRESS = "百家好碎花连衣裙女"
 
 

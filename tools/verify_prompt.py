@@ -116,7 +116,7 @@ check("Reference B is not a skin reference" in dual, "双参考：英文也写�
 check("不要塑料油光肤质" in dual, "老那句「不要塑料油光肤质」放回来做同向加强")
 check("no plastic or oily skin" in dual, "英文的同向加强也在")
 check("参考图没拍到的部位（背面、侧面、里侧）" in dual, "参考图没拍到的部位按同色延续（防后背凭空多一块）")
-check("no invented colour-block panels, yokes or stripes" in dual, "英文的没拍到部位规则也在")
+check("no invented colour-block panels, yokes, stripes, patterns" in dual, "英文的没拍到部位规则也在")
 single = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, STYLE_EXTRA)
 check("脸上的油光不要照搬" not in single, "没有参考图 B 时不出「别照搬油光」这句")
 check("脸部是哑光干爽的妆面" in single, "没有参考图 B 时仍然要求哑光")
@@ -141,6 +141,24 @@ tops = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, S
                               wardrobe=buyershow.wardrobe_rule("百家好简约圆领毛衣女"))
 check("必须全身入镜" not in tops, "上衣：不受下装规则影响")
 check("领口/门襟/纽扣/袖口/下摆" in tops, "上衣：锁定段还是老的那套")
+
+print("\n=========== 套头款没有门襟（2026-12-22 领口被加了扣子）===========")
+SWEATER = "Basic House/百家好冬季撞色针织宽松版型圆领毛衣"
+sweater = buyershow.build_prompt("bs-verify", "1099703819912", 1, "model", SCENE, "",
+                                 features_en="color-blocked crew neck sweater",
+                                 features_zh="撞色圆领毛衣",
+                                 wardrobe=buyershow.wardrobe_rule(SWEATER), product_title=SWEATER)
+check("领口/袖口/下摆" in sweater, "套头款：部位清单里没有门襟/纽扣")
+check("领口/门襟/纽扣/袖口/下摆" not in sweater, "套头款：不再出现上衣那套含门襟的清单")
+check("不要自己加门襟、纽扣、拉链" in sweater, "套头款：明写不许加门襟/纽扣/拉链")
+check("collar and placket" not in sweater, "套头款：机位不排「领口与门襟特写」")
+check("也不要自己补图案、提花、印花、刺绣或 logo" in sweater, "看不见的部位连图案/提花也不许补")
+cardigan = buyershow.build_prompt("bs-verify", "1104034788322", 1, "model", SCENE, "",
+                                  features_en="jacquard knit cardigan", features_zh="提花针织开衫",
+                                  wardrobe=buyershow.wardrobe_rule("百家好提花针织宽松版型针织开衫"),
+                                  product_title="百家好提花针织宽松版型针织开衫")
+check("领口/门襟/纽扣/袖口/下摆" in cardigan, "开衫：有门襟，锁定段照旧")
+check("no invented placket" not in cardigan, "开衫：不加套头款那两句")
 
 print("\n=========== 空场景 ===========")
 try:

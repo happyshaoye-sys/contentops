@@ -315,6 +315,44 @@ def safe_action(action_zh: str, action_en: str, title: str):
     return action_zh, action_en
 
 
+# ---------------------------------------------------------------- 门襟（2026-12-22）
+# 1099703819912「撞色圆领毛衣」是套头款，没有门襟也没有纽扣，生成的图却在领口多出两颗扣子：
+# 该篇机位抽到「领口与门襟特写」（close-up of the collar and placket），商品锁定段又写着
+# 「领口/门襟/纽扣/袖口/下摆」——模型顺着「门襟+纽扣」给套头衫画了个扣子门襟。
+# 规则：标题里没有开襟要素（开衫/外套/衬衫/连衣裙…）也不含「扣/拉链/门襟」的商品，
+# 不提门襟和纽扣，机位也不能排「领口与门襟特写」。
+PLACKET_TITLE_WORDS = ("开衫", "外套", "大衣", "羽绒", "棉服", "棉衣", "夹克", "风衣", "皮衣", "西装",
+                       "马甲", "马夹", "背心", "坎肩", "斗篷", "披肩", "衬衫", "衬衣", "连衣裙",
+                       "套装", "扣", "拉链", "门襟", "半身裙", "裤")
+PLACKET_SAFE_ZH = "领口与肩线特写"
+PLACKET_SAFE_EN = "close-up of the collar and shoulder line"
+PLACKET_SCENE_REPLACE = (
+    ("close-up of the collar and placket", PLACKET_SAFE_EN),
+    ("领口与门襟特写", PLACKET_SAFE_ZH),
+)
+
+
+def has_placket(title: str) -> bool:
+    """商品有没有门襟/纽扣（开衫、外套、衬衫、连衣裙…）。套头毛衣/T恤 返回 False。
+
+    标题为空/没传时返回 True（保守：不知道是什么就按有门襟的老口径走，别乱改）。
+    """
+    text = str(title or "").strip()
+    if not text:
+        return True
+    return any(word in text for word in PLACKET_TITLE_WORDS)
+
+
+def sanitize_placket(text: str, title: str) -> str:
+    """套头款（没有门襟）：老场景里的「领口与门襟特写」换成「领口与肩线特写」。"""
+    out = str(text or "")
+    if not out or has_placket(title):
+        return out
+    for old, new in PLACKET_SCENE_REPLACE:
+        out = out.replace(old, new)
+    return out
+
+
 # ---------------------------------------------------------------- 下装（2026-12-21）
 # 裤子和半身裙以前走的是和上衣一模一样的机位/动作池：机位会排到「半身平视」「过肩视角」
 # （从膝盖往上裁，裤子根本看不见），近景还排「领口与门襟特写」「袖口与下摆特写」——
@@ -401,6 +439,8 @@ CAMERAS = (
     # 2026-12-21 下装专用近景（裤/裙没有领口袖口）
     ("裤脚与裤腿特写", "close-up of the trouser leg and hem"),
     ("腰头与口袋特写", "close-up of the waistband and pocket"),
+    # 2026-12-22 套头款专用近景（没有门襟，别给模型递「门襟」这个词）
+    ("领口与肩线特写", "close-up of the collar and shoulder line"),
 )
 LIGHTS = (
     ("正午明亮树荫光", "bright midday light filtered through leaves"),
@@ -618,19 +658,22 @@ def season_of(title: str = "", when=None, default: str = "") -> str:
     return season or default or "autumn"
 
 
-def _camera_pool(kind: str, style: str = "", bottom: bool = False):
+def _camera_pool(kind: str, style: str = "", bottom: bool = False, placket: bool = True):
     """按机位距离取候选，并排掉跟拍摄风格不搭的机位。
 
     「俯拍平铺」是静物机位，放在人物款上会变成拍地板；「镜面自拍视角」是人物机位，
     放在静物平铺款上不成立。这类硬冲突以前没人管，会直接喂给模型。
     bottom=True（裤/裙）：再排掉「半身/过肩」这类裁掉下半身的机位，以及「领口与门襟特写」
     「袖口与下摆特写」这两种只有上衣才有的近景（2026-12-21）。
+    placket=False（套头款没有门襟）：排掉「领口与门襟特写」——不然模型会给套头衫加扣子门襟（2026-12-22）。
     """
     banned = set({"model": {"俯拍平铺"}, "product": {"镜面自拍视角"}}.get(str(style), set()))
     if bottom:
         banned |= {row[0] for row in CAMERAS if any(word in row[0] for word in BOTTOM_CAMERA_BANNED)}
         if kind == "close":
             banned |= set(BOTTOM_CLOSE_BANNED)
+    if not placket:
+        banned.add("领口与门襟特写")
     rows = [row for row in CAMERAS
             if CAMERA_KIND.get(row[0], "mid") == kind and row[0] not in banned]
     if not rows:
@@ -851,12 +894,14 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
         # 商品不是帽子：不许排「抬手整理帽子」——模型会给人戴帽子（见 HEADWEAR_* 注释）
         actions = [row for row in actions if not needs_headwear(row[0])] or actions
     bottom = is_bottom(title)
+    placket = has_placket(title)
     if bottom and str(style) == "model":
         # 下装：去掉上装动作（整理衣襟/推袖子/搭外套），补几条能看见裤子的动作
         actions = ([row for row in actions if row[0] not in BOTTOM_ACTION_BANNED]
                    + list(BOTTOM_ACTIONS)) or actions
-    wide, close, mid = (_camera_pool("wide", style, bottom), _camera_pool("close", style, bottom),
-                        _camera_pool("mid", style, bottom))
+    wide, close, mid = (_camera_pool("wide", style, bottom, placket),
+                        _camera_pool("close", style, bottom, placket),
+                        _camera_pool("mid", style, bottom, placket))
     if need_face:
         # 口罩/贴纸/涂鸦都要脸在画面里：领口/袖口/面料特写这类机位抽到就白瞎了，
         # 所以这种模式下不再安排 close 机位（用它时一律换成中景）。
@@ -1197,7 +1242,7 @@ CAMERA_KIND = {
     "过肩视角": "wide", "斜 45° 半身": "wide",
     "微距质感特写": "close", "微俯近景": "close",
     "领口与门襟特写": "close", "袖口与下摆特写": "close", "面料纹理贴面特写": "close",
-    "裤脚与裤腿特写": "close", "腰头与口袋特写": "close",
+    "裤脚与裤腿特写": "close", "腰头与口袋特写": "close", "领口与肩线特写": "close",
 }
 
 # ----------------------------------------------------------------- 季节轴（2026-12-03 新增）

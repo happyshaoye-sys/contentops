@@ -1137,11 +1137,6 @@ def flywheel_status():
     with db.connect() as connection:
         try:
             flywheel.validate_shop(connection, shop)
-            # 打开页面顺手把生意参谋「商品-整体」里的 GMV 补进来（文件没变就只做几次 stat，很快）
-            try:
-                style_catalog.sync_gmv(connection, shop)
-            except (style_catalog.StyleCatalogError, OSError, ValueError):
-                pass
             # 执行记录的状态也跟着最新帖子状态重算（12-19 那批 93/93 发完了还挂在「需核对」）
             try:
                 if flywheel.settle(connection):
@@ -1269,10 +1264,7 @@ def flywheel_categories():
             if mode == "gmv":
                 # 只查「窗口内 GMV 达标」的商品：整表 807 页会在第 108 页被千牛打断，
                 # 而 GMV 达标的只有几百个 → 10 个/请求，几十个请求就够。
-                try:
-                    style_catalog.sync_gmv(connection, shop)
-                except (style_catalog.StyleCatalogError, OSError, ValueError):
-                    pass
+                # GMV 由调度循环（engine.tick）在后台从生意参谋同步，不再在这个请求里读共享盘。
                 product_ids, threshold = flywheel.gmv_pool_ids(
                     connection, shop, day,
                     gmv_day=payload.get("gmv_day") or None,
@@ -1325,11 +1317,6 @@ def flywheel_plan():
                           if tagged else None)
             gmv_day = flywheel.validate_day(payload.get("gmv_day") or day) if tagged else day
             gmv_days = _flywheel_gmv_days(payload, tagged)
-            # 排队前先从生意参谋「商品-整体」补一下最近几天的 GMV（文件没变就跳过，很快）
-            try:
-                style_catalog.sync_gmv(connection, shop)
-            except (style_catalog.StyleCatalogError, OSError, ValueError):
-                pass
             gmv = _flywheel_gmv(payload, connection, shop, gmv_day, scope, tagged_days=gmv_days)
             slots = _flywheel_slots(payload, shop, day, scope, category_text)
             if not starting:

@@ -258,6 +258,19 @@ def sync_gmv(connection, shop, *, days=SYCM_GMV_DAYS, force=False):
     rows = 0
     kept = []
     for day, file in files.items():
+        # 先看库里这一天有没有更新的数据：有就直接跳过，**不要先把 xlsx 读出来**
+        # （读一个 3300 行的 xlsx 在共享盘上要 1~3 秒，14 个文件就是十几秒）。
+        try:
+            file_time = datetime.fromtimestamp(file.stat().st_mtime, timezone.utc).isoformat(
+                timespec="seconds")
+        except OSError:
+            continue
+        existing = connection.execute(
+            "SELECT MAX(updated_at) FROM flywheel_gmv WHERE shop_id=? AND day=?",
+            (shop, day)).fetchone()[0]
+        if existing and str(existing) > file_time:
+            kept.append(day)
+            continue
         try:
             _titles, gmv, inside_day = read_sycm(file)
         except (StyleCatalogError, zipfile.BadZipFile, OSError, ValueError):
@@ -265,19 +278,12 @@ def sync_gmv(connection, shop, *, days=SYCM_GMV_DAYS, force=False):
         target = inside_day or day
         if not gmv:
             continue
-        file_time = datetime.fromtimestamp(file.stat().st_mtime, timezone.utc).isoformat(
-            timespec="seconds")
-        existing = connection.execute(
-            "SELECT MAX(updated_at) FROM flywheel_gmv WHERE shop_id=? AND day=?",
-            (shop, target)).fetchone()[0]
-        if existing and str(existing) > file_time:
-            kept.append(target)
-            continue
         stamp = db.now()
         connection.execute("DELETE FROM flywheel_gmv WHERE shop_id=? AND day=?", (shop, target))
         connection.executemany(
             "INSERT INTO flywheel_gmv (shop_id,day,product_id,gmv,updated_at) VALUES (?,?,?,?,?)",
             [(shop, target, product_id, str(amount), stamp) for product_id, amount in gmv.items()])
+        connection.commit()          # 一天一个事务：别把写锁攥十几秒，别的页面还要读库
         stored_days += 1
         rows += len(gmv)
     db.set_setting(connection, key, signature)

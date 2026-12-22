@@ -3008,8 +3008,37 @@ def worker(stop_event=None):
             busy = video_flywheel.tick() or busy
         except Exception:  # noqa: BLE001
             LOGGER.error("视频飞轮异常\n%s", traceback.format_exc())
+        try:
+            # 图文飞轮 GMV：从生意参谋「商品-整体」补最近几天的支付金额（2026-12-22 从接口里挪到这里）。
+            # 放在调度循环里而不是页面请求里：读共享盘 + 写几千行要十几秒，放在 GET 里会把
+            # 其它页面的请求一起拖慢（用户反馈「打开菜单加载好一会儿」）。文件没变时只做几次 stat。
+            busy = _sync_sycm_gmv() or busy
+        except Exception:  # noqa: BLE001
+            LOGGER.error("生意参谋 GMV 同步异常\n%s", traceback.format_exc())
         WAKE.wait(0.4 if busy else 2.0)
         WAKE.clear()
+
+
+_NEXT_SYCM_SYNC = [0.0]
+
+
+def _sync_sycm_gmv():
+    """调度循环里顺手补生意参谋 GMV（最多 5 分钟查一次；文件没变只做几次 stat）。"""
+    from . import style_catalog
+
+    if time.monotonic() < _NEXT_SYCM_SYNC[0]:
+        return False
+    _NEXT_SYCM_SYNC[0] = time.monotonic() + 300
+    moved = False
+    with db.connect() as connection:
+        for row in connection.execute("SELECT shop_id FROM shops WHERE shop_id<>?", (const.DEFAULT_SHOP,)):
+            try:
+                result = style_catalog.sync_gmv(connection, row["shop_id"])
+                if result.get("days"):
+                    moved = True
+            except (style_catalog.StyleCatalogError, OSError, ValueError):
+                continue
+    return moved
 
 
 def wake():
