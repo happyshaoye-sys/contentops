@@ -1245,6 +1245,13 @@ PRODUCT_LOCK_EN = (
     "same colour and fabric — no invented colour-block panels, yokes, stripes, patterns, jacquard, "
     "prints or embroidery; colour blocking stays exactly where the reference has it."
 )
+# 2026-12-22：「参考图有的就一颗不少地保留，参考图没有的才不许加」——条件式的一句，
+# 对所有上衣都加上。这样标题没写「扣」也不会把「有扣子要保持原样」那条约束抹掉。
+# 字数压到最短：这条要跟「参考图一致」的原有约束共存，整条 prompt 还不能超 2600。
+NO_EXTRA_PARTS_ZH = ("参考图上有的门襟、纽扣、拉链、口袋、刺绣、字母照原样一颗不少地保留；"
+                     "参考图上没有的不要自己加（套头款不加门襟、纽扣、拉链）。")
+NO_EXTRA_PARTS_EN = ("Keep every placket, button, zip, pocket or embroidery the reference has; "
+                     "invent none it lacks (no placket, buttons or zip on a pullover). ")
 
 
 # 穿搭约束（2026-12-17）：冬季户外场景模型会自己给人物加大衣、围巾、贝雷帽，
@@ -1345,36 +1352,71 @@ def wardrobe_rule(title: str) -> str:
     return WARDROBE_TOP_ZH + " " + WARDROBE_TOP_EN
 
 
-def product_lock(features_en="", features_zh="", *, bottom=False, placket=True):
-    """拼商品锁定段。没有特征时也保留「与参考图一致」的要求（只是少了括号里的描述）。
-
-    bottom=True（裤/裙）：换成腰头/裤长/裤腿/裤脚/口袋那套说法——原来照抄上衣的
-    「领口/门襟/纽扣/袖口/下摆」，裤子根本没这些部位（2026-12-21）。
-    placket=False（套头款没有门襟/纽扣）：把「门襟/纽扣」从部位清单里去掉，并明说「不要自己加门襟、
-    纽扣或胸口刺绣」——1099703819912 圆领毛衣就是被「门襟+纽扣」勾出了两颗扣子（2026-12-22）。
-    """
+def product_lock_pair(features_en="", features_zh="", *, bottom=False):
+    """商品锁定段的（中文, 英文）两半，超长时英文那半可以先丢（见 _fit_prompt）。"""
     en = str(features_en or "").strip()
     zh = str(features_zh or "").strip()
     if zh in ("单品",):
         zh = ""
     if bottom:
-        return (PRODUCT_LOCK_BOTTOM_ZH.format(features_zh=f"（{zh or en}）" if (zh or en) else "")
-                + " " + PRODUCT_LOCK_BOTTOM_EN.format(features_en=f" ({en})" if en else ""))
-    if not placket:
-        lock_zh = PRODUCT_LOCK_ZH.format(features_zh=f"（{zh or en}）" if (zh or en) else "")
-        lock_zh = lock_zh.replace("领口/门襟/纽扣/袖口/下摆", "领口/袖口/下摆")
-        lock_zh = lock_zh.replace(
-            "商品结构一处都不能动。",
-            "套头款：领口是罗纹收口，不要自己加门襟、纽扣、拉链，也不要加胸口刺绣或字母；商品结构一处都不能动。")
-        lock_en = PRODUCT_LOCK_EN.format(features_en=f" ({en})" if en else "")
-        lock_en = lock_en.replace("trims, seams and buttons identical", "trims and seams identical")
-        lock_en = lock_en.replace(
-            "no hood or hat unless the reference has one).",
-            "no hood or hat unless the reference has one; pullover: ribbed crew neck, "
-            "no invented placket, buttons, zip, chest embroidery or lettering).")
-        return lock_zh + " " + lock_en
-    return (PRODUCT_LOCK_ZH.format(features_zh=f"（{zh or en}）" if (zh or en) else "")
-            + " " + PRODUCT_LOCK_EN.format(features_en=f" ({en})" if en else ""))
+        return (PRODUCT_LOCK_BOTTOM_ZH.format(features_zh=f"（{zh or en}）" if (zh or en) else ""),
+                PRODUCT_LOCK_BOTTOM_EN.format(features_en=f" ({en})" if en else ""))
+    return (PRODUCT_LOCK_ZH.format(features_zh=f"（{zh or en}）" if (zh or en) else ""),
+            PRODUCT_LOCK_EN.format(features_en=f" ({en})" if en else ""))
+
+
+def product_lock(features_en="", features_zh="", *, bottom=False):
+    """拼商品锁定段。没有特征时也保留「与参考图一致」的要求（只是少了括号里的描述）。
+
+    bottom=True（裤/裙）：换成腰头/裤长/裤腿/裤脚/口袋那套说法——原来照抄上衣的
+    「领口/门襟/纽扣/袖口/下摆」，裤子根本没这些部位（2026-12-21）。
+
+    2026-12-22 修正（运营指出问题）：「领口/门襟/纽扣/袖口/下摆等细节都和参考图一致」是
+    **一致性约束**，不是让模型加东西；把它里面的「门襟/纽扣」删掉，万一标题没写「扣」
+    （has_placket 判成套头款）而参考图其实有扣子，就等于把「有扣子要保持原样」这条约束抹了。
+    所以这句一个字不删；防「私自加扣子」改成 NO_EXTRA_PARTS_ZH/EN 的条件句：
+    参考图有就一颗不少地照原样，参考图没有才不许加（2026-12-22）。
+    """
+    zh, en = product_lock_pair(features_en, features_zh, bottom=bottom)
+    return zh + " " + en
+
+
+def _split_bilingual(text):
+    """把 wardrobe_rule() 那种「中文。 English.」一段拆成（中文, 英文）。"""
+    text = str(text or "")
+    if not text:
+        return "", ""
+    match = re.search(r"[A-Za-z]", text)
+    if not match:
+        return text, ""
+    return text[:match.start()].rstrip(), text[match.start():].strip()
+
+
+def _fit_prompt(segments, limit=None):
+    """拼最终 prompt，并保证长度不超过 jimeng_image.PROMPT_LIMIT。
+
+    segments 是 [(优先级, 文本)]：0 = 必须留（中文主指令、商品一致性约束、场景、否定清单、附加词），
+    >0 = 重复的英文块，超长时先丢，数字越大越先丢（英文肤质 5 → 英文穿搭 4 → 英文防加件 3 →
+    英文商品锁定 1；英文商品锁定和中文那段是同一件事，所以它留到最后）。
+
+    原来超长时是 jimeng_image 直接把整条尾巴砍掉，最后那段中文否定清单
+    （不要文字/logo/促销贴图）会被截没——2026-12-21 就是这么丢的。
+    只有全部必留块还超长才截尾（正常不会）。
+    """
+    from . import jimeng_image
+
+    limit = limit or getattr(jimeng_image, "PROMPT_LIMIT", 2600)
+    keep = [(priority, part) for priority, part in segments]
+    while True:
+        text = "".join(part for _, part in keep)
+        if len(text) <= limit:
+            return text
+        droppable = [i for i, (priority, part) in enumerate(keep) if priority > 0 and part]
+        if not droppable:
+            return text[:limit]
+        # 先丢优先级数字最大的；同级从后往前丢
+        worst = max(droppable, key=lambda i: (keep[i][0], i))
+        keep.pop(worst)
 
 
 def _features_for(item_row, product_id, shop_id=""):
@@ -1456,7 +1498,6 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     # 2026-12-22：套头款没有门襟——老场景里的「领口与门襟特写」换成「领口与肩线特写」
     prompt = scene_planner.sanitize_placket(prompt, product_title)
     bottom = is_bottom_product(product_title)
-    placket = scene_planner.has_placket(product_title)
     if vest:
         prompt = drop_sleeveless(prompt) or prompt
         style_extra = drop_sleeveless(style_extra)
@@ -1487,41 +1528,49 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
                         if person_from_reference else
                         "参考图只用于还原商品的版型、颜色、面料和工艺，"
                         "不沿用参考图的人物、背景或灯光。"))
-        full_prompt = (
-            "真人穿着参考款的生活照。"
-            f"Look: {look}。"
-            + source_line
-            + reference_line
-            + "场景、光线、机位、动作和整体风格全部按下面这段文字执行，不要照抄参考图的背景。"
-            "按下方场景描述的机位和取景拍摄，默认用手机主摄 1× 随手拍，"
-            "保留自然景深、真实肤质和面料纹理。"
-            # 2026-12-17 运营反馈：模特太丰腴、有中年感；脸部磨皮严重
-            + persona_zh +
-            "皮肤像原相机直出，看得到毛孔和细小瑕疵，不要磨皮、美颜、网红脸。"
-            # 2026-12-21 面部油光：正面写「哑光干爽 + 具体部位」，代替原来那句笼统的「不要塑料油光肤质」
-            + SKIN_MATTE_ZH
-            + (SKIN_REF_ZH if person_from_reference else "")
-            # 2026-12-19：同一篇 4 张（同 prompt 同参考图）里有的脸自然、有的像锐化过。
-            # 除了模型采样本身，2K 分辨率会放大「锐而干净」的观感，这里把反过度锐化写进提示词。
-            # 2026-12-21：上限从 2000 提到 2600 之后，老那句「不要塑料油光肤质」放回来做同向加强
-            # （它和「哑光干爽」不冲突，一个说不要什么、一个说要什么）。
-            + "不要过度锐化、不要 HDR 或高对比滤镜、不要塑料油光肤质；脸的细节不要比画面其他地方更锐，"
-            "皮肤过渡要柔和自然。"
-            + persona_en
-            + (SKIN_REF_EN if person_from_reference else "")
-            + SKIN_MATTE_EN
-            + "No over-sharpening, no HDR or high-contrast filter, no plastic or oily skin; "
-            "the face must not look crisper than the rest of the frame. "
-            "用场景里已有的光源照亮人物和衣服，让脸、衣服和周围物件的受光方向、色温与阴影一致。"
-            "阴天散射光下保留柔和阴影；如果场景有窗光，朝窗一侧较亮，背窗一侧自然暗下来。"
-            "如果同时有暖色灯光，暖色集中在灯具附近。保留下巴、领口和褶皱的自然阴影，"
-            "避免摄影棚式的正面补光。"
+        wardrobe_zh, wardrobe_en = _split_bilingual(wardrobe)
+        lock_zh, lock_en = product_lock_pair(features_en, features_zh, bottom=bottom)
+        # 2026-12-22：按优先级拼。**中文块（含商品一致性约束）一定留**；超长时先丢重复的英文块，
+        # 而不是让 jimeng_image 把尾巴（否定清单/场景附加词）砍掉——双参考 + 穿搭那类本来就顶到 2700。
+        segments = [
+            (0, "真人穿着参考款的生活照。"
+                f"Look: {look}。"
+                + source_line
+                + reference_line
+                + "场景、光线、机位、动作和整体风格全部按下面这段文字执行，不要照抄参考图的背景。"
+                  "按下方场景描述的机位和取景拍摄，默认用手机主摄 1× 随手拍，"
+                  "保留自然景深、真实肤质和面料纹理。"
+                # 2026-12-17 运营反馈：模特太丰腴、有中年感；脸部磨皮严重
+                + persona_zh
+                + "皮肤像原相机直出，看得到毛孔和细小瑕疵，不要磨皮、美颜、网红脸。"
+                # 2026-12-21 面部油光：正面写「哑光干爽 + 具体部位」，代替原来那句笼统的「不要塑料油光肤质」
+                + SKIN_MATTE_ZH
+                + (SKIN_REF_ZH if person_from_reference else "")
+                # 2026-12-19：同一篇 4 张（同 prompt 同参考图）里有的脸自然、有的像锐化过。
+                # 除了模型采样本身，2K 分辨率会放大「锐而干净」的观感，这里把反过度锐化写进提示词。
+                # 2026-12-21：上限从 2000 提到 2600 之后，老那句「不要塑料油光肤质」放回来做同向加强
+                # （它和「哑光干爽」不冲突，一个说不要什么、一个说要什么）。
+                + "不要过度锐化、不要 HDR 或高对比滤镜、不要塑料油光肤质；脸的细节不要比画面其他地方更锐，"
+                  "皮肤过渡要柔和自然。"),
+            # 丢的先后：商品锁定英文（和中文那段是同一件事，最长）→ 人物描述英文（中文 persona 已在）
+            # → 英文肤质细则 → 反锐化/禁油光英文句 → 英文穿搭 → 英文防加件
+            (8, persona_en),
+            (7, (SKIN_REF_EN if person_from_reference else "") + SKIN_MATTE_EN),
+            (6, "No over-sharpening, no HDR or high-contrast filter, no plastic or oily skin; "
+                "the face must not look crisper than the rest of the frame. "),
+            (0, "用场景里已有的光源照亮人物和衣服，让脸、衣服和周围物件的受光方向、色温与阴影一致。"
+                "阴天散射光下保留柔和阴影；如果场景有窗光，朝窗一侧较亮，背窗一侧自然暗下来。"
+                "如果同时有暖色灯光，暖色集中在灯具附近。保留下巴、领口和褶皱的自然阴影，"
+                "避免摄影棚式的正面补光。"),
             # 2026-12-21 下装：必须全身入镜（不加这句，半身机位就把裤子裁掉了）
-            + (BOTTOM_FRAMING_ZH + BOTTOM_FRAMING_EN if bottom else "")
-            + product_lock(features_en, features_zh, bottom=bottom, placket=placket)
-            + (f" {wardrobe}" if wardrobe else "")
-            + f"\n\n场景：{prompt}"
-        )
+            (0, BOTTOM_FRAMING_ZH if bottom else ""),
+            (3, BOTTOM_FRAMING_EN if bottom else ""),
+            (0, lock_zh),
+            (9, f" {lock_en}" if lock_en else ""),
+            (0, f" {wardrobe_zh}" if wardrobe_zh else ""),
+            (4, f" {wardrobe_en}" if wardrobe_en else ""),
+            (0, f"\n\n场景：{prompt}"),
+        ]
     else:
         looks = (
             "手机随手拍，轻微噪点，不是棚拍",
@@ -1537,19 +1586,25 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
         # 用稳定散列保留同一篇重启前后的静物质感。
         look_seed = hashlib.sha256(f"{run_id}|{product_id}".encode("utf-8")).hexdigest()
         look_index = (int(look_seed[:8], 16) + max(0, idx - 1)) % len(looks)
-        full_prompt = (f"{prompt}\n\nRealistic casual snapshot of this exact product. "
-                       f"只拍商品本身，不出人，静物摆放. Look: {looks[look_index]}.\n"
-                       + product_lock(features_en, features_zh, bottom=bottom, placket=placket))
-    full_prompt += (
-        " Not a studio render, no text overlay, no watermark."
-        # 即梦对中文否定指令跟随更稳，尤其是参考图里的促销贴图。
-        "\n画面中不要出现任何文字、字母、品牌字样、logo、价格、折扣标签、"
-        "促销贴纸、横幅、水印、二维码；参考图里的促销信息一律不要画进结果，"
-        "只还原商品本身的款式、颜色、面料和工艺细节。"
-    )
+        lock_zh, lock_en = product_lock_pair(features_en, features_zh, bottom=bottom)
+        segments = [
+            (0, f"{prompt}\n\nRealistic casual snapshot of this exact product. "
+                f"只拍商品本身，不出人，静物摆放. Look: {looks[look_index]}.\n" + lock_zh),
+            (9, f" {lock_en}" if lock_en else ""),
+        ]
+    segments += [
+        # 2026-12-22：参考图有的部件一颗不少地保留，没有的才不许加（条件式，别删上面的一致性约束）
+        (0, " " + NO_EXTRA_PARTS_ZH),
+        (3, " " + NO_EXTRA_PARTS_EN),
+        (0, " Not a studio render, no text overlay, no watermark."
+            # 即梦对中文否定指令跟随更稳，尤其是参考图里的促销贴图。
+            "\n画面中不要出现任何文字、字母、品牌字样、logo、价格、折扣标签、"
+            "促销贴纸、横幅、水印、二维码；参考图里的促销信息一律不要画进结果，"
+            "只还原商品本身的款式、颜色、面料和工艺细节。"),
+    ]
     if style_extra:
-        full_prompt += f"\n{style_extra}"
-    return full_prompt
+        segments.append((0, f"\n{style_extra}"))
+    return _fit_prompt(segments)
 
 
 def _plan_replacement_scene(connection, run, identity, revision, previous_prompt):

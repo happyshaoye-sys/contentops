@@ -213,7 +213,9 @@ def main() -> int:
         # 套头款门襟（2026-12-22 领口被加扣子）＋ 页面加载慢（GMV 同步挪到后台）
         ("contentops/scene_planner.py", "def has_placket", "套头款：门襟判定"),
         ("contentops/scene_planner.py", "def sanitize_placket", "套头款：老场景的「领口与门襟特写」换掉"),
-        ("contentops/buyershow.py", "套头款：领口是罗纹收口", "套头款：提示词不许加门襟/纽扣"),
+        ("contentops/buyershow.py", "套头款不加门襟、纽扣、拉链", "套头款：条件式防加件（有的照原样、没有才不许加）"),
+        ("contentops/buyershow.py", "def _fit_prompt", "提示词长度预算：超长先丢重复的英文块"),
+        ("contentops/buyershow.py", "def product_lock_pair", "商品锁定段拆中英两半（英文可降级）"),
         ("contentops/engine.py", "def _sync_sycm_gmv", "生意参谋 GMV 改在调度循环里同步（不卡页面）"),
         ("contentops/db.py", "PRAGMA journal_mode", "数据库连接不再每次抢写锁"),
         # 整表翻页 807 页被千牛打断（2026-12-21）：拉素材分类改成只查 GMV 达标商品（10 个/请求）

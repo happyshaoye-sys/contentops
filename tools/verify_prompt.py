@@ -116,10 +116,17 @@ check("Reference B is not a skin reference" in dual, "双参考：英文也写�
 check("不要塑料油光肤质" in dual, "老那句「不要塑料油光肤质」放回来做同向加强")
 check("no plastic or oily skin" in dual, "英文的同向加强也在")
 check("参考图没拍到的部位（背面、侧面、里侧）" in dual, "参考图没拍到的部位按同色延续（防后背凭空多一块）")
-check("no invented colour-block panels, yokes, stripes, patterns" in dual, "英文的没拍到部位规则也在")
 single = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, STYLE_EXTRA)
 check("脸上的油光不要照搬" not in single, "没有参考图 B 时不出「别照搬油光」这句")
 check("脸部是哑光干爽的妆面" in single, "没有参考图 B 时仍然要求哑光")
+# 英文那半和中文那段是同一件事：双参考 + 穿搭顶到 2600 时会先丢英文锁定段（_fit_prompt 的降级），
+# 所以英文断言放在不至于超长的「单参考」这条上；中文那段任何情况下都不丢（下面有专门一节查）。
+single_locked = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, STYLE_EXTRA,
+                                      features_en="blue sweater", features_zh="圆领毛衣",
+                                      wardrobe=buyershow.wardrobe_rule("百家好简约圆领毛衣女"),
+                                      person_from_reference=True)
+check("no invented colour-block panels, yokes, stripes, patterns" in single_locked,
+      "英文的没拍到部位规则也在（单参考不超长时）")
 # 双参考是现在的主流写法：2026-12-21 之前 12-21 那批 12 篇全是 2097~2167 字，
 # 被 prompt[:2000] 砍掉整段中文否定清单；上限提到 2600 之后这里改成真判失败。
 check(len(dual) < LIMIT, f"双参考 + 穿搭 + 油光 + 未见部位规则总长 < {LIMIT}", f"{len(dual)} 字")
@@ -143,22 +150,47 @@ check("必须全身入镜" not in tops, "上衣：不受下装规则影响")
 check("领口/门襟/纽扣/袖口/下摆" in tops, "上衣：锁定段还是老的那套")
 
 print("\n=========== 套头款没有门襟（2026-12-22 领口被加了扣子）===========")
+# 这条场景带着老批次落库的「领口与门襟特写」，用来看机位名有没有被换掉
+PLACKET_SCENE = {"en": "On the stone path under gentle twilight light, a Chinese woman crouches to tie "
+                       "a shoelace. A close-up of the collar and placket captures the knit sweater.",
+                 "zh": "领口与门襟特写"}
 SWEATER = "Basic House/百家好冬季撞色针织宽松版型圆领毛衣"
-sweater = buyershow.build_prompt("bs-verify", "1099703819912", 1, "model", SCENE, "",
+sweater = buyershow.build_prompt("bs-verify", "1099703819912", 1, "model", PLACKET_SCENE, "",
                                  features_en="color-blocked crew neck sweater",
                                  features_zh="撞色圆领毛衣",
                                  wardrobe=buyershow.wardrobe_rule(SWEATER), product_title=SWEATER)
-check("领口/袖口/下摆" in sweater, "套头款：部位清单里没有门襟/纽扣")
-check("领口/门襟/纽扣/袖口/下摆" not in sweater, "套头款：不再出现上衣那套含门襟的清单")
-check("不要自己加门襟、纽扣、拉链" in sweater, "套头款：明写不许加门襟/纽扣/拉链")
+# 2026-12-22 运营纠正：一致性约束不能删（删了「门襟/纽扣」就等于放过参考图上真有的扣子），
+# 防「私自加」只能是条件句「参考图有的一颗不少，没有的才不许加」。
+check("领口/门襟/纽扣/袖口/下摆" in sweater, "套头款：一致性约束原样保留（有扣子的参考图照旧被约束）")
+check(buyershow.NO_EXTRA_PARTS_ZH in sweater, "套头款：加条件式防加件（有的照原样、没有才不许加）")
+check("套头款不加门襟、纽扣、拉链" in sweater, "套头款：括号里点明套头款不加门襟/纽扣/拉链")
+check(buyershow.NO_EXTRA_PARTS_EN.strip() in sweater, "套头款：英文条件句也在（不超长时不丢）")
 check("collar and placket" not in sweater, "套头款：机位不排「领口与门襟特写」")
+check("shoulder line" in sweater, "套头款：换成「领口与肩线特写」")
 check("也不要自己补图案、提花、印花、刺绣或 logo" in sweater, "看不见的部位连图案/提花也不许补")
-cardigan = buyershow.build_prompt("bs-verify", "1104034788322", 1, "model", SCENE, "",
+check(len(sweater) <= LIMIT, f"套头款：总长 ≤ {LIMIT}", f"{len(sweater)} 字")
+cardigan = buyershow.build_prompt("bs-verify", "1104034788322", 1, "model", PLACKET_SCENE, "",
                                   features_en="jacquard knit cardigan", features_zh="提花针织开衫",
                                   wardrobe=buyershow.wardrobe_rule("百家好提花针织宽松版型针织开衫"),
                                   product_title="百家好提花针织宽松版型针织开衫")
 check("领口/门襟/纽扣/袖口/下摆" in cardigan, "开衫：有门襟，锁定段照旧")
-check("no invented placket" not in cardigan, "开衫：不加套头款那两句")
+check("collar and placket" in cardigan, "开衫：机位照旧（有门襟不需要换）")
+check(buyershow.NO_EXTRA_PARTS_ZH in cardigan, "开衫：条件式防加件也加上（不冲突）")
+
+print("\n=========== prompt 长度预算：超长先丢重复的英文块，中文块一个字不删 ===========")
+heavy = buyershow.build_prompt(
+    "bs-verify", "1099703819912", 1, "model", SCENE, STYLE_EXTRA,
+    features_en="quilted winter vest", features_zh="加厚羽绒马甲",
+    wardrobe=buyershow.wardrobe_rule("2024冬季加厚羽绒马甲女"), vest=True,
+    product_title="2024冬季加厚羽绒马甲女", dual_reference=True, person_from_reference=True)
+check(len(heavy) <= LIMIT, f"羽绒马甲 + 双参考 + 穿搭：总长 ≤ {LIMIT}", f"{len(heavy)} 字")
+for label, needle in (
+        ("商品锁定（中文）", "商品锁定：衣服必须就是参考图"),
+        ("防加件（中文）", buyershow.NO_EXTRA_PARTS_ZH),
+        ("否定清单（中文）", "画面中不要出现任何文字"),
+        ("场景附加词", STYLE_EXTRA)):
+    check(needle in heavy, f"超长降级后仍保留{label}")
+check("Not a studio render" in heavy, "超长降级后仍保留 Not a studio render")
 
 print("\n=========== 空场景 ===========")
 try:
