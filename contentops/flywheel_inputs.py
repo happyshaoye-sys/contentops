@@ -187,6 +187,127 @@ def read_slots(text: str, *, day=None, shop=None, shop_name=None, platform_shop_
     return products
 
 
+# ---------------------------------------------------------------- 素材中心导出表（2026-12-22）
+# 运营在素材中心按分类点「导出数据」拿到的是「高价值-搜推素材数据经营数据_20261222_xxx.csv」：
+#   商品id, 商品名称, 商品类目, 商品素材坑位(0/9), 素材id, 素材标题, 素材类型, 近1天…（一长串指标）
+# 一张表一个分类（文件名前缀写着「高价值」「店铺优选」…），同一个商品每个素材一行。
+# 中台的分类快照表要的是「商品ID + 四个标签列(0/1) + 空余坑位」，所以手工把导出表传到
+# 「商品分类 CSV（兜底）」会直接报「缺少列：搜推高价值」。这里补一个转换。
+_EXPORT_PRODUCT = ("商品id", "商品ID", "商品 id", "商品编号", "itemId")
+_EXPORT_SLOTS = ("商品素材坑位", "素材坑位", "坑位")
+_EXPORT_TAG_PREFIX = (
+    ("重点待新增", "重点待新增精选素材"),
+    ("高价值", "搜推高价值"),
+    ("店铺优选", "店铺优选"),
+    ("超级新品", "超级新品"),
+)
+CATEGORY_HEADER = "商品ID," + ",".join(MATERIAL_CATEGORIES) + ",空余坑位"
+
+
+def _export_tag(file_name):
+    name = str(file_name or "")
+    for prefix, tag in _EXPORT_TAG_PREFIX:
+        if prefix in name:
+            return tag
+    return ""
+
+
+def _looks_like_export(text):
+    head = str(text or "")[:4000]
+    folded = head.casefold()
+    return "商品素材坑位" in head or ("商品id" in folded and "素材id" in folded)
+
+
+def convert_material_export(text, *, file_name=""):
+    """素材中心「搜推素材数据经营数据」导出表 → 中台分类快照 CSV。
+
+    同一个商品每个素材一行 → 按商品去重；「商品素材坑位」写的是 已用/上限 → 空余 = 上限 - 已用
+    （已用 > 上限 时按满了算，和扩展那边一个口径）。
+    """
+    rows = csv.reader(io.StringIO(text, newline=""), strict=True)
+    headers = []
+    for row in rows:
+        values = [_text(value).lstrip("\ufeff").casefold() for value in row]
+        if any(values):
+            headers = values
+            break
+    if not headers:
+        raise ValueError("素材中心导出表是空的")
+    preview = " / ".join(headers[:8])
+    product_column = _column(headers, _EXPORT_PRODUCT)
+    if product_column is None:
+        raise ValueError(f"素材中心导出表里找不到商品 ID 列（表头前几列：{preview}）")
+    slot_column = _column(headers, _EXPORT_SLOTS)
+    if slot_column is None:
+        raise ValueError(f"素材中心导出表里找不到「商品素材坑位」列（表头前几列：{preview}）")
+    tag = _export_tag(file_name)
+    slots = {}
+    for line, row in enumerate(rows, start=2):
+        values = [_text(value) for value in row]
+        if not any(values):
+            continue
+        product_id = values[product_column] if product_column < len(values) else ""
+        if not re.fullmatch(r"[0-9]{6,20}", product_id):
+            continue          # 导出表里的合计/备注行，跳过
+        cell = values[slot_column] if slot_column < len(values) else ""
+        match = re.fullmatch(r"([0-9]{1,6})\s*/\s*([0-9]{1,6})", cell)
+        if not match:
+            raise ValueError(
+                f"素材中心导出表第 {line} 行「商品素材坑位」看不懂：{cell!r}（应是 已用/上限，如 3/9）")
+        used, limit = int(match.group(1)), int(match.group(2))
+        free = max(0, limit - min(used, limit))
+        if product_id in slots and slots[product_id] != free:
+            raise ValueError(
+                f"商品 {product_id} 的坑位在导出表里出现两个值（{slots[product_id]} / {free}）")
+        slots[product_id] = free
+    if not slots:
+        raise ValueError("素材中心导出表里没读到商品")
+    lines = [CATEGORY_HEADER]
+    for product_id, free in slots.items():
+        flags = ["1" if tag == name else "0" for name in MATERIAL_CATEGORIES]
+        lines.append(",".join([product_id, *flags, str(free)]))
+    return "\n".join(lines) + "\n"
+
+
+def coerce_categories_text(text, *, file_name=""):
+    """手工上传的分类快照：中台格式直接用；素材中心导出表自动转换；都不像就报原来的错。"""
+    try:
+        read_categories(text, include_all=True)
+        return text
+    except ValueError as error:
+        original = error
+    if not _looks_like_export(text):
+        raise original
+    return convert_material_export(text, file_name=file_name)
+
+
+def categories_text_from_bytes(data, name):
+    """上传的字节 → CSV 文本（支持 .csv 和 .xlsx；导出表是 xlsx 也能读）。"""
+    kind = _sniff(data, name)
+    if kind == "text":
+        return _decoded(data, name)
+    if kind != "xlsx":
+        raise ValueError(f"{name} 是老式 .xls，请另存为 .xlsx 或 CSV 再传")
+    try:
+        from openpyxl import load_workbook
+    except ImportError as exc:
+        raise ValueError("读取 Excel 需要 openpyxl，也可以另存为 CSV") from exc
+    try:
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"无法打开 {name}：不是有效的 .xlsx") from exc
+    try:
+        sheet = next((workbook[name] for name in ("明细数据", "data", "Sheet1")
+                      if name in workbook.sheetnames), workbook.worksheets[0])
+        out = io.StringIO()
+        writer = csv.writer(out)
+        for row in sheet.values:
+            writer.writerow([_text(value) for value in row])
+        return out.getvalue()
+    finally:
+        workbook.close()
+
+
 def read_categories(text, *, include_all=False):
     """Read one or several memberships per product from a material-center snapshot.
 

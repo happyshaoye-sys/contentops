@@ -48,7 +48,10 @@ async function filePayload(file) {
 function fileField(label, name, draft, hint) {
   const picked = draft.files?.[name];
   const size = picked ? `${fmt.n(Math.max(1, Math.round(picked.size / 1024)))} KB` : "";
-  const accept = name === "categories" ? ".csv,text/csv" : ".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  // 分类兜底文件也收 .xlsx（2026-12-22：素材中心导出的经营数据表两种格式都有）
+  const accept = name === "categories"
+    ? ".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    : ".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
   return field(label, `
     <input type="file" accept="${accept}" data-fw-file="${name}">
     <small data-fw-name="${name}">${esc(picked ? `${picked.name}（${size}）` : "尚未选择")}</small>`, hint);
@@ -160,7 +163,9 @@ export async function render(root, ctx) {
             ${fileField("商品 GMV（CSV 或 .xlsx）", "gmv", draft,
               "需要商品 ID 和商品 GMV。上传多天数据时加上统计日期，每个商品每天一行。同一天重新上传会覆盖该日数据。")}
             ${fileField("商品分类 CSV（兜底，正常不用传）", "categories", draft,
-              "正常走「拉素材分类」。只有素材中心接口不通（登录失效/被限流）时才手工传：商品 ID + 四个标签列 + 空余坑位。")}
+              "正常走「拉素材分类」。素材中心被限流时才手工传：中台格式（商品 ID + 四个标签列 + 空余坑位），"
+              + "也可以直接传素材中心「导出数据」的「…-搜推素材数据经营数据_….csv（或 .xlsx）」——"
+              + "按文件名前缀认分类（高价值 → 搜推高价值），「商品素材坑位 已用/上限」自动算成空余坑位。")}
           </div>
           <div class="toolbar">
             <button class="btn" type="button" data-act="fw-categories">拉素材分类</button>

@@ -415,5 +415,35 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual(flywheel.category_snapshot(SHOP, self.day)["blocked_minutes"], 0)
 
 
+    def test_material_export_csv_is_converted_into_a_snapshot(self):
+        """2026-12-22：素材中心「导出数据」拿到的「高价值-搜推素材数据经营数据_….csv」不是中台格式，
+        手工传到「商品分类 CSV（兜底）」原来直接报「缺少列：搜推高价值」。
+        现在按文件名认标签（高价值→搜推高价值）、按商品去重、「商品素材坑位 已用/上限」→ 空余坑位。"""
+        export = (
+            "商品id,商品名称,商品类目,商品素材坑位,素材id,素材标题,素材类型,近1天搜索曝光人数\n"
+            "1101945472671,阔腿牛仔裤,女装,0/9,4159352791056219,T恤，入冬第一件,图文,0\n"
+            "1101945472671,阔腿牛仔裤,女装,0/9,2745643443890746,舒适松弛感,视频,0\n"
+            "1100964184456,长袖T恤,女装,9/9,2962596893648817,修身显瘦,视频,0\n"
+        )
+        converted = flywheel_inputs.coerce_categories_text(
+            export, file_name="高价值-搜推素材数据经营数据_20261222_abc.csv")
+        self.assertEqual(converted.splitlines()[0], flywheel_inputs.CATEGORY_HEADER)
+        self.assertEqual(flywheel_inputs.read_categories(converted),
+                         {"1101945472671": ["搜推高价值"], "1100964184456": ["搜推高价值"]})
+        self.assertEqual(flywheel_inputs.read_slots(converted, allow_same_slots=True),
+                         {"1101945472671": 9, "1100964184456": 0})
+        # 中台自己的格式原样返回
+        plain = "商品ID,搜推高价值,店铺优选,超级新品,重点待新增精选素材,空余坑位\n100001,1,0,0,0,3\n"
+        self.assertEqual(flywheel_inputs.coerce_categories_text(plain), plain)
+        # 既不是中台格式、也不是素材中心导出：照样报原来的错
+        with self.assertRaises(ValueError):
+            flywheel_inputs.coerce_categories_text("商品ID,支付金额\n100001,10\n")
+        # 坑位列看不懂要说清楚
+        with self.assertRaises(ValueError) as caught:
+            flywheel_inputs.coerce_categories_text(
+                "商品id,商品素材坑位\n1101945472671,九个\n", file_name="高价值-x.csv")
+        self.assertIn("商品素材坑位", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

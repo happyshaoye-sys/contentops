@@ -1232,7 +1232,11 @@ def _flywheel_category_text(payload, shop, day):
     upload = _flywheel_upload(payload, "categories_file")
     if upload:
         data, name = upload
-        return flywheel_inputs._decoded(data, name)
+        # 2026-12-22：素材中心「导出数据」拿到的「高价值-搜推素材数据经营数据_….csv」不是中台格式，
+        # 原来传上去直接报「缺少列：搜推高价值」。这里认出来就自动转成分类快照表
+        # （文件名前缀决定标签、商品素材坑位 已用/上限 → 空余坑位）。xlsx 导出也能读。
+        text = flywheel_inputs.categories_text_from_bytes(data, name)
+        return flywheel_inputs.coerce_categories_text(text, file_name=name)
     path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, day)
     if path.exists():
         return path.read_text(encoding="utf-8-sig")
