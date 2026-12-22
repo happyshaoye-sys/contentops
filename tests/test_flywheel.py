@@ -473,6 +473,15 @@ class FlywheelTests(unittest.TestCase):
                 "商品id,商品素材坑位\n1101945472671,九个\n", file_name="高价值-x.csv")
         self.assertIn("商品素材坑位", str(caught.exception))
 
+    def test_category_upload_rejects_scientific_notation(self):
+        snapshot = flywheel_inputs.CATEGORY_HEADER + "\n1.10198E+12,1,0,0,0,8\n"
+        export = ("商品id,商品素材坑位,素材id\n"
+                  "1101976457530,1/9,\n1.09912e+12,0/9,\n")
+        for source, row in ((snapshot, 2), (export, 3)):
+            with self.subTest(row=row):
+                with self.assertRaisesRegex(ValueError, f"第 {row} 行.*科学计数法.*原始 XLSX"):
+                    flywheel_inputs.coerce_categories_text(source)
+
 
 if __name__ == "__main__":
     unittest.main()

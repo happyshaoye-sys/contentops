@@ -218,6 +218,13 @@ def _looks_like_export(text):
     return "商品素材坑位" in head or ("商品id" in folded and "素材id" in folded)
 
 
+def _check_category_id_precision(product_id, line):
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[eE][+-]?[0-9]+", product_id):
+        raise ValueError(
+            f"分类表第 {line} 行商品 ID 使用了科学计数法，可能已丢失位数。"
+            "请上传素材中心原始 XLSX，或提供保留完整商品 ID 的 CSV。")
+
+
 def convert_material_export(text, *, file_name=""):
     """素材中心「搜推素材数据经营数据」导出表 → 中台分类快照 CSV。
 
@@ -248,6 +255,7 @@ def convert_material_export(text, *, file_name=""):
             continue
         product_id = values[product_column] if product_column < len(values) else ""
         if not re.fullmatch(r"[0-9]{6,20}", product_id):
+            _check_category_id_precision(product_id, line)
             continue          # 导出表里的合计/备注行，跳过
         cell = values[slot_column] if slot_column < len(values) else ""
         match = re.fullmatch(r"([0-9]{1,6})\s*/\s*([0-9]{1,6})", cell)
@@ -326,6 +334,7 @@ def read_categories(text, *, include_all=False):
             raise ValueError(f"分类表第 {line} 行列数不足")
         product_id = _text(row[product_column])
         if not re.fullmatch(r"[0-9]{6,20}", product_id):
+            _check_category_id_precision(product_id, line)
             raise ValueError(f"分类表第 {line} 行商品 ID 无效")
         tags = set()
         for tag, index in columns.items():

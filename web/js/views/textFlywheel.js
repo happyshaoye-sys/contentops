@@ -173,7 +173,7 @@ export async function render(root, ctx) {
         <div class="card-body grid">
           <div class="field-row">
             ${fileField("商品分类和坑位（CSV 或 XLSX）", "categories", draft,
-              "可用素材中心的搜推素材经营数据导出表，也可用含商品 ID、分类标签和空余坑位的快照表。")}
+              "优先上传素材中心导出的原始 XLSX。使用 CSV 时，商品 ID 须保留完整数字，快照表还需包含分类标签和空余坑位。")}
             ${fileField("商品 GMV（CSV 或 Excel）", "gmv", draft,
               "需要商品 ID 和 GMV。多天数据需带统计日期。同一天重新上传会覆盖该日 GMV。")}
           </div>
