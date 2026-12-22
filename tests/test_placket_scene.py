@@ -53,17 +53,28 @@ class PlacketSceneTest(unittest.TestCase):
         self.assertIn("shoulder line", prompt)
 
     def test_unseen_surfaces_rule_also_forbids_inventing_patterns(self):
-        """2026-12-22：后背凭空多出提花图案 —— 看不见的地方连图案/提花/印花也不许补。"""
+        """2026-12-22：后背凭空多出提花图案 —— 看不见的地方连图案/提花/印花也不许补。
+
+        注：1104034788322（小羊提花）是图案款，prompt 已经顶到 2600，超长降级会先丢重复的
+        英文锁定段（中文那句「也不要自己补图案、提花、印花、刺绣或 logo」照旧在）。
+        英文那半用不带图案的同款开衫来断言。
+        """
         prompt = buyershow.build_prompt(
             "run-cardigan", "1104034788322", 1, "model", SCENE, "",
             features_en="jacquard knit cardigan", features_zh="提花针织开衫",
             wardrobe=buyershow.wardrobe_rule(CARDIGAN), product_title=CARDIGAN)
         self.assertIn("也不要自己补图案、提花、印花、刺绣或 logo", prompt)
         self.assertIn("参考图没拍到的背面不要凭空加图案", prompt)
-        self.assertIn("no invented colour-block panels, yokes, stripes, patterns, jacquard", prompt)
         # 有门襟的开衫照旧：锁定段仍有门襟/纽扣，机位也照旧
         self.assertIn("领口/门襟/纽扣/袖口/下摆", prompt)
         self.assertIn("collar and placket", prompt)
+        plain_cardigan = "百家好宽松麻花针织开衫女"
+        plain_prompt = buyershow.build_prompt(
+            "run-cardigan-plain", "1104034788000", 1, "model", SCENE, "",
+            features_en="cable knit cardigan", features_zh="麻花针织开衫",
+            wardrobe=buyershow.wardrobe_rule(plain_cardigan), product_title=plain_cardigan)
+        self.assertIn("no invented colour-block panels, yokes, stripes, patterns, jacquard",
+                      plain_prompt)
 
     def test_every_garment_kind_fits_the_prompt_limit_with_the_lock_intact(self):
         """整条 prompt 不许超 jimeng_image.PROMPT_LIMIT，超长时先丢重复的英文块，中文块一个字不删。"""

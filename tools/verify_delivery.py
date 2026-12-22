@@ -225,6 +225,10 @@ def main() -> int:
         ("contentops/generation_reference.py", "def _pick_front", "参考图 A：同档主图顺序优先（取正面）"),
         ("contentops/generation_reference.py", "DETAIL_MARGIN", "参考图 A：细节要高出 1.5 倍才越过顺序"),
         ("contentops/generation_reference.py", "def _tier", "参考图 A：档次（无促销条 > 单人 > 白底平铺）"),
+        # 图案款背面全是图案（2026-12-22）：机位/地点不拍看不到的后背 + 尾部写明背面素面
+        ("contentops/scene_planner.py", "def has_motif", "图案款判定（提花/绣/印花/卡通/撞色）"),
+        ("contentops/scene_planner.py", "def sanitize_backview", "图案款：老场景的过肩/镜面机位换成正面"),
+        ("contentops/buyershow.py", "ONLY_FRONT_PLAIN_ZH", "图案款：尾部写明背面是素面、别重复正面图案"),
         ("contentops/engine.py", "def _sync_sycm_gmv", "生意参谋 GMV 改在调度循环里同步（不卡页面）"),
         ("contentops/db.py", "PRAGMA journal_mode", "数据库连接不再每次抢写锁"),
         # 整表翻页 807 页被千牛打断（2026-12-21）：拉素材分类改成只查 GMV 达标商品（10 个/请求）

@@ -1252,6 +1252,16 @@ NO_EXTRA_PARTS_ZH = ("参考图上有的门襟、纽扣、拉链、口袋、刺�
                      "参考图上没有的不要自己加（套头款不加门襟、纽扣、拉链）。")
 NO_EXTRA_PARTS_EN = ("Keep every placket, button, zip, pocket or embroidery the reference has; "
                      "invent none it lacks (no placket, buttons or zip on a pullover). ")
+# 2026-12-22 运营：「1104034788322 重出的图背面还是全都有图案」。
+# 该商品 10 张主图全是正面（胸口、袖口、下摆各几只小羊），背面一张都没有；
+# 光靠商品锁定段里那句「参考图没拍到的背面不要凭空加图案」没管住，模型照样把正面的
+# 小羊铺满后背（机位是过肩视角、地点是衣柜前的镜子，画面主体就是后背）。
+# 所以图案款的提示词再加一句**短的、说清结果的**：背面是素面、不要复制正面的图案；
+# 放在尾部否定清单旁边（模型对尾部的中文否定句跟随更稳）。
+ONLY_FRONT_PLAIN_ZH = ("参考图只拍到正面：背面是素面、同色同面料，"
+                        "不要把正面的刺绣、提花、印花、卡通或字母图案铺到后背。")
+ONLY_FRONT_PLAIN_EN = ("If the reference only shows the front, keep the back plain — "
+                       "never repeat the front embroidery, jacquard or print motifs. ")
 
 
 # 穿搭约束（2026-12-17）：冬季户外场景模型会自己给人物加大衣、围巾、贝雷帽，
@@ -1288,6 +1298,13 @@ def is_bottom_product(title: str) -> bool:
     from . import scene_planner
 
     return scene_planner.is_bottom(str(title or ""))
+
+
+def has_motif_product(title: str) -> bool:
+    """商品是不是「带散点图案」（提花/绣/印花/卡通/撞色…）：参考图多半只有正面。"""
+    from . import scene_planner
+
+    return scene_planner.has_motif(str(title or ""))
 
 
 # 下装锁定段（2026-12-21）：原来照抄上衣那套「领口/门襟/纽扣/袖口/下摆」，裤子根本没这些部位，
@@ -1497,7 +1514,11 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     prompt = scene_planner.sanitize_bottom(prompt, product_title)
     # 2026-12-22：套头款没有门襟——老场景里的「领口与门襟特写」换成「领口与肩线特写」
     prompt = scene_planner.sanitize_placket(prompt, product_title)
+    # 2026-12-22：图案款（参考图只有正面）——老场景里的「过肩视角 / 镜面自拍 / 镜子地点」
+    # 换成正面机位，别把镜头对着参考图没拍到的后背
+    prompt = scene_planner.sanitize_backview(prompt, product_title)
     bottom = is_bottom_product(product_title)
+    motif = scene_planner.has_motif(product_title)
     if vest:
         prompt = drop_sleeveless(prompt) or prompt
         style_extra = drop_sleeveless(style_extra)
@@ -1596,6 +1617,9 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
         # 2026-12-22：参考图有的部件一颗不少地保留，没有的才不许加（条件式，别删上面的一致性约束）
         (0, " " + NO_EXTRA_PARTS_ZH),
         (3, " " + NO_EXTRA_PARTS_EN),
+        # 2026-12-22：图案款（正面有提花/绣/印花）——参考图只拍到正面时，背面是素面
+        (0, " " + ONLY_FRONT_PLAIN_ZH if motif else ""),
+        (3, " " + ONLY_FRONT_PLAIN_EN if motif else ""),
         (0, " Not a studio render, no text overlay, no watermark."
             # 即梦对中文否定指令跟随更稳，尤其是参考图里的促销贴图。
             "\n画面中不要出现任何文字、字母、品牌字样、logo、价格、折扣标签、"

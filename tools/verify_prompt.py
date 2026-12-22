@@ -192,6 +192,32 @@ for label, needle in (
     check(needle in heavy, f"超长降级后仍保留{label}")
 check("Not a studio render" in heavy, "超长降级后仍保留 Not a studio render")
 
+print("\n=========== 图案款不拍背面（2026-12-22 背面全是小羊）===========")
+MOTIF = "Basic House/百家好韩系小羊提花针织开衫女宽松显瘦百搭毛衣外套"
+MOTIF_SCENE = {"en": "In front of a wardrobe mirror under soft overcast daylight from the window, "
+                     "the same model as reference image B turns toward the window. A "
+                     "over-the-shoulder angle captures the knit cardigan she is wearing.",
+               "zh": "衣柜前的镜子，过肩视角。"}
+motif_prompt = buyershow.build_prompt(
+    "bs-verify", "1104034788322", 5, "model", MOTIF_SCENE, "",
+    features_en="sheep jacquard knit cardigan", features_zh="小羊提花针织开衫",
+    wardrobe=buyershow.wardrobe_rule(MOTIF), product_title=MOTIF,
+    dual_reference=True, person_from_reference=True)
+check(buyershow.ONLY_FRONT_PLAIN_ZH in motif_prompt,
+      "图案款：尾部明写「背面就是同色素面、不要把正面图案铺到后背」")
+check("over-the-shoulder" not in motif_prompt, "图案款：过肩视角换成正面机位")
+check("wardrobe mirror" not in motif_prompt, "图案款：镜子地点换掉（镜子里会露出后背）")
+check("straight-on eye-level shot" in motif_prompt, "图案款：换成正面平视")
+check("参考图没拍到的背面不要凭空加图案" in motif_prompt, "图案款：锁定段里的未见部位规则仍在")
+check(len(motif_prompt) <= LIMIT, f"图案款：总长 ≤ {LIMIT}（中文块一个字不删）", f"{len(motif_prompt)} 字")
+plain_prompt = buyershow.build_prompt(
+    "bs-verify", "1097022831204", 1, "model", MOTIF_SCENE, "",
+    features_en="blue sweater", features_zh="圆领毛衣",
+    wardrobe=buyershow.wardrobe_rule("百家好简约圆领针织毛衣女"),
+    product_title="百家好简约圆领针织毛衣女")
+check(buyershow.ONLY_FRONT_PLAIN_ZH not in plain_prompt, "素色款：不加「背面素面」这句（省字数）")
+check("over-the-shoulder angle" in plain_prompt, "素色款：过肩视角照旧")
+
 print("\n=========== 空场景 ===========")
 try:
     buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", {}, "")
