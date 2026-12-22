@@ -1247,7 +1247,8 @@ PRODUCT_LOCK_EN = (
 )
 # 2026-12-22：「参考图有的就一颗不少地保留，参考图没有的才不许加」——条件式的一句，
 # 对所有上衣都加上。这样标题没写「扣」也不会把「有扣子要保持原样」那条约束抹掉。
-# 字数压到最短：这条要跟「参考图一致」的原有约束共存，整条 prompt 还不能超 2600。
+# 字数压到最短：这条要跟「参考图一致」的原有约束共存，整条 prompt 还不能超上限
+# （jimeng_image.PROMPT_LIMIT，2026-12-22 起 3000）。
 NO_EXTRA_PARTS_ZH = ("参考图上有的门襟、纽扣、拉链、口袋、刺绣、字母照原样一颗不少地保留；"
                      "参考图上没有的不要自己加（套头款不加门襟、纽扣、拉链）。")
 NO_EXTRA_PARTS_EN = ("Keep every placket, button, zip, pocket or embroidery the reference has; "
@@ -1422,7 +1423,7 @@ def _fit_prompt(segments, limit=None):
     """
     from . import jimeng_image
 
-    limit = limit or getattr(jimeng_image, "PROMPT_LIMIT", 2600)
+    limit = limit or getattr(jimeng_image, "PROMPT_LIMIT", 3000)
     keep = [(priority, part) for priority, part in segments]
     while True:
         text = "".join(part for _, part in keep)
@@ -1535,7 +1536,7 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             # 2026-12-21 压缩：原来这一句 426 字，把款式/材质/领型/门襟/纽扣/袖型/下摆又抄了一遍，
             # 紧接着的商品锁定段已经逐项写了同样的事（还带中英文），压成只讲「A 管商品、B 管人」。
             # 腾出来的字数是给面部哑光、未见部位规则用的：整条 prompt 超过上限会被截尾
-            # （jimeng_image.PROMPT_LIMIT，2026-12-21 从 2000 提到 2600）。
+            # （jimeng_image.PROMPT_LIMIT：2026-12-21 从 2000 提到 2600，12-22 提到 3000）。
             reference_line = (
                 "两张参考图分工固定：参考图 A 是商品图（白底图或实拍图），**只**用于锁定商品；"
                 "参考图 B 是模特图，**只**用于锁定人物——脸、发型、体型、年龄，把 B 里那位模特换到新场景里。"

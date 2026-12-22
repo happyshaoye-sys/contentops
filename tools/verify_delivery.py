@@ -215,6 +215,7 @@ def main() -> int:
         ("contentops/scene_planner.py", "def sanitize_placket", "套头款：老场景的「领口与门襟特写」换掉"),
         ("contentops/buyershow.py", "套头款不加门襟、纽扣、拉链", "套头款：条件式防加件（有的照原样、没有才不许加）"),
         ("contentops/buyershow.py", "def _fit_prompt", "提示词长度预算：超长先丢重复的英文块"),
+        ("contentops/jimeng_image.py", "PROMPT_LIMIT = 3000", "prompt 上限 3000 字（2026-12-22 运营要求）"),
         ("contentops/buyershow.py", "def product_lock_pair", "商品锁定段拆中英两半（英文可降级）"),
         # 「电梯里装空调」（2026-12-22 运营发图）：封闭小空间不排家电和家具
         ("contentops/scene_planner.py", "def is_spartan_place", "封闭小空间判定（电梯/车厢/楼道…）"),

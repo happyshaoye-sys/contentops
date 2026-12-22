@@ -55,9 +55,9 @@ class PlacketSceneTest(unittest.TestCase):
     def test_unseen_surfaces_rule_also_forbids_inventing_patterns(self):
         """2026-12-22：后背凭空多出提花图案 —— 看不见的地方连图案/提花/印花也不许补。
 
-        注：1104034788322（小羊提花）是图案款，prompt 已经顶到 2600，超长降级会先丢重复的
-        英文锁定段（中文那句「也不要自己补图案、提花、印花、刺绣或 logo」照旧在）。
-        英文那半用不带图案的同款开衫来断言。
+        注：1104034788322（小羊提花）是图案款，中文那句「也不要自己补图案、提花、印花、刺绣或
+        logo」一定在；英文那半是重复块，超长降级时会先被丢掉（上限 3000 之后通常不会再超）。
+        所以英文那句用不带图案的同款开衫来断言。
         """
         prompt = buyershow.build_prompt(
             "run-cardigan", "1104034788322", 1, "model", SCENE, "",

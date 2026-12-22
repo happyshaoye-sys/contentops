@@ -119,7 +119,7 @@ check("参考图没拍到的部位（背面、侧面、里侧）" in dual, "参�
 single = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, STYLE_EXTRA)
 check("脸上的油光不要照搬" not in single, "没有参考图 B 时不出「别照搬油光」这句")
 check("脸部是哑光干爽的妆面" in single, "没有参考图 B 时仍然要求哑光")
-# 英文那半和中文那段是同一件事：双参考 + 穿搭顶到 2600 时会先丢英文锁定段（_fit_prompt 的降级），
+# 英文那半和中文那段是同一件事：整条超过 PROMPT_LIMIT 时会先丢英文锁定段（_fit_prompt 的降级），
 # 所以英文断言放在不至于超长的「单参考」这条上；中文那段任何情况下都不丢（下面有专门一节查）。
 single_locked = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, STYLE_EXTRA,
                                       features_en="blue sweater", features_zh="圆领毛衣",
@@ -128,7 +128,7 @@ single_locked = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model",
 check("no invented colour-block panels, yokes, stripes, patterns" in single_locked,
       "英文的没拍到部位规则也在（单参考不超长时）")
 # 双参考是现在的主流写法：2026-12-21 之前 12-21 那批 12 篇全是 2097~2167 字，
-# 被 prompt[:2000] 砍掉整段中文否定清单；上限提到 2600 之后这里改成真判失败。
+# 被 prompt[:2000] 砍掉整段中文否定清单；上限提到 2600（现在是 3000）之后这里改成真判失败。
 check(len(dual) < LIMIT, f"双参考 + 穿搭 + 油光 + 未见部位规则总长 < {LIMIT}", f"{len(dual)} 字")
 
 print("\n=========== 下装（2026-12-21：裤/裙要全身入镜，不能沿用上衣的领口袖口）===========")
