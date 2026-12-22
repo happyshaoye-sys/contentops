@@ -3,7 +3,7 @@
 //        POST /api/videos/local/import（把本地一批视频登记进仓库）
 import { ws } from "../api.js";
 import {
-  chip, confirmAction, esc, fmt, guard, notice, table, toast,
+  chip, confirmAction, esc, fmt, guard, notice, shiftRange, table, toast,
 } from "../ui.js";
 
 const view = { busy: false, guangheFilter: "" };
@@ -739,6 +739,8 @@ function bindLocalVideoScanner(scanner, ctx) {
       }
     }
   });
+  // Shift+点击区间多选（2026-12-22）：本地视频导入这条列表也用同一套
+  shiftRange(scanner, "[data-vi-pick]");
   scanner.addEventListener("change", (event) => {
     const pick = event.target.closest("[data-vi-pick]");
     if (pick) {

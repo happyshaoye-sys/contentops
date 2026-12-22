@@ -1,7 +1,7 @@
 // 素材中心：L1–L4 素材获取降级链、缺素材队列、浏览器扩展采集归档与素材资产台账。
 import { ws } from "../api.js";
 import {
-  LEVEL, POSITION, chip, esc, fmt, guard, moduleChip, notice, statusChip, table, toast,
+  LEVEL, POSITION, chip, esc, fmt, guard, moduleChip, notice, shiftRange, statusChip, table, toast,
 } from "../ui.js";
 import { openTask } from "./taskDetail.js";
 
@@ -290,6 +290,9 @@ function paint(root, ctx) {
   // 勾选框用 change 事件（不是 click）：guard() 只处理 data-act 的点击
   if (!localWired.has(root)) {
     localWired.add(root);
+    // Shift+点击区间多选（2026-12-22）：区间里的框由 shiftRange 改 checked 并补发 change，
+    // 下面的 change 监听照常把它们记进 localPicked
+    shiftRange(root, "[data-local-pick]");
     root.addEventListener("change", (event) => {
       const pick = event.target.closest("[data-local-pick]");
       if (pick) {

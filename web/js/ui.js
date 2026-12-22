@@ -252,6 +252,49 @@ export function guard(el, handler) {
   });
 }
 
+/** Shift+点击区间多选（2026-12-22）：和视频仓库那套一个行为。
+ *
+ *  点一个框 → 记成「锚点」；按住 Shift 再点另一个框 → 两个框之间（含两端）全部跟着
+ *  后点那个框的勾选状态走。多个页面共用这一份实现，别再各写一遍。
+ *    · selector —— 这一组框的选择器，例如 'input[data-bs-pick]'
+ *    · group    —— 可选的分组属性名（如 'data-key'）：只有同一分组才互相连
+ *                  （批次详情里同一篇的 4 张图是一组；视频仓库三个坑位列也是一组一个）
+ *    · disabled 的框跳过；改完补发 change 事件，页面上的「已选 N 条」计数跟着刷新
+ *  每个 root + selector 只绑一次；锚点按「组内序号」记，重画表格后仍然接得上。
+ */
+const shiftAnchors = new WeakMap();
+
+export function shiftRange(root, selector, {group = null} = {}) {
+  if (!root) return;
+  let bound = shiftAnchors.get(root);
+  if (!bound) { bound = new Map(); shiftAnchors.set(root, bound); }
+  const bindKey = `${selector}|${group || ""}`;
+  if (bound.has(bindKey)) return;
+  const memory = new Map();      // 分组值 → 上一次点的框在组里的序号
+  bound.set(bindKey, memory);
+  root.addEventListener("click", (event) => {
+    const box = event.target.closest ? event.target.closest(selector) : null;
+    if (!box || box.disabled || !root.contains(box)) return;
+    const key = group ? String(box.getAttribute(group) || "") : "";
+    const all = [...root.querySelectorAll(selector)].filter((node) => !node.disabled
+      && (!group || String(node.getAttribute(group) || "") === key));
+    const index = all.indexOf(box);
+    if (index < 0) return;
+    const anchor = memory.get(key);
+    if (event.shiftKey && Number.isInteger(anchor) && anchor >= 0 && anchor < all.length) {
+      const from = Math.min(anchor, index);
+      const to = Math.max(anchor, index);
+      for (let at = from; at <= to; at += 1) {
+        const node = all[at];
+        if (node.checked === box.checked) continue;
+        node.checked = box.checked;
+        node.dispatchEvent(new Event("change", {bubbles: true}));
+      }
+    }
+    memory.set(key, index);
+  });
+}
+
 export const field = (label, control, hint = "") => `
   <label class="field">${esc(label)}${control}${hint ? `<small>${esc(hint)}</small>` : ""}</label>`;
 

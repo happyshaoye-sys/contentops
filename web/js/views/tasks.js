@@ -4,8 +4,8 @@
 // 2026-12-04：原「发布中心」页并入本页——待发布（ready）任务、频控台账、RPA 队列、买家秀待办都在下面。
 import { ws } from "../api.js";
 import {
-  GENERATOR, MODULE, POSITION, chip, confirmAction, esc, fmt, guard, modal, notice, statusChip,
-  table, toast,
+  GENERATOR, MODULE, POSITION, chip, confirmAction, esc, fmt, guard, modal, notice, shiftRange,
+  statusChip, table, toast,
 } from "../ui.js";
 import { openTask } from "./taskDetail.js";
 
@@ -298,6 +298,8 @@ function paint(root, ctx) {
       syncCount();
     });
   });
+  // Shift+点击区间多选（2026-12-22）：和视频仓库那套一致
+  shiftRange(root, "[data-pick]");
   root.querySelector('[data-act="batch-all"]')?.addEventListener("click", () => {
     (cache.tasks || []).filter((row) => row.module === "content").forEach((row) => picked.add(row.id));
     root.querySelectorAll("[data-pick]").forEach((box) => { box.checked = true; });

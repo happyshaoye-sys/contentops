@@ -197,6 +197,19 @@ def main() -> int:
          "搜推：剩 3 张能用就不重新生图"),
         # 一键发布光合（2026-12-21）
         ("web/js/views/buyershow.js", "bs-guanghe-all", "生图中心：一键发布光合（整批）"),
+        # Shift+点击区间多选（2026-12-22）：和视频仓库那套一致，所有带勾选框的页面都用同一个 helper
+        ("web/js/ui.js", "export function shiftRange", "全局：Shift+点击区间多选 helper"),
+        ("web/js/views/buyershow.js", 'shiftRange(root, "input[data-bs-pick]")', "生图中心：篇勾选支持 Shift 区间"),
+        ("web/js/views/buyershow.js", 'shiftRange(root, "input[data-bs-run]")', "生图中心：批次勾选支持 Shift 区间"),
+        ("web/js/views/buyershow.js", 'shiftRange(root, "input[data-bs-find]")', "生图中心：跨批次找篇支持 Shift 区间"),
+        ("web/js/views/buyershow.js", 'shiftRange(root, "input[data-bs-img]", { group: "data-key" })',
+         "生图中心：同一篇的图按 data-key 分组区间"),
+        ("web/js/views/textFlywheel.js", 'shiftRange(section, "input[data-fw-pick]")', "图文飞轮：预览勾选支持 Shift 区间"),
+        ("web/js/views/videoFlywheel.js", 'shiftRange(root, "input[data-vf-pick]")', "视频飞轮：预览勾选支持 Shift 区间"),
+        ("web/js/views/tasks.js", 'shiftRange(root, "[data-pick]")', "视频成片任务：勾选支持 Shift 区间"),
+        ("web/js/views/modules.js", 'shiftRange(panel, "[data-pick]")', "内容任务：勾选支持 Shift 区间"),
+        ("web/js/views/materials.js", 'shiftRange(root, "[data-local-pick]")', "素材中心：本地素材勾选支持 Shift 区间"),
+        ("web/js/views/videos.js", 'shiftRange(scanner, "[data-vi-pick]")', "视频仓库：本地导入勾选支持 Shift 区间"),
         # 套头款门襟（2026-12-22 领口被加扣子）＋ 页面加载慢（GMV 同步挪到后台）
         ("contentops/scene_planner.py", "def has_placket", "套头款：门襟判定"),
         ("contentops/scene_planner.py", "def sanitize_placket", "套头款：老场景的「领口与门襟特写」换掉"),

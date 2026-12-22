@@ -2,7 +2,7 @@
 // 内部标识一律叫 flywheel（接口 /api/flywheel*、表 flywheel_*、路由 code text-flywheel），
 // 只有显示名是「图文飞轮」。
 import { api } from "../api.js";
-import { chip, confirmAction, esc, field, fmt, notice, table, toast } from "../ui.js";
+import { chip, confirmAction, esc, field, fmt, notice, shiftRange, table, toast } from "../ui.js";
 
 const drafts = new Map();
 const phases = {
@@ -335,6 +335,8 @@ export async function render(root, ctx) {
 
   paintStatus(section, status);
   paintPreview();
+  // Shift+点击区间多选（2026-12-22）：预览表里的商品勾选框，和视频仓库那套一致
+  shiftRange(section, "input[data-fw-pick]");
   section.addEventListener("click", async (event) => {
     const control = event.target.closest("[data-act]");
     if (!control || control.disabled || busy) return;

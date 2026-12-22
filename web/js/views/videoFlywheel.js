@@ -3,7 +3,7 @@
 // 并且每次点完都会把按钮 disabled 还原（自己写 addEventListener 时忘了还原，
 // 按钮点一下之后就永远是灰的，再点「没反应」——2026-12-19 真实踩过）。
 import { api } from "../api.js";
-import { chip, confirmAction, esc, field, fmt, guard, notice, table, toast } from "../ui.js";
+import { chip, confirmAction, esc, field, fmt, guard, notice, shiftRange, table, toast } from "../ui.js";
 
 let cached = null;   // { status, plan, picked: Set }
 // 回溯天数的「草稿值」：改了输入框 / 点「看最近 7 天」都记在这儿，重画页面不会被 policy 里的旧值盖回去
@@ -240,6 +240,8 @@ export async function render(root, ctx) {
     paintDirsDirty();
   };
   paint();
+  // Shift+点击区间多选（2026-12-22）：预览表里「发布勾选」用的勾选框
+  shiftRange(root, "input[data-vf-pick]");
 
   const section = () => root.querySelector("[data-video-flywheel]");
   const parseDirs = (text) => String(text || "")

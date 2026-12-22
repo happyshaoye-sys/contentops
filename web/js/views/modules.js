@@ -1,7 +1,8 @@
 // 内容任务看板：成片 / 光合 / 搜推 / 主图视频 / 商机发现 五块看板的真实状态、准入进度与数据回流登记。
 import { ws } from "../api.js";
 import {
-  POSITION, STATUS, bars, chip, confirmAction, drawer, esc, fmt, guard, meter, modal, notice, table, toast,
+  POSITION, STATUS, bars, chip, confirmAction, drawer, esc, fmt, guard, meter, modal, notice, shiftRange,
+  table, toast,
 } from "../ui.js";
 
 const VIEW = "modules";
@@ -609,6 +610,21 @@ async function openSubmitPanel(module, label, ctx) {
       await refresh().catch(() => {});
     };
 
+    // Shift+点击区间多选（2026-12-22）：和视频仓库那套一致；区间里的其它框由 shiftRange 改
+    // checked 并补发 change，所以选中集合要挂在 change 上收（onclick 只管被点的那一个）。
+    panel.addEventListener("change", (event) => {
+      const pick = event.target.closest("[data-pick]");
+      if (!pick) return;
+      if (pick.checked) selected.add(pick.dataset.pick);
+      else selected.delete(pick.dataset.pick);
+      refreshSelLabel();
+      const submitButton = panel.querySelector('[data-panel="submit"]');
+      if (submitButton) {
+        submitButton.disabled = selected.size === 0;
+        submitButton.classList.toggle("btn-primary", selected.size > 0);
+      }
+    });
+    shiftRange(panel, "[data-pick]");
     panel.onclick = async (event) => {
       const pick = event.target.closest("[data-pick]");
       if (pick) {

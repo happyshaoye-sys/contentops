@@ -2,7 +2,7 @@
 // 数据源：GET /api/buyershow/state（不传 run_id 列出最近批次，传了给单个批次的全量明细）
 import { ws } from "../api.js";
 import {
-  chip, confirmAction, esc, fmt, guard, notice, table, toast,
+  chip, confirmAction, esc, fmt, guard, notice, shiftRange, table, toast,
 } from "../ui.js";
 
 const view = { busy: false, runId: "", images: {}, titles: {}, picks: {},
@@ -1644,6 +1644,14 @@ function bind(root, ctx, info = {}) {
     styleNode.addEventListener("change", () => saveGen({ style_extra: styleNode.value }, "风格补充词"));
   }
   bindImagePicks(root, info.detail);
+  // Shift+点击区间多选（2026-12-22）：和视频仓库那套一个行为。同一篇的 4 张图按 data-key 分组，
+  // 不会跨篇乱连；篇、批次、跨批次找篇各自一组。
+  shiftRange(root, "input[data-bs-pick]");
+  shiftRange(root, "input[data-bs-run]");
+  shiftRange(root, "input[data-bs-find]");
+  shiftRange(root, "input[data-bs-pick-product]");
+  shiftRange(root, "input[data-bs-img]", { group: "data-key" });
+  shiftRange(root, "input[data-bs-thumb]", { group: "data-key" });
   // 勾选联动：全选 / 计数（批量光合发布用）
   const pickBoxes = () => [...root.querySelectorAll("input[data-bs-pick]:not(:disabled)")];
   const syncPickCount = () => {
