@@ -444,6 +444,29 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual((plan["window"]["slots_total"], plan["window"]["slots_in_pool"]), (1, 1))
         self.assertEqual(plan["products"][0]["product_id"], "100001")
 
+    def test_local_export_is_adopted_without_network(self):
+        """2026-12-22：素材中心限流时走本地 ——「导出数据」的表放进去就自动变成当天快照，不联网。"""
+        inbox = self.root / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        export = inbox / "高价值-搜推素材数据经营数据_20261222_t.csv"
+        export.write_text(
+            "商品id,商品名称,商品类目,商品素材坑位,素材id\n"
+            "1101945472671,阔腿牛仔裤,女装,3/9,4159352791056219\n"
+            "1100964184456,长袖T恤,女装,9/9,2962596893648817\n", encoding="utf-8")
+        adopted = flywheel.adopt_local_export(SHOP, self.day, folders=[inbox], defaults=False)
+        self.assertEqual((adopted["rows"], adopted["slots"]), (2, 2))
+        self.assertEqual(Path(adopted["source"]).name, export.name)
+        snapshot = flywheel.category_snapshot(SHOP, self.day)
+        self.assertTrue(snapshot["exists"])
+        self.assertEqual(snapshot["rows"], 2)
+        path = flywheel_inputs.categories_path(db.DATA / "flywheel", SHOP, self.day)
+        self.assertEqual(flywheel_inputs.read_slots(path.read_text(encoding="utf-8"),
+                                                   allow_same_slots=True),
+                         {"1101945472671": 6, "1100964184456": 0})
+        # 目录里没有导出表时返回空，不炸
+        self.assertEqual(flywheel.adopt_local_export(SHOP, self.day, folders=[self.root / "none"],
+                                                     defaults=False), {})
+
     def test_material_export_csv_is_converted_into_a_snapshot(self):
         """2026-12-22：素材中心「导出数据」拿到的「高价值-搜推素材数据经营数据_….csv」不是中台格式，
         手工传到「商品分类 CSV（兜底）」原来直接报「缺少列：搜推高价值」。

@@ -1243,6 +1243,14 @@ def _flywheel_category_text(payload, shop, day):
     path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, day)
     if path.exists():
         return path.read_text(encoding="utf-8-sig")
+    # 2026-12-22：素材中心被限流、手上也没有快照时，直接吃本地的「导出数据」表（不联网）：
+    # Downloads 里最新的「…搜推素材数据经营数据…」会自动转成当天快照，不用再手工上传。
+    try:
+        adopted = flywheel.adopt_local_export(shop, day)
+    except (ValueError, OSError):
+        adopted = {}
+    if adopted.get("text"):
+        return adopted["text"]
     if payload.get("gmv_day") is not None:
         raise ValueError("请先拉取素材中心分类，或上传商品分类 CSV")
     return None

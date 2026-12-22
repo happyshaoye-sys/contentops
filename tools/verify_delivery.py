@@ -247,13 +247,14 @@ def main() -> int:
         # 连点「拉素材分类」把千牛打到「访问太频繁」（2026-12-21）：加 30 分钟冷却 + 页面显示快照状态
         ("contentops/flywheel.py", "CATEGORY_COOLDOWN", "图文飞轮：拉素材分类 30 分钟冷却"),
         ("contentops/flywheel.py", "def category_snapshot", "图文飞轮：分类快照状态（几点拉的、多少行）"),
-        ("web/js/views/textFlywheel.js", "data-fw-snapshot", "图文飞轮：页面显示今天快照拉没拉"),
+        ("web/js/views/textFlywheel.js", "data-fw-source", "图文飞轮：页面显示当天快照 / 所选本地文件"),
         ("web/js/views/textFlywheel.js", "cooldown_minutes", "图文飞轮：冷却中按钮置灰并倒计时"),
         # 素材中心又撞「亲，访问太频繁」（2026-12-22）：失败也冷却 + 撞限流立刻停手 + 降速
         ("contentops/flywheel.py", "FAILURE_COOLDOWN", "图文飞轮：拉取失败后 45 分钟冷却"),
         ("contentops/flywheel.py", "def record_category_pull", "图文飞轮：记录每次拉取结果（成功/失败）"),
         ("contentops/flywheel.py", "blocked_minutes", "图文飞轮：快照状态带失败冷却"),
-        ("web/js/views/textFlywheel.js", "上次失败", "图文飞轮：页面显示「上次失败 + 冷却倒计时」"),
+        ("web/js/views/textFlywheel.js", "data-fw-online-status", "图文飞轮：页面显示上次拉取失败原因"),
+        ("web/js/views/textFlywheel.js", "blocked_minutes", "图文飞轮：失败冷却也在按钮倒计时里"),
         ("product-page-extension/background.js", "function flywheelThrottleText",
          "扩展：识别「访问太频繁」限流并立刻停手"),
         ("product-page-extension/background.js", "flywheelThrottleShown",

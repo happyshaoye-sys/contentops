@@ -353,6 +353,65 @@ def _failure_cooldown_minutes(shop, day):
     return minutes, state
 
 
+# 素材中心「导出数据」文件的文件名特征（本地兜底用，不联网）
+LOCAL_EXPORT_GLOBS = ("*搜推素材数据经营数据*", "*高价值*.csv", "*店铺优选*.csv", "*超级新品*.csv",
+                      "*重点待新增*.csv")
+
+
+def local_export_files(folders=None, *, defaults=True):
+    """本地的素材中心导出表，按修改时间从新到旧（默认 Downloads + data/flywheel/inbox）。"""
+    roots = [Path(folder) for folder in (folders or [])]
+    if defaults:
+        roots = [Path(Path.home() / "Downloads"), db.DATA / "flywheel" / "inbox", *roots]
+    seen = {}
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            for pattern in LOCAL_EXPORT_GLOBS:
+                for path in root.rglob(pattern):
+                    if path.is_file():
+                        try:
+                            seen[path.resolve()] = path.stat().st_mtime
+                        except OSError:
+                            continue
+        except OSError:
+            continue
+    return [path for path, _ in sorted(seen.items(), key=lambda item: -item[1])]
+
+
+def adopt_local_export(shop, day, *, folders=None, write=True, defaults=True):
+    """用本地的素材中心导出表生成当天的分类快照（**不联网**）。
+
+    2026-12-22：素材中心被限流（「亲，访问太频繁」）时，拉分类这条路走不通；
+    而运营手上本来就有「导出数据」的表。这里按最新的那份自动转成快照，
+    省得再手工上传（文件名没带分类前缀时按「搜推高价值」处理，当初就是从高价值页导的）。
+    """
+    for path in local_export_files(folders, defaults=defaults):
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        name = path.name
+        if not any(word in name for word in ("高价值", "店铺优选", "超级新品", "重点待新增")):
+            name = "高价值-" + name
+        try:
+            text = flywheel_inputs.categories_text_from_bytes(raw, path.name)
+            converted = flywheel_inputs.coerce_categories_text(text, file_name=name)
+            rows = len(flywheel_inputs.read_categories(converted, include_all=True))
+            slots = len(flywheel_inputs.read_slots(converted, allow_same_slots=True))
+        except (ValueError, OSError):
+            continue
+        if not rows:
+            continue
+        if write:
+            target = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(converted, encoding="utf-8")
+        return {"source": str(path), "rows": rows, "slots": slots, "text": converted}
+    return {}
+
+
 def category_snapshot(shop, day):
     """当天商品分类快照的状态：有没有、多少行（全量）、其中带标签多少、几点拉的、还要等几分钟才能再拉。"""
     path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
