@@ -216,6 +216,11 @@ def main() -> int:
         ("contentops/buyershow.py", "套头款不加门襟、纽扣、拉链", "套头款：条件式防加件（有的照原样、没有才不许加）"),
         ("contentops/buyershow.py", "def _fit_prompt", "提示词长度预算：超长先丢重复的英文块"),
         ("contentops/buyershow.py", "def product_lock_pair", "商品锁定段拆中英两半（英文可降级）"),
+        # 「电梯里装空调」（2026-12-22 运营发图）：封闭小空间不排家电和家具
+        ("contentops/scene_planner.py", "def is_spartan_place", "封闭小空间判定（电梯/车厢/楼道…）"),
+        ("contentops/scene_planner.py", "SPARTAN_BANNED_LIGHT_WORDS", "光线：空调/暖气/落地灯不排进电梯车厢"),
+        ("contentops/scene_planner.py", "SPARTAN_BANNED_MARK_WORDS", "当季痕迹：暖气/空调/窗帘不排进电梯车厢"),
+        ("contentops/scene_planner.py", "ACTION_NEEDS_PLACE", "动作：窗台/柜台要求现场真有"),
         ("contentops/engine.py", "def _sync_sycm_gmv", "生意参谋 GMV 改在调度循环里同步（不卡页面）"),
         ("contentops/db.py", "PRAGMA journal_mode", "数据库连接不再每次抢写锁"),
         # 整表翻页 807 页被千牛打断（2026-12-21）：拉素材分类改成只查 GMV 达标商品（10 个/请求）

@@ -716,6 +716,35 @@ PLACE_NEUTRAL_ACTIONS = ("平铺", "折叠", "斜放", "展开", "叠放", "袖�
                          "搭在", "卷起", "堆成", "提起", "立起来", "摊平", "露出", "对折",
                          "垂在", "朝向镜头")
 
+# ---------------------------------------------------------------- 封闭小空间没有家电和家具（2026-12-22）
+# 运营发来一张图问「电梯里装空调？」—— 一张电梯对镜自拍里，顶上画了一台壁挂空调 + 天花机。
+# 查库确认就是这一句（批次 bs-1797841196-798e7551 / 商品 1100912033122 第 7 篇）：
+#   场景：Inside a small elevator under crisp light under cool air-conditioner tubes, … The dry warmth
+#         of indoor heating.
+# 也就是两条「房间里才有的东西」被配到了电梯上：
+#   光线「空调房里冷白灯的清晰光」→ 模型照着画了空调；痕迹「室内暖气烘着的干燥暖意」→ 又画了暖气，
+#   空调和暖气还同时在画面里。
+# 老规则只挡了「车厢/公交车/出租车/网约车」（light_fits_place 里的 VEHICLE_WORDS），
+# 而且从来没管过「当季生活痕迹」和「动作」。这里把「封闭小空间」和「房间专属元素」各列一份，
+# 光线 / 痕迹 / 动作三条轴统一按它过滤。
+SPARTAN_PLACE_WORDS = ("电梯", "车厢", "公交车", "出租车", "网约车", "长廊", "楼道", "楼梯",
+                       "台阶", "更衣", "快递柜", "驿站", "候车", "站台")
+# 这些光源要求现场真有：空调、暖气、风扇、窗帘/窗台、落地灯、台灯、柜台射灯、柜下灯带
+SPARTAN_BANNED_LIGHT_WORDS = ("空调", "暖气", "风扇", "灯带", "落地灯", "台灯", "射灯", "柜台",
+                              "窗边", "窗外", "窗帘")
+# 当季生活痕迹里同样属于「房间」的（电梯里不会有暖气/空调/风扇/窗帘/窗台）
+SPARTAN_BANNED_MARK_WORDS = ("暖气", "空调", "风扇", "窗帘", "窗台")
+# 动作里点名的家具/台面：现场没有就别排（原来只挡了「衣架」）
+ACTION_NEEDS_PLACE = (
+    (("窗台", "望向窗外"), ("窗", "飘窗", "窗前")),           # 「坐在窗台上」/「转身望向窗外」得真有窗
+    (("柜台",), ("柜台", "店", "超市", "商场", "奶茶", "快餐", "咖啡", "茶水间")),
+)
+
+
+def is_spartan_place(location_zh: str) -> bool:
+    """是不是「封闭小空间」：装不了空调/暖气，也没有落地灯、柜台、窗台这类家具。"""
+    return any(word in str(location_zh or "") for word in SPARTAN_PLACE_WORDS)
+
 
 def _is_indoor(location_zh: str) -> bool:
     text = str(location_zh)
@@ -734,6 +763,11 @@ def _action_fits(action_zh: str, indoor: bool, location_zh: str = "") -> bool:
         # 「整理衣架上的外套」得现场真有衣架：公交车后排/地铁/电梯/图书馆里不可能有
         # （2026-12-18 出过「公交车后排…tidies the coat on the rack」→ 模型在车厢里画了一排衣架）
         return any(key in str(location_zh) for key in RACK_PLACE_WORDS)
+    for words, place_words in ACTION_NEEDS_PLACE:
+        # 2026-12-22「电梯里装空调」同一类：动作点名的家具现场没有就别排
+        # （实测出过「电梯间里…sits on the windowsill scrolling her phone」）
+        if any(word in text for word in words):
+            return any(key in str(location_zh) for key in place_words)
     if any(word in text for word in MIRROR_ACTIONS):
         # 「对着镜子转身」得现场真有镜子：小区快递柜旁没有
         return any(key in str(location_zh) for key in ("镜", "卫生间", "衣柜", "试衣间"))
@@ -753,6 +787,8 @@ def _mark_for(season: str, location_zh: str, index: int):
 
     室内没有合适的痕迹时**宁可不加**：以前 pool 为空会退回全量痕迹，结果把
     「阳光把地面晒得发白」塞进了电梯里（2026-12-06 实测）。
+    2026-12-22：封闭小空间（电梯/车厢/楼道…）再排掉「房间专属」的痕迹——
+    「室内暖气烘着的干燥暖意」落在电梯上，模型就画了暖气片（和空调同框）。
     """
     marks = list(SEASON_MARKS.get(season) or ())
     if not marks:
@@ -763,6 +799,9 @@ def _mark_for(season: str, location_zh: str, index: int):
                   or any(word in row[0] for word in ("暖气", "空调", "风扇", "窗帘"))]
     outdoor_set = [row for row in marks if row not in indoor_set]
     pool = indoor_set if indoor else outdoor_set
+    if indoor and is_spartan_place(location_zh):
+        pool = [row for row in pool
+                if not any(word in row[0] for word in SPARTAN_BANNED_MARK_WORDS)]
     if not pool:
         return None
     return pool[index % len(pool)]
@@ -857,8 +896,22 @@ def camera_fits(camera_zh: str, location_zh: str) -> bool:
 
 
 def light_fits_place(light_zh: str, location_zh: str) -> bool:
-    if any(word in str(location_zh) for word in VEHICLE_WORDS):
-        return not any(word in str(light_zh) for word in FIXTURE_LIGHT_WORDS)
+    """光线和地点配不配。
+
+    2026-12-15：车里不会有落地灯/台灯/柜台射灯（实测出过「公交车后排 + 镜面自拍」）。
+    2026-12-22（运营「电梯里装空调？」）：封闭小空间连**空调/暖气/风扇**和窗边光都不成立——
+    电梯间里配「空调房里冷白灯的清晰光」，模型直接画了一台壁挂空调。
+    """
+    place = str(location_zh or "")
+    light = str(light_zh or "")
+    if is_spartan_place(place):
+        if any(word in light for word in SPARTAN_BANNED_LIGHT_WORDS):
+            return False
+        # 「镜前灯的均匀白光」要现场真有镜子；电梯有，车厢/楼道没有
+        if "镜前灯" in light and not any(key in place for key in MIRROR_PLACE_WORDS):
+            return False
+    if any(word in place for word in VEHICLE_WORDS):
+        return not any(word in light for word in FIXTURE_LIGHT_WORDS)
     return True
 
 
