@@ -1218,7 +1218,10 @@ def _flywheel_slots(payload, shop, day, scope, category_text=None):
     if isinstance(text, str) and text.strip():
         return flywheel_inputs.read_slots(text, day=day, shop=shop, **scope)
     category_slots = {}
-    if category_text is not None and flywheel_inputs.read_categories(category_text):
+    # 2026-12-22：这里原来用 read_categories(category_text)（只算带标签的），
+    # 手工上传的表标签一列全 0（比如文件名没带分类前缀）时会被当成「没有分类」→ 坑位一个都不读，
+    # 预览只显示「缺坑位数据 N 个」，看不出是为什么。改成 include_all=True：有没有标签都读坑位。
+    if category_text is not None and flywheel_inputs.read_categories(category_text, include_all=True):
         category_slots = flywheel_inputs.read_slots(category_text, day=day, shop=shop, allow_same_slots=True, **scope)
     _, slot_path = flywheel_inputs.daily_paths(db.DATA / "flywheel", shop, day)
     if not slot_path.exists():

@@ -415,6 +415,35 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual(flywheel.category_snapshot(SHOP, self.day)["blocked_minutes"], 0)
 
 
+    def test_slots_are_read_even_when_no_row_carries_a_tag(self):
+        """2026-12-22：手工传的表四个标签列全是 0（比如文件名没带分类前缀）时，
+        _flywheel_slots 原来用 read_categories()（只算带标签的）判断「有没有分类」得到 False →
+        一个坑位都不读 → 预览只剩一句「缺坑位数据 N 个」。改成 include_all=True 就一直读坑位。"""
+        from contentops import api
+
+        text = ("商品ID,搜推高价值,店铺优选,超级新品,重点待新增精选素材,空余坑位\n"
+                "100001,0,0,0,0,4\n100002,0,0,0,0,0\n")
+        scope = {"shop_name": "测试店", "platform_shop_id": "183654511"}
+        slots = api._flywheel_slots({"shop": SHOP, "day": self.day}, SHOP, self.day, scope, text)
+        self.assertEqual(slots, {"100001": 4, "100002": 0})
+
+    def test_plan_says_why_when_slots_do_not_line_up(self):
+        """分类表读到了、坑位表却是空的 / 对不上 → 直接说清楚，不要只报「缺坑位数据 N 个」。"""
+        categories = {"100001": ["搜推高价值"], "100002": ["搜推高价值"]}
+        document = self.gmv([("100001", 900, self.day), ("100002", 800, self.day)], days=1)
+        with self.assertRaises(ValueError) as caught:
+            flywheel.make_plan(self.c, SHOP, self.day, document, {}, categories=categories,
+                               gmv_day=self.day, gmv_days=1)
+        self.assertIn("一个空余坑位都没读到", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            flywheel.make_plan(self.c, SHOP, self.day, document, {"999999": 5}, categories=categories,
+                               gmv_day=self.day, gmv_days=1)
+        self.assertIn("对不上", str(caught.exception))
+        plan = flywheel.make_plan(self.c, SHOP, self.day, document, {"100001": 3}, categories=categories,
+                                  gmv_day=self.day, gmv_days=1)
+        self.assertEqual((plan["window"]["slots_total"], plan["window"]["slots_in_pool"]), (1, 1))
+        self.assertEqual(plan["products"][0]["product_id"], "100001")
+
     def test_material_export_csv_is_converted_into_a_snapshot(self):
         """2026-12-22：素材中心「导出数据」拿到的「高价值-搜推素材数据经营数据_….csv」不是中台格式，
         手工传到「商品分类 CSV（兜底）」原来直接报「缺少列：搜推高价值」。

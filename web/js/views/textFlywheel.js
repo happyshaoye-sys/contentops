@@ -67,7 +67,7 @@ function previewMarkup(preview, selected) {
     <div class="card">
       <div class="card-head"><div><h3>排期预览</h3>
         <p>${esc(period)} ${rolling ? "累计" : "单日"} GMV 超过 ${fmt.money(win.min_gmv)}${coverage}</p>
-        <p>商品池 ${fmt.n(win.pool || win.tagged_products || 0)} 个 · 其中匹配到 GMV ${fmt.n(win.matched_gmv || 0)} 个 · 候选 ${fmt.n(products.length)} 个商品 · 共 ${fmt.n(total)} 套 · 查到坑位 ${fmt.n(matched)} 个 · 缺坑位数据 ${fmt.n(missingSlots)} 个${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
+        <p>商品池 ${fmt.n(win.pool || win.tagged_products || 0)} 个 · 其中匹配到 GMV ${fmt.n(win.matched_gmv || 0)} 个 · 候选 ${fmt.n(products.length)} 个商品 · 共 ${fmt.n(total)} 套 · 查到坑位 ${fmt.n(matched)} 个 · 缺坑位数据 ${fmt.n(missingSlots)} 个${win.slots_total ? ` · 坑位表 ${fmt.n(win.slots_total)} 个商品（其中 ${fmt.n(win.slots_in_pool || 0)} 个在商品池里）` : ""}${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
         <p data-fw-selection aria-live="polite"></p>
       </div>${products.length ? `<label class="check-field"><input type="checkbox" data-fw-pick-all> 全选候选商品</label>` : ""}</div>
       ${table([

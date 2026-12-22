@@ -221,6 +221,18 @@ def _candidate_totals(connection, shop, day, document, categories, gmv_day, gmv_
 def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_day=None, gmv_days=1):
     """按所选日期范围汇总商品 GMV，再按空位计算套数。"""
     totals, window, minimum = _candidate_totals(connection, shop, day, document, categories, gmv_day, gmv_days)
+    # 2026-12-22：分类表读到了、坑位却一个都对不上时，要明说到底缺什么，
+    # 别只丢一句「缺坑位数据 N 个」（手工上传导出表那次就是这样卡住的）
+    if categories is not None:
+        if not slots:
+            raise ValueError(
+                f"分类表读到 {len(categories)} 个商品，但一个空余坑位都没读到："
+                "手工上传的表要带「空余坑位」列（素材中心导出表的「商品素材坑位 已用/上限」会自动换算）")
+        if not (set(slots) & set(categories)):
+            raise ValueError(
+                f"坑位表（{len(slots)} 个商品）和这次分类表的 {len(categories)} 个商品对不上："
+                "两张表不是同一批商品，请检查上传的文件")
+        window.update(slots_total=len(slots), slots_in_pool=len(set(slots) & set(categories)))
     window["min_gmv"] = _money_text(minimum)
     reservations = _reservations(connection, shop, day)
     eligible = sorted((pid for pid in totals if totals[pid] > minimum),
