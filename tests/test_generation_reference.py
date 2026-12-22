@@ -89,6 +89,42 @@ class ReferenceSelectionTest(unittest.TestCase):
         _, urls = self.save_materials(ITEM, [garment(), garment(back=True), closeup()])
         self.assertEqual(buyershow.resolve_main_image(ITEM, SHOP), urls[0])
 
+    def test_prefer_the_earlier_front_even_when_the_back_is_slightly_more_textured(self):
+        """2026-12-22 运营：「参考图选错了，选成裤子的背面了」（商品 1101759629364）。
+
+        真实情形：白底正面在第 5 张、白底背面在第 6 张，背面多了个贴袋 + 松紧腰头，
+        中心纹理只高出 11%（3.093 → 3.443）。旧口径按纹理取大 → 选中背面 →
+        出图把后袋画到正面。现在同档里主图顺序优先，细节要高出 ≥1.5 倍才越位。
+        """
+        front = garment()
+        back = garment(back=True)
+        draw = ImageDraw.Draw(back)       # 后袋：中心区域的高频纹理（随机噪点，中值滤波压不掉）
+        seed = 12345
+        for x in range(150, 210):         # 60×60：纹理只比正面高 ~18%（1.397 → 1.649），够不上 1.5 倍
+            for y in range(240, 300):
+                seed = (seed * 1103515245 + 12345) % (1 << 31)
+                shade = 20 + seed % 120
+                draw.point((x, y), fill=(shade, shade, shade + 3))
+        _, urls = self.save_materials(ITEM, [front, back, closeup()])
+        images = workflow.load_browser_materials(ITEM, SHOP)["images"]
+        details = [generation_reference._candidate(path, (0, 0)).center_detail for path in images[:2]]
+        self.assertGreater(details[1], details[0], "测试前提：背面中心纹理确实更高")
+        self.assertLess(details[1] / details[0], generation_reference.DETAIL_MARGIN,
+                        "测试前提：差距在 1.5 倍以内，靠顺序决定")
+        pair = generation_reference.choose_pair(images)
+        self.assertEqual(pair["a"]["index"], 1)
+        self.assertEqual(buyershow.resolve_main_image(ITEM, SHOP), urls[0])
+
+    def test_a_much_sharper_later_image_can_still_beat_order(self):
+        """细节真的高出一大截（≥1.5 倍）时，靠后的图仍然可以越过靠前的。"""
+        sharp = generation_reference.Candidate((1, 1, 1), False, False, 6.0)
+        soft = generation_reference.Candidate((1, 1, 1), False, False, 3.0)
+        near = generation_reference.Candidate((1, 1, 1), False, False, 3.4)
+        self.assertEqual(generation_reference._pick_front([("f", 1, soft), ("b", 2, near)])[0], "f")
+        self.assertEqual(generation_reference._pick_front([("f", 1, soft), ("s", 2, sharp)])[0], "s")
+        self.assertEqual(generation_reference._pick_front([("f", 1, soft)])[0], "f")
+        self.assertIsNone(generation_reference._pick_front([]))
+
     def test_use_model_photo_when_it_shows_the_garment(self):
         _, urls = self.save_materials(ITEM, [closeup(), garment(model=True)])
         self.assertEqual(buyershow.resolve_main_image(ITEM, SHOP), urls[1])

@@ -338,11 +338,41 @@ def _cropped_portrait(path, crop_top):
         return None
 
 
+# 2026-12-22：同一档候选（都是无促销条、单人、白底平铺）里，**靠前的就是正面**。
+# 商品 1101759629364（毛呢阔腿裤）第 5 张是白底正面、第 6 张是白底背面，两张 detail 只差 11%
+# （3.093 / 3.443，背面那条多了个贴袋和松紧腰头）—— 原来按 detail 取大，选中了背面，
+# 出图就把后袋画到了正面（运营：「参考图选错了，选成裤子的背面了」）。
+# 淘宝主图的顺序约定是「正面先、背面后」，所以档内改成：**主图顺序优先**，
+# 只有排在后面的图细节明显更多（≥ DETAIL_MARGIN 倍中心纹理）才越过它。
+DETAIL_MARGIN = 1.5
+
+
+def _pick_front(group):
+    """同档候选里挑一张：靠前优先，除非后面的中心纹理明显更多（≥ DETAIL_MARGIN 倍）。
+
+    group 必须已按主图顺序排好（_candidates 的输出就是）。
+    """
+    if not group:
+        return None
+    best_detail = max(entry[2].center_detail for entry in group)
+    floor = best_detail / DETAIL_MARGIN
+    for entry in group:
+        if entry[2].center_detail >= floor:
+            return entry
+    return group[0]
+
+
+def _tier(entry):
+    """A 的档次（越高越好）：无促销条 > 单人 > 不是模特图（白底平铺 > 模特上身）。"""
+    return (not entry[2].banner, entry[2].people <= 2, not entry[2].model)
+
+
 def choose_pair(paths):
     """选 A（定商品）和 B（定人物），并带上原图位置、文件摘要、颜色依据和选中原因。
 
     A：最靠前的合格完整图定主推色 → 同色候选里挑正面完整、细节清楚、背景干净的那张；
        暂缺白底图时，干净清晰的同款模特图也可以当 A。
+       （2026-12-22）同档里改成主图顺序优先，见 DETAIL_MARGIN / _pick_front。
     B：同款同色的模特图（脸部清楚、无促销条），用来定人物；没有合格的就返回 None。
     """
     sources = _sources(paths)
@@ -366,8 +396,7 @@ def choose_pair(paths):
         if not portraits:
             return {"a": None, "b": None, "candidates": 0, "anchor_color": [],
                     "reason": "没有能看清完整商品的图"}
-        best = max(portraits, key=lambda entry: (
-            entry[2].people <= 2, entry[2].center_detail, -entry[1]))
+        best = _pick_front([entry for entry in portraits if entry[2].people <= 2] or portraits)
         notes = "没有白底完整图，用实拍模特图当 A"
         crop_top = getattr(best[2], "crop_top", 0.0) or 0.0
         if crop_top:
@@ -382,9 +411,10 @@ def choose_pair(paths):
     anchor = candidates[0][2].color
     same = [entry for entry in candidates
             if sum((a - b) ** 2 for a, b in zip(anchor, entry[2].color)) <= 43 ** 2]
-    # A 优先：无促销条 > **单人图**（多人搭配图会把几个人一起画出来）> 不是模特图（白底平铺）> 细节清楚
-    picked = max(same, key=lambda entry: (
-        not entry[2].banner, entry[2].people <= 2, not entry[2].model, entry[2].center_detail))
+    # A 优先：无促销条 > **单人图**（多人搭配图会把几个人一起画出来）> 不是模特图（白底平铺）；
+    # 同档里按主图顺序取正面（靠前优先，后面的图细节要明显更多才越过它，见 _pick_front）。
+    best_tier = max(_tier(entry) for entry in same)
+    picked = _pick_front([entry for entry in same if _tier(entry) == best_tier])
     notes = ["正面完整、细节清楚"]
     if picked[2].model:
         notes.append("暂无白底图，用干净清晰的同款模特图")
@@ -417,8 +447,9 @@ def choose_pair(paths):
     b = None
     note = portrait_reason
     if models:
-        best = max(models, key=lambda entry: (
-            entry[2].people <= 2, entry[2].center_detail, -entry[1]))
+        # 模特图同样按主图顺序取正面（靠前优先，细节要明显更多才越过它）
+        single = [entry for entry in models if entry[2].people <= 2]
+        best = _pick_front(sorted(single or models, key=lambda entry: entry[1]))
     else:
         # 2026-12-19：同色模特图一张都没有时（960249452950 牛仔裤只有一张棚拍模特图、
         # 1016490822306 只有带促销条的模特图），B 空着 → 人物退回「生成一个中国模特」。

@@ -221,6 +221,10 @@ def main() -> int:
         ("contentops/scene_planner.py", "SPARTAN_BANNED_LIGHT_WORDS", "光线：空调/暖气/落地灯不排进电梯车厢"),
         ("contentops/scene_planner.py", "SPARTAN_BANNED_MARK_WORDS", "当季痕迹：暖气/空调/窗帘不排进电梯车厢"),
         ("contentops/scene_planner.py", "ACTION_NEEDS_PLACE", "动作：窗台/柜台要求现场真有"),
+        # 参考图 A 选成了裤子背面（2026-12-22）：同档改为主图顺序优先
+        ("contentops/generation_reference.py", "def _pick_front", "参考图 A：同档主图顺序优先（取正面）"),
+        ("contentops/generation_reference.py", "DETAIL_MARGIN", "参考图 A：细节要高出 1.5 倍才越过顺序"),
+        ("contentops/generation_reference.py", "def _tier", "参考图 A：档次（无促销条 > 单人 > 白底平铺）"),
         ("contentops/engine.py", "def _sync_sycm_gmv", "生意参谋 GMV 改在调度循环里同步（不卡页面）"),
         ("contentops/db.py", "PRAGMA journal_mode", "数据库连接不再每次抢写锁"),
         # 整表翻页 807 页被千牛打断（2026-12-21）：拉素材分类改成只查 GMV 达标商品（10 个/请求）
