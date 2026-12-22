@@ -221,7 +221,10 @@ def main() -> int:
         ("contentops/scene_planner.py", "def is_spartan_place", "封闭小空间判定（电梯/车厢/楼道…）"),
         ("contentops/scene_planner.py", "SPARTAN_BANNED_LIGHT_WORDS", "光线：空调/暖气/落地灯不排进电梯车厢"),
         ("contentops/scene_planner.py", "SPARTAN_BANNED_MARK_WORDS", "当季痕迹：暖气/空调/窗帘不排进电梯车厢"),
-        ("contentops/scene_planner.py", "ACTION_NEEDS_PLACE", "动作：窗台/柜台要求现场真有"),
+        ("contentops/scene_planner.py", "ACTION_NEEDS_PLACE", "动作：窗台/柜台/台阶/栏杆/户外椅要求现场真有"),
+        ("contentops/scene_planner.py", "ACTION_BANNED_PLACE", "动作：露天不靠墙、电梯里不翻书"),
+        ("contentops/scene_planner.py", "def sanitize_action_props", "老场景：道具不成立的动作换成安全动作"),
+        ("contentops/scene_planner.py", "SPARTAN_CAMERA_BANNED", "小空间：不排长焦/贴地机位"),
         # 参考图 A 选成了裤子背面（2026-12-22）：同档改为主图顺序优先
         ("contentops/generation_reference.py", "def _pick_front", "参考图 A：同档主图顺序优先（取正面）"),
         ("contentops/generation_reference.py", "DETAIL_MARGIN", "参考图 A：细节要高出 1.5 倍才越过顺序"),

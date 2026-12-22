@@ -1518,6 +1518,11 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     # 2026-12-22：图案款（参考图只有正面）——老场景里的「过肩视角 / 镜面自拍 / 镜子地点」
     # 换成正面机位，别把镜头对着参考图没拍到的后背
     prompt = scene_planner.sanitize_backview(prompt, product_title)
+    # 2026-12-22：老场景里动作点名的道具现场没有（电梯里整理衣架、公交上靠着柜台、
+    # 快递柜旁落座户外椅……）→ 换成不挑地方的动作
+    if isinstance(scene, dict):
+        place_zh = scene_planner.place_zh_of((scene.get("axes") or {}).get("location") or "")
+        prompt = scene_planner.sanitize_action_props(prompt, place_zh)
     bottom = is_bottom_product(product_title)
     motif = scene_planner.has_motif(product_title)
     if vest:

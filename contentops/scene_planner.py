@@ -790,15 +790,93 @@ SPARTAN_BANNED_LIGHT_WORDS = ("空调", "暖气", "风扇", "灯带", "落地灯
 # 当季生活痕迹里同样属于「房间」的（电梯里不会有暖气/空调/风扇/窗帘/窗台）
 SPARTAN_BANNED_MARK_WORDS = ("暖气", "空调", "风扇", "窗帘", "窗台")
 # 动作里点名的家具/台面：现场没有就别排（原来只挡了「衣架」）
+# 2026-12-22 二次收紧（运营：「别的轻微不合理……一起收紧」，点名「校园长廊 + 落座户外椅」）：
+# 台阶 / 栏杆 / 户外椅 这三种也是**长在地上的道具**，搬不动；翻书和靠墙反过来要求
+# 「不是露天/不是服务场所」。
 ACTION_NEEDS_PLACE = (
     (("窗台", "望向窗外"), ("窗", "飘窗", "窗前")),           # 「坐在窗台上」/「转身望向窗外」得真有窗
     (("柜台",), ("柜台", "店", "超市", "商场", "奶茶", "快餐", "咖啡", "茶水间")),
+    (("台阶",), ("台阶", "石阶", "楼梯", "阶梯", "地铁站出入口", "天桥", "楼道")),
+    (("栏杆",), ("栏杆", "护栏", "桥", "江边", "阳台", "露台", "楼梯", "楼道")),
+    (("户外椅",), ("公园", "花园", "广场", "露台", "庭院", "长椅", "石凳", "草地", "露营",
+                "阳台")),
 )
+# 反之：这些动作在现场「不该有」的东西旁边就不成立
+ACTION_BANNED_PLACE = (
+    # 露天场所没有墙可靠（公园/花园/广场/江边/天桥/菜市场/斑马线/街区/石阶/花坛/步道/草地）
+    (("靠着墙",), ("公园", "花园", "广场", "江边", "天桥", "菜市场", "斑马线", "街区",
+                "居民街", "石阶", "花坛", "步道", "草地")),
+    # 卫生间/超市/快递驿站/停车场/更衣区/电梯里没人站在那儿翻书
+    (("翻书",), ("卫生间", "超市", "菜市场", "快递", "驿站", "停车场", "更衣", "冷柜", "电梯")),
+)
+# 老场景里动作不成立时换成「不挑地方」的动作（低头回消息：站着就能做）
+SAFE_ACTION_ZH = "低头回消息"
+SAFE_ACTION_EN = "looks down to answer a text"
+# 动作的中文 → 场景英文原句（sanitize 老场景要用）
+ACTION_EN_TEXT = {
+    "整理衣架上的外套": "tidies the coat on the rack",
+    "在台阶上坐下": "takes a seat on the steps",
+    "靠着栏杆远望": "leans on the railing and looks out",
+    "落座户外椅": "settles into an outdoor chair",
+    "侧身靠着墙": "leans against the wall",
+    "低头翻书": "flips through a book",
+    "坐在窗台上看手机": "sits on the windowsill scrolling her phone",
+    "靠着柜台看手机": "leans on the counter checking her phone",
+    "转身望向窗外": "turns toward the window",
+    "对着镜子转身": "turns in front of the mirror",
+    "对镜整理衣摆": "checks the hem in a mirror",
+}
+# 小空间里没有「拉开距离」和「趴地上」的余地（2026-12-22 审计：228 条轴里 65 条）
+SPARTAN_CAMERA_BANNED = ("长焦压缩背景", "贴地从下往上")
 
 
 def is_spartan_place(location_zh: str) -> bool:
     """是不是「封闭小空间」：装不了空调/暖气，也没有落地灯、柜台、窗台这类家具。"""
     return any(word in str(location_zh or "") for word in SPARTAN_PLACE_WORDS)
+
+
+def place_zh_of(location: str) -> str:
+    """把场景 axes 里的英文地点（"inside a small elevator"）换回中文地名；找不到就返回空串。
+
+    老场景的动作校验要用中文地名（规则全是按中文关键词写的）；认不出来就别改，
+    宁可不换动作也不要按错地点乱换。
+    """
+    text = str(location or "").strip()
+    if not text:
+        return ""
+    for row in (*LOCATIONS_MODEL, *LOCATIONS_PRODUCT):
+        if row[1] == text:
+            return row[0]
+    return ""
+
+
+def action_place_ok(action_zh: str, location_zh: str) -> bool:
+    """这条动作在这个地点成不成立（道具/家具规则；室内外与镜子另算）。"""
+    text = str(action_zh or "")
+    place = str(location_zh or "")
+    for words, place_words in ACTION_NEEDS_PLACE:
+        if any(word in text for word in words):
+            return any(key in place for key in place_words)
+    for words, banned in ACTION_BANNED_PLACE:
+        if any(word in text for word in words):
+            return not any(key in place for key in banned)
+    return True
+
+
+def sanitize_action_props(text: str, location_zh: str) -> str:
+    """老场景里动作点名的道具现场没有（电梯里整理衣架、公交上靠着柜台、外卖口蹲着翻书…）→ 换成安全动作。
+
+    location_zh 为空时不动（拿不到地点就别乱改）。
+    """
+    out = str(text or "")
+    place = str(location_zh or "")
+    if not out or not place:
+        return out
+    for action_zh, en_phrase in ACTION_EN_TEXT.items():
+        if en_phrase not in out or action_place_ok(action_zh, place):
+            continue
+        out = out.replace(en_phrase, SAFE_ACTION_EN)
+    return out
 
 
 def _is_indoor(location_zh: str) -> bool:
@@ -818,11 +896,10 @@ def _action_fits(action_zh: str, indoor: bool, location_zh: str = "") -> bool:
         # 「整理衣架上的外套」得现场真有衣架：公交车后排/地铁/电梯/图书馆里不可能有
         # （2026-12-18 出过「公交车后排…tidies the coat on the rack」→ 模型在车厢里画了一排衣架）
         return any(key in str(location_zh) for key in RACK_PLACE_WORDS)
-    for words, place_words in ACTION_NEEDS_PLACE:
-        # 2026-12-22「电梯里装空调」同一类：动作点名的家具现场没有就别排
-        # （实测出过「电梯间里…sits on the windowsill scrolling her phone」）
-        if any(word in text for word in words):
-            return any(key in str(location_zh) for key in place_words)
+    if not action_place_ok(action_zh, location_zh):
+        # 2026-12-22「电梯里装空调」同一类：动作点名的家具/道具现场没有就别排
+        # （实测出过「电梯间里…sits on the windowsill」「校园长廊…落座户外椅」）
+        return False
     if any(word in text for word in MIRROR_ACTIONS):
         # 「对着镜子转身」得现场真有镜子：小区快递柜旁没有
         return any(key in str(location_zh) for key in ("镜", "卫生间", "衣柜", "试衣间"))
@@ -945,8 +1022,15 @@ RACK_PLACE_WORDS = ("衣柜", "晾衣杆", "试衣间", "更衣", "玄关", "卧
 
 
 def camera_fits(camera_zh: str, location_zh: str) -> bool:
-    if any(word in str(camera_zh) for word in MIRROR_CAMERAS):
-        return any(word in str(location_zh) for word in MIRROR_PLACE_WORDS)
+    text = str(camera_zh or "")
+    place = str(location_zh or "")
+    if any(word in text for word in MIRROR_CAMERAS):
+        return any(word in place for word in MIRROR_PLACE_WORDS)
+    if is_spartan_place(place):
+        # 2026-12-22：小空间里没有长焦要的距离，也没有趴在地上拍的余地
+        # （审计实测：网约车副驾 / 电梯间里 抽到「长焦压缩背景」「贴地从下往上」）
+        if any(word in text for word in SPARTAN_CAMERA_BANNED):
+            return False
     return True
 
 
