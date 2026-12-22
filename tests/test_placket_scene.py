@@ -46,6 +46,7 @@ class PlacketSceneTest(unittest.TestCase):
         self.assertIn("和参考图一致", prompt)
         # 防「私自加」是条件句：有就保留、没有才不许加
         self.assertIn(buyershow.NO_EXTRA_PARTS_ZH, prompt)
+        self.assertIn("参考图上没有的门襟、纽扣、拉链、口袋、刺绣也不要自己加", prompt)
         self.assertIn("套头款不加门襟、纽扣、拉链", prompt)
         self.assertIn(buyershow.NO_EXTRA_PARTS_EN.strip(), prompt)
         # 套头款的近景机位名被换掉（这条才是「领口多出扣子」的直接来源）

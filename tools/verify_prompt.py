@@ -163,6 +163,8 @@ sweater = buyershow.build_prompt("bs-verify", "1099703819912", 1, "model", PLACK
 # 防「私自加」只能是条件句「参考图有的一颗不少，没有的才不许加」。
 check("领口/门襟/纽扣/袖口/下摆" in sweater, "套头款：一致性约束原样保留（有扣子的参考图照旧被约束）")
 check(buyershow.NO_EXTRA_PARTS_ZH in sweater, "套头款：加条件式防加件（有的照原样、没有才不许加）")
+check("参考图上没有的门襟、纽扣、拉链、口袋、刺绣也不要自己加" in sweater,
+      "防加件的否定半句点名口袋/拉链/刺绣（牛仔裤大腿被加过工装口袋）")
 check("套头款不加门襟、纽扣、拉链" in sweater, "套头款：括号里点明套头款不加门襟/纽扣/拉链")
 check(buyershow.NO_EXTRA_PARTS_EN.strip() in sweater, "套头款：英文条件句也在（不超长时不丢）")
 check("collar and placket" not in sweater, "套头款：机位不排「领口与门襟特写」")

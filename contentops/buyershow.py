@@ -1247,12 +1247,17 @@ PRODUCT_LOCK_EN = (
 )
 # 2026-12-22：「参考图有的就一颗不少地保留，参考图没有的才不许加」——条件式的一句，
 # 对所有上衣都加上。这样标题没写「扣」也不会把「有扣子要保持原样」那条约束抹掉。
+# 2026-12-22 二次（运营）：否定半句把「口袋、拉链、刺绣」也点名——牛仔裤那篇第 1 张
+# 大腿被加了两只工装口袋，原句只说「参考图上没有的不要自己加（套头款不加门襟、纽扣、拉链）」，
+# 括号里没提口袋。
 # 字数压到最短：这条要跟「参考图一致」的原有约束共存，整条 prompt 还不能超上限
 # （jimeng_image.PROMPT_LIMIT，2026-12-22 起 3000）。
 NO_EXTRA_PARTS_ZH = ("参考图上有的门襟、纽扣、拉链、口袋、刺绣、字母照原样一颗不少地保留；"
-                     "参考图上没有的不要自己加（套头款不加门襟、纽扣、拉链）。")
+                     "参考图上没有的门襟、纽扣、拉链、口袋、刺绣也不要自己加"
+                     "（套头款不加门襟、纽扣、拉链）。")
 NO_EXTRA_PARTS_EN = ("Keep every placket, button, zip, pocket or embroidery the reference has; "
-                     "invent none it lacks (no placket, buttons or zip on a pullover). ")
+                     "add none it lacks — no extra pocket, zip, embroidery, placket or button "
+                     "(and no placket, buttons or zip on a pullover). ")
 # 2026-12-22 运营：「1104034788322 重出的图背面还是全都有图案」。
 # 该商品 10 张主图全是正面（胸口、袖口、下摆各几只小羊），背面一张都没有；
 # 光靠商品锁定段里那句「参考图没拍到的背面不要凭空加图案」没管住，模型照样把正面的
