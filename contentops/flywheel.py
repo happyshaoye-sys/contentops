@@ -24,6 +24,12 @@ SLOT_CHECK_MAX_AGE = timedelta(minutes=5)
 # 同一天连点会把千牛打到「亲，访问太频繁，请稍后重试。」（2026-12-21 13:16、13:28 连点两次后中招），
 # 所以手动拉有 30 分钟冷却；自动排期只在缺快照时才拉，不受影响。
 CATEGORY_COOLDOWN = timedelta(minutes=30)
+# 2026-12-22：这一轮（四分类 44 + GMV 达标 36 = 80 个请求）在第 15/36 批被 mtop 打断
+# （「TIMEOUT::接口超时」，页面上弹「亲，访问太频繁，请稍后重试。」）。
+# 关键漏洞：冷却只认**成功留下的快照文件**（category_snapshot 的 exists 才看 cooldown），
+# 失败不留文件 → 立刻又能点「拉素材分类」→ 再打一遍 → 越打越凉。
+# 所以失败也要记冷却，而且比成功更久（45 分钟）。
+FAILURE_COOLDOWN = timedelta(minutes=45)
 _next_intake = 0.0
 _source_errors = {}
 
@@ -286,13 +292,62 @@ def _summary(connection, row):
             "uncertain": status["uncertain"], "slot_full": status["slot_full"]}
 
 
+def _pull_state_path(shop, day):
+    path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
+    return path.with_name("categories.pull.json")
+
+
+def record_category_pull(shop, day, ok, message=""):
+    """记下这次拉取的结果。失败（尤其被限流）之后要冷却，不能立刻再打一遍（2026-12-22）。"""
+    state = {"at": datetime.now(timezone.utc).isoformat(), "ok": bool(ok),
+             "message": str(message or "")[:200]}
+    try:
+        path = _pull_state_path(shop, day)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except (OSError, ValueError):
+        return {}
+    return state
+
+
+def category_pull_state(shop, day):
+    """上一次拉取的结果（成功/失败、几点、说了什么）。没有记录返回 {}。"""
+    try:
+        data = json.loads(_pull_state_path(shop, day).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _failure_cooldown_minutes(shop, day):
+    """上次拉取**失败**之后还要等几分钟（成功过的快照有自己的 30 分钟冷却）。"""
+    state = category_pull_state(shop, day)
+    if not state or state.get("ok"):
+        return 0, state
+    try:
+        at = datetime.fromisoformat(str(state.get("at") or ""))
+    except ValueError:
+        return 0, state
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    left = FAILURE_COOLDOWN - (datetime.now(timezone.utc) - at)
+    seconds = max(0.0, left.total_seconds())
+    minutes = int(seconds // 60) + (1 if seconds % 60 else 0) if seconds else 0
+    return minutes, state
+
+
 def category_snapshot(shop, day):
     """当天商品分类快照的状态：有没有、多少行（全量）、其中带标签多少、几点拉的、还要等几分钟才能再拉。"""
     path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
     try:
         stat = path.stat()
     except OSError:
-        return {"exists": False, "rows": 0, "tagged": 0, "pulled_at": "", "cooldown_minutes": 0}
+        # 还没快照：如果上一次拉取失败过，也要按失败冷却（不然能连点，越点越凉）
+        blocked, state = _failure_cooldown_minutes(shop, day)
+        return {"exists": False, "rows": 0, "tagged": 0, "pulled_at": "", "cooldown_minutes": 0,
+                "blocked_minutes": blocked,
+                "blocked_reason": str(state.get("message") or "") if blocked else "",
+                "last_attempt_at": str(state.get("at") or ""), "last_attempt_ok": state.get("ok")}
     rows = 0
     tagged = 0
     try:
@@ -311,7 +366,8 @@ def category_snapshot(shop, day):
     seconds = max(0.0, left.total_seconds())
     return {"exists": True, "rows": rows, "tagged": tagged,
             "pulled_at": datetime.fromtimestamp(stat.st_mtime, CHINA_TZ).strftime("%Y-%m-%d %H:%M"),
-            "cooldown_minutes": int(seconds // 60) + (1 if seconds % 60 else 0) if seconds else 0}
+            "cooldown_minutes": int(seconds // 60) + (1 if seconds % 60 else 0) if seconds else 0,
+            "blocked_minutes": 0, "blocked_reason": "", "last_attempt_at": "", "last_attempt_ok": None}
 
 
 def status(connection, shop):

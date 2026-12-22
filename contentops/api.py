@@ -1258,6 +1258,12 @@ def flywheel_categories():
                     f"今天 {snapshot['pulled_at'][11:]} 刚拉过（{snapshot['rows']} 个商品），"
                     f"素材中心会限流，请 {snapshot['cooldown_minutes']} 分钟后再拉；"
                     f"确实要立刻重拉就带上 force")
+            if not snapshot["exists"] and snapshot.get("blocked_minutes"):
+                # 2026-12-22：上一次拉取失败（第 15/36 批被 mtop 打断），失败也要冷却，不许马上再来一轮
+                raise ValueError(
+                    f"上一次拉取失败（{snapshot.get('blocked_reason') or '被限流'}），"
+                    f"素材中心会限流，请 {snapshot['blocked_minutes']} 分钟后再拉；"
+                    f"确实要立刻重拉就带上 force")
             mode = str(payload.get("mode") or "gmv")
             product_ids = []
             threshold = ""

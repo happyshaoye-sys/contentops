@@ -249,6 +249,15 @@ def main() -> int:
         ("contentops/flywheel.py", "def category_snapshot", "图文飞轮：分类快照状态（几点拉的、多少行）"),
         ("web/js/views/textFlywheel.js", "data-fw-snapshot", "图文飞轮：页面显示今天快照拉没拉"),
         ("web/js/views/textFlywheel.js", "cooldown_minutes", "图文飞轮：冷却中按钮置灰并倒计时"),
+        # 素材中心又撞「亲，访问太频繁」（2026-12-22）：失败也冷却 + 撞限流立刻停手 + 降速
+        ("contentops/flywheel.py", "FAILURE_COOLDOWN", "图文飞轮：拉取失败后 45 分钟冷却"),
+        ("contentops/flywheel.py", "def record_category_pull", "图文飞轮：记录每次拉取结果（成功/失败）"),
+        ("contentops/flywheel.py", "blocked_minutes", "图文飞轮：快照状态带失败冷却"),
+        ("web/js/views/textFlywheel.js", "上次失败", "图文飞轮：页面显示「上次失败 + 冷却倒计时」"),
+        ("product-page-extension/background.js", "function flywheelThrottleText",
+         "扩展：识别「访问太频繁」限流并立刻停手"),
+        ("product-page-extension/background.js", "flywheelThrottleShown",
+         "扩展：页面上弹了风控提示也算限流"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

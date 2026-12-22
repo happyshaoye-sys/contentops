@@ -351,8 +351,11 @@ class FlywheelTests(unittest.TestCase):
 
     def test_category_snapshot_reports_freshness_and_cooldown(self):
         # 没有快照：没有、行数 0、没有冷却
-        self.assertEqual(flywheel.category_snapshot(SHOP, self.day),
+        empty = flywheel.category_snapshot(SHOP, self.day)
+        self.assertEqual({key: empty[key] for key in
+                          ("exists", "rows", "tagged", "pulled_at", "cooldown_minutes")},
                          {"exists": False, "rows": 0, "tagged": 0, "pulled_at": "", "cooldown_minutes": 0})
+        self.assertEqual(empty["blocked_minutes"], 0)
         rpa_id = engine.enqueue_flywheel_categories(self.c, SHOP, self.day, shop_name="测试店",
                                                     platform_shop_id="183654511")
         engine.finish_rpa(self.c, rpa_id, {"state": "ok", "facts": {
@@ -384,6 +387,32 @@ class FlywheelTests(unittest.TestCase):
         self.assertTrue(stale["exists"])
         self.assertEqual((stale["rows"], stale["tagged"]), (3, 2))
         self.assertEqual(stale["cooldown_minutes"], 0)
+
+    def test_failed_pull_also_gets_a_cooldown(self):
+        """2026-12-22：拉取失败（第 15/36 批被 mtop 打断）之后没有快照文件，
+        原来冷却只看「有没有成功快照」→ 失败后能立刻再点「拉素材分类」→ 再被限流。失败也要冷却 45 分钟。"""
+        rpa_id = engine.enqueue_flywheel_categories(
+            self.c, SHOP, self.day, shop_name="测试店", platform_shop_id="183654511")
+        engine.finish_rpa(self.c, rpa_id, {
+            "state": "failed",
+            "message": "素材中心分类读取失败：第 15/36 批（10 个商品）读不到：TIMEOUT::接口超时"})
+        state = flywheel.category_snapshot(SHOP, self.day)
+        self.assertFalse(state["exists"])
+        self.assertGreater(state["blocked_minutes"], 40)
+        self.assertLessEqual(state["blocked_minutes"], 45)
+        self.assertIn("第 15/36 批", state["blocked_reason"])
+        # 成功之后就没有失败冷却了
+        flywheel.record_category_pull(SHOP, self.day, True, "读到 3 个带标签的商品")
+        self.assertEqual(flywheel.category_snapshot(SHOP, self.day)["blocked_minutes"], 0)
+        # 45 分钟之前的失败也不再挡
+        flywheel.record_category_pull(SHOP, self.day, False, "限流")
+        path = flywheel._pull_state_path(SHOP, self.day)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        from datetime import datetime, timedelta as _td, timezone as _tz
+
+        data["at"] = (datetime.now(_tz.utc) - _td(minutes=46)).isoformat()
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(flywheel.category_snapshot(SHOP, self.day)["blocked_minutes"], 0)
 
 
 if __name__ == "__main__":

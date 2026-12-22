@@ -12410,8 +12410,18 @@ async function collectFlywheelByIds(readChunk, chunks, options = {}) {
       throw new Error(`查素材中心超时（第 ${index + 1}/${chunks.length} 批，已读 ${byId.size} 个）`);
     }
     let reply = ((await readChunk(chunks[index])) || [])[0];
+    if (reply && reply.throttled) {
+      throw new Error(`素材中心限流（${why(reply)}）：第 ${index + 1}/${chunks.length} 批就没读完，`
+        + `先停手别再点了，过 45 分钟再拉`);
+    }
     if (!reply || !reply.ok) {
+      // 失败批等 4 秒再重试一次（连着重打等于自己加码，2026-12-22 就是这么凉的）
+      await new Promise((done) => setTimeout(done, 4000));
       reply = ((await readChunk(chunks[index])) || [])[0];   // 失败批单独重试一次
+      if (reply && reply.throttled) {
+        throw new Error(`素材中心限流（${why(reply)}）：第 ${index + 1}/${chunks.length} 批重试也没过，`
+          + `先停手别再点了，过 45 分钟再拉`);
+      }
       if (!reply || !reply.ok) {
         throw new Error(`第 ${index + 1}/${chunks.length} 批（${chunks[index].length} 个商品）读不到：`
           + why(reply));
@@ -12485,6 +12495,10 @@ async function collectFlywheelCategories(readWave, options = {}) {
     label: filter.label, condition: filter.condition, pageNo: 1})))) || [];
   const plans = filters.map((filter, index) => {
     const reply = heads[index];
+    if (reply && reply.throttled) {
+      throw new Error(`素材中心限流（${why(reply)}）：${filter.label} 第 1 页就没读到，`
+        + `先停手别再点了，过 45 分钟再拉`);
+    }
     if (!reply || !reply.ok) throw new Error(`${filter.label} 第 1 页读不到：${why(reply)}`);
     const got = absorb(filter.label, reply);
     const total = Number((reply.model && reply.model.totalCount) || 0);
@@ -12507,9 +12521,18 @@ async function collectFlywheelCategories(readWave, options = {}) {
       for (let index = 0; index < batch.length; index += 1) {
         const reply = replies[index];
         if (reply && reply.ok) { absorb(plan.label, reply); continue; }
+        if (reply && reply.throttled) {
+          throw new Error(`素材中心限流（${why(reply)}）：${plan.label} 第 ${batch[index]} 页就没读到，`
+            + `先停手别再点了，过 45 分钟再拉`);
+        }
+        await new Promise((done) => setTimeout(done, 4000));
         const retry = ((await readWave([{label: plan.label, condition: plan.condition,
           pageNo: batch[index]}])) || [])[0];
         if (retry && retry.ok) { absorb(plan.label, retry); continue; }
+        if (retry && retry.throttled) {
+          throw new Error(`素材中心限流（${why(retry)}）：${plan.label} 第 ${batch[index]} 页重试也没过，`
+            + `先停手别再点了，过 45 分钟再拉`);
+        }
         throw new Error(`${plan.label} 第 ${batch[index]} 页读不到：${why(retry || reply)}`);
       }
       onProgress(`${plan.label} 第 ${batch[0]}–${batch[batch.length - 1]}/${plan.pages} 页`, true,
@@ -12578,6 +12601,22 @@ function flywheelCategoryConfigPage(api, scene, expectedShop, timeoutMs) {
   });
 }
 
+/** 页面里是不是弹了「亲，访问太频繁，请稍后重试。」这类风控提示（2026-12-22 又中招一次）。 */
+function flywheelThrottleShown() {
+  try {
+    const text = String((document.body && document.body.innerText) || "");
+    return /访问太频繁|请稍后重试|操作过于频繁|系统繁忙/.test(text);
+  } catch (error) {
+    return false;
+  }
+}
+
+/** mtop 的错误文本是不是限流 */
+function flywheelThrottleText(text) {
+  return /访问太频繁|请稍后重试|RGV587|FAIL_SYS_USER_VALIDATE|USER_VALIDATE|TOO_MANY|限流|风控|被挤爆|spam/i
+    .test(String(text || ""));
+}
+
 /** 页面里批量读商品列表页（并发 + 每个请求之间等 delayMs），只回传需要的字段，避免几 MB 消息体。 */
 function flywheelCategoryListPage(api, paramsList, timeoutMs, delayMs = 40, workers = 4) {
   return new Promise((resolve) => {
@@ -12606,7 +12645,9 @@ function flywheelCategoryListPage(api, paramsList, timeoutMs, delayMs = 40, work
           clearTimeout(timer);
           const ret = error && error.ret
             ? (Array.isArray(error.ret) ? error.ret.join("|") : String(error.ret)) : "";
-          done({ok: false, why: ret || String((error && (error.message || error)) || "无返回")});
+          const why = ret || String((error && (error.message || error)) || "无返回");
+          // 2026-12-22：被限流时要立刻停手（继续打只会更凉），把 throttle 标记带回后台
+          done({ok: false, why, throttled: flywheelThrottleText(why) || flywheelThrottleShown()});
         });
     });
     const out = new Array(list.length);
@@ -12679,7 +12720,7 @@ async function runFlywheelCategories(item, config, payload) {
           [FLYWHEEL_SLOTS_API, requests.map((one) => ({
             pageNo: one.pageNo, pageSize: FLYWHEEL_CATE_PAGE_SIZE, scene: "material_center",
             condition: JSON.stringify(one.condition), orderBys: "", statWindow: "30d",
-            source: "qn_material_center"})), 20000, 60, 3]),
+            source: "qn_material_center"})), 20000, 250, 2]),
         {codeMap, filters, expect, onProgress: progress});
       const merged = new Map();
       for (const row of tagged.rows) merged.set(row.product_id, {...row, tags: [...row.tags]});
@@ -12691,13 +12732,13 @@ async function runFlywheelCategories(item, config, payload) {
           chunks.push(wanted.slice(start, start + batch));
         }
         progress("按 GMV 达标商品补全量池", true,
-          `${wanted.length} 个商品 / ${chunks.length} 个请求（每批 10 个，约 3 请求/秒）`);
+          `${wanted.length} 个商品 / ${chunks.length} 个请求（每批 10 个，每批之间等 0.9 秒）`);
         extra = await collectFlywheelByIds(
           (chunk) => run(flywheelCategoryListPage,
             [FLYWHEEL_SLOTS_API, [{
               pageNo: 1, pageSize: chunk.length, scene: "material_center",
               condition: JSON.stringify({itemIds: chunk}), orderBys: "", statWindow: "30d",
-              source: "qn_material_center"}], 20000, 300, 1]),
+              source: "qn_material_center"}], 20000, 900, 1]),
           chunks, {codeMap, onProgress: progress});
         for (const row of extra.rows) {
           const existing = merged.get(row.product_id);

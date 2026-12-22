@@ -197,7 +197,9 @@ export async function render(root, ctx) {
     const dated = draft.day && draft.gmvDay && draft.gmvDay <= draft.day;
     // 当天快照刚拉过就别再点：一次 45 个素材中心请求，连点会被平台限流
     const snapshot = status.categories || {};
-    const cooldown = Number(snapshot.cooldown_minutes) || 0;
+    // 2026-12-22：拉取失败（第 15/36 批被限流）没有快照文件，但也要冷却，不然立刻能再点一次、越点越凉
+    const cooldown = Math.max(Number(snapshot.cooldown_minutes) || 0,
+      Number(snapshot.blocked_minutes) || 0);
     const categoriesButton = section.querySelector('[data-act="fw-categories"]');
     categoriesButton.disabled = busy || draft.day !== status.day || cooldown > 0;
     categoriesButton.textContent = cooldown > 0 ? `拉素材分类（${cooldown} 分钟后再拉）` : "拉素材分类";
@@ -208,7 +210,10 @@ export async function render(root, ctx) {
       snapshotLabel.innerHTML = snapshot.exists
         ? `${chip("pass", "已拉")}<span class="hint"> ${esc(String(snapshot.pulled_at || "").slice(11))} 拉的 · `
           + `${fmt.n(rows)} 个商品${tagged && tagged < rows ? `（带标签 ${fmt.n(tagged)}）` : ""}</span>`
-        : chip("warn", "今天还没拉");
+        : (Number(snapshot.blocked_minutes) > 0
+          ? `${chip("warn", "上次失败")}<span class="hint"> ${esc(String(snapshot.blocked_reason || "").slice(0, 80))}`
+            + ` · ${Number(snapshot.blocked_minutes)} 分钟后再拉</span>`
+          : chip("warn", "今天还没拉"));
     }
     section.querySelector('[data-act="fw-preview"]').disabled = busy || !dated;
     const rows = selectedProducts();

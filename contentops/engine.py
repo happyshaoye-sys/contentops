@@ -2104,6 +2104,10 @@ def finish_flywheel_categories(connection, row, result):
         connection.execute("UPDATE rpa_queue SET result=?, updated_at=? WHERE rpa_id=?",
                            (json.dumps({"state": "cancelled", "message": detail}, ensure_ascii=False),
                             db.now(), row["rpa_id"]))
+        try:
+            flywheel.record_category_pull(row["shop_id"], str(payload.get("day") or ""), False, detail)
+        except (ValueError, OSError):
+            pass
         return False, detail
     if ok:
         try:
@@ -2118,6 +2122,11 @@ def finish_flywheel_categories(connection, row, result):
     receipt = {"state": "ok" if ok else "failed", "message": detail, "counts": facts.get("counts")}
     connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
                        ("done" if ok else "failed", json.dumps(receipt, ensure_ascii=False), db.now(), row["rpa_id"]))
+    # 2026-12-22：失败也要记一笔——不然失败不留快照文件，冷却就不生效，能立刻再点一次「拉素材分类」
+    try:
+        flywheel.record_category_pull(row["shop_id"], str(payload.get("day") or ""), ok, detail)
+    except (ValueError, OSError):
+        pass
     return ok, detail[:200]
 
 
