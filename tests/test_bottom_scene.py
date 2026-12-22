@@ -1,0 +1,77 @@
+"""下装（裤/半身裙）的生图规则：机位不裁下半身、提示词换成腰头/裤脚/全身入镜（2026-12-21）。"""
+import unittest
+
+from contentops import buyershow, scene_planner
+
+PANTS = "Basic House/百家好通勤宽松版型毛呢阔腿裤女"
+SKIRT = "百家好高腰A字半身裙女秋冬"
+TOPS = "百家好简约圆领毛衣女装"
+DRESS = "百家好碎花连衣裙女"
+
+
+class BottomSceneTest(unittest.TestCase):
+    def test_is_bottom_recognises_pants_and_skirts_only(self):
+        self.assertTrue(scene_planner.is_bottom(PANTS))
+        self.assertTrue(scene_planner.is_bottom("复古直筒牛仔裤"))
+        self.assertTrue(scene_planner.is_bottom(SKIRT))
+        self.assertFalse(scene_planner.is_bottom(TOPS))
+        self.assertFalse(scene_planner.is_bottom(DRESS))      # 连衣裙是一件的，不算下装
+        self.assertTrue(buyershow.is_bottom_product(PANTS))
+
+    def test_batch_axes_never_picks_a_camera_that_crops_the_legs(self):
+        axes = scene_planner.batch_axes(12, count=4, style="model", season="winter",
+                                        seed="pants|axes", title=PANTS)
+        cameras = [axis["camera_zh"] for axis in axes]
+        self.assertTrue(cameras)
+        for camera in cameras:
+            self.assertNotIn("半身", camera)                  # 半身机位会把裤子裁掉
+            self.assertNotIn("过肩", camera)
+            self.assertNotIn("领口与门襟特写", camera)        # 裤子没有领口
+            self.assertNotIn("袖口与下摆特写", camera)
+        actions = [axis["action_zh"] for axis in axes]
+        for action in actions:
+            self.assertNotIn(action, scene_planner.BOTTOM_ACTION_BANNED)
+        # 上衣款照旧会排到那几种机位（不是把整个池子改没了）
+        top_axes = scene_planner.batch_axes(24, count=4, style="model", season="winter",
+                                            seed="tops|axes", title=TOPS)
+        self.assertTrue(any("半身" in axis["camera_zh"] or "过肩" in axis["camera_zh"]
+                            for axis in top_axes))
+
+    def test_prompt_asks_for_full_body_and_uses_bottom_wording(self):
+        scene = {"en": "Beside the salon mirror under soft daylight, a young Chinese woman in her "
+                       "twenties leans against the wall. A half-body eye-level shot captures the "
+                       "trousers she is wearing.",
+                 "zh": "半身平视"}
+        prompt = buyershow.build_prompt(
+            "run-pants", "1099915903971", 1, "model", scene, "",
+            features_en="office-ready relaxed fit trousers", features_zh="通勤宽松版型长裤",
+            wardrobe=buyershow.wardrobe_rule(PANTS), product_title=PANTS)
+        self.assertIn(buyershow.BOTTOM_FRAMING_ZH, prompt)
+        self.assertIn(buyershow.BOTTOM_FRAMING_EN, prompt)
+        self.assertIn("必须全身入镜", prompt)
+        # 锁定段换成下装说法，不再出现上衣那套部位
+        self.assertIn("下装必须就是参考图里这一条", prompt)
+        self.assertIn("腰头", prompt)
+        self.assertNotIn("领口/门襟/纽扣/袖口/下摆", prompt)
+        # 穿搭段是「下装」那一套
+        self.assertIn(buyershow.WARDROBE_BOTTOM_ZH, prompt)
+        # 老场景里的半身机位被换成全身（不然模型还是按半身裁）
+        self.assertNotIn("half-body", prompt)
+        self.assertIn("full-body eye-level shot", prompt)
+
+    def test_tops_keep_the_old_lock_and_wardrobe(self):
+        scene = {"en": "By a bedroom window under soft overcast daylight, a young Chinese woman "
+                       "stretches her arms. A over-the-shoulder angle captures the knit sweater.",
+                 "zh": "窗边"}
+        prompt = buyershow.build_prompt(
+            "run-top", "1097022831204", 1, "model", scene, "",
+            features_en="blue sweater", features_zh="圆领毛衣",
+            wardrobe=buyershow.wardrobe_rule(TOPS), product_title=TOPS)
+        self.assertIn("领口/门襟/纽扣/袖口/下摆", prompt)
+        self.assertNotIn("必须全身入镜", prompt)
+        self.assertIn("over-the-shoulder", prompt)          # 上衣照旧能排过肩视角
+        self.assertIn(buyershow.WARDROBE_TOP_ZH, prompt)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -188,6 +188,16 @@ def main() -> int:
         ("contentops/flywheel.py", "def category_snapshot", "图文飞轮：快照状态报全量行数与带标签数"),
         # 执行记录状态不联动（2026-12-21）：批次一旦写成「需核对」就不再重算
         ("contentops/flywheel.py", "def settle", "图文飞轮：执行记录状态按帖子状态自动收尾"),
+        # 下装特判（2026-12-21）：裤子以前和上衣同一套机位/提示词，半身机位把裤子裁掉了
+        ("contentops/scene_planner.py", "def is_bottom", "下装：裤/裙判定"),
+        ("contentops/scene_planner.py", "def sanitize_bottom", "下装：老场景的半身/领口特换掉"),
+        ("contentops/buyershow.py", "PRODUCT_LOCK_BOTTOM_ZH", "下装：锁定段换成腰头/裤脚"),
+        ("contentops/buyershow.py", "BOTTOM_FRAMING_ZH", "下装：要求全身入镜"),
+        # 4 张里 1 张劣质 AI、剩 3 张能用 → 只去掉坏图重发，不重生图（2026-12-21）
+        ("contentops/buyershow.py", "enough = len(good) >= SOUTUI_MIN_IMAGES",
+         "搜推：剩 3 张能用就不重新生图"),
+        # 一键发布光合（2026-12-21）
+        ("web/js/views/buyershow.js", "bs-guanghe-all", "生图中心：一键发布光合（整批）"),
         # 整表翻页 807 页被千牛打断（2026-12-21）：拉素材分类改成只查 GMV 达标商品（10 个/请求）
         ("contentops/flywheel.py", "def gmv_pool_ids", "图文飞轮：候选只取 GMV 达标的商品"),
         ("product-page-extension/background.js", "collectFlywheelByIds", "素材分类：按商品 ID 查标签+坑位"),

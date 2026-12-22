@@ -446,6 +446,10 @@ function detailCard(detail) {
             id="bs-pick-count"></span></button>
           <button class="btn btn-primary btn-sm" data-act="bs-batch-guanghe" data-dry="0">批量光合发布<span
             id="bs-pick-count2"></span></button>
+          <button class="btn btn-primary btn-sm" data-act="bs-guanghe-all" data-dry="0"
+            title="不用一篇篇勾：整批已出图、还没发过光合的篇都用（被标劣质 AI 的图自动不选）">一键发布光合（整批）</button>
+          <button class="btn btn-sm" data-act="bs-guanghe-all" data-dry="1"
+            title="整批自检：只填不点发布">一键光合自检（整批）</button>
             <select id="bs-soutui-filter" class="btn btn-sm" style="min-width:170px">
               <option value="">搜推：全部（${fmt.n(posts.length)}）</option>
               ${Object.entries(soutuiCounts).sort((a, b) => b[1] - a[1])
@@ -927,6 +931,64 @@ function bind(root, ctx, info = {}) {
         } finally {
           view.busy = false;
         }
+        await ctx.reload();
+        return;
+      }
+      if (action === "bs-guanghe-all") {
+        // 2026-12-21 运营要求：一批里已经发过搜推的篇，再发光合不用一篇篇勾图 → 一键整批发。
+        // 规则：已出图 + 没发过光合（也不是合并篇）+ 有能用的图；被标劣质 AI 的图自动不选。
+        const dryRun = data.dry === "1";
+        const allPosts = Array.isArray(info.detail?.posts) ? info.detail.posts : [];
+        const plan = [];
+        const skipped = [];
+        const name = (row) => `${row.product_id}#${row.idx}`;
+        for (const post of allPosts) {
+          const urls = Array.isArray(post.image_urls) ? post.image_urls : [];
+          const keep = imageSelection(post).keep;
+          if (post.archived_at) { skipped.push(`${name(post)}：已归档`); continue; }
+          if (isSoutuiMerge(post)) { skipped.push(`${name(post)}：合并篇只发搜推`); continue; }
+          if (post.status !== "generated" || post.regen_plan) {
+            skipped.push(`${name(post)}：还没出完图`); continue;
+          }
+          if (["published", "guanghe_publishing", "uploading", "guanghe_selfcheck"].includes(post.publish)) {
+            skipped.push(`${name(post)}：已经发过/在发`); continue;
+          }
+          if (!keep.length) { skipped.push(`${name(post)}：没有能用的图`); continue; }
+          if (!dryRun && post.copy_issue) { skipped.push(`${name(post)}：文案面料不符，先重写文案`); continue; }
+          plan.push({ post, picks: keep.length === urls.length ? null : keep });
+        }
+        if (!plan.length) {
+          toast(`整批没有可发光合的篇：${skipped.slice(0, 3).join("；")}`, "err");
+          return;
+        }
+        const linkInput = root.querySelector("#bs-link-product");
+        const linkId = (linkInput && linkInput.value || "").trim();
+        const totalImages = plan.reduce((sum, item) => sum + (item.picks ? item.picks.length : 4), 0);
+        const ok = await confirmAction(
+          `${dryRun ? "整批光合自检：只填不点发布" : "整批一键发到淘宝光合"}，共 ${plan.length} 篇 / `
+          + `${totalImages} 张图（被标劣质 AI 的图自动不选，约 1.5 分钟/篇）`
+          + (skipped.length ? `；跳过 ${skipped.length} 篇` : "")
+          + `${linkId ? `，关联商品 ${linkId}` : ""}${dryRun ? "" : "。继续吗？"}`,
+          { okText: dryRun ? "开始自检" : "一键发布", danger: !dryRun });
+        if (!ok) return;
+        view.busy = true;
+        const done = [];
+        const failed = [];
+        for (const item of plan) {
+          try {
+            const result = await ws.buyershowGuanghe({
+              run_id: info.detail?.run?.run_id || view.runId, product_id: item.post.product_id,
+              idx: item.post.idx, dry_run: dryRun, link_product_id: linkId, picks: item.picks,
+            });
+            done.push(`${name(item.post)}（${String(result.rpa_id || "").slice(0, 8)}）`);
+          } catch (error) {
+            failed.push(`${name(item.post)}：${error.message || "排队失败"}`);
+          }
+        }
+        view.busy = false;
+        toast(`已排队 ${done.length} 篇${failed.length ? `，失败 ${failed.length} 篇` : ""}`
+          + `${skipped.length ? `，跳过 ${skipped.length} 篇` : ""}`, failed.length ? "err" : "ok");
+        if (failed.length) console.warn("[bs-guanghe-all] 失败：", failed);
         await ctx.reload();
         return;
       }

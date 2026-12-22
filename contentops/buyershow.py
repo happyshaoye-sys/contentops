@@ -1275,6 +1275,43 @@ SLEEVELESS_RE = re.compile(r"无袖|露臂|裸臂|露(?:出)?(?:上)?手臂|吊�
                            r"sleeveless|strapless|bare arms?|off[- ]shoulder", re.IGNORECASE)
 
 
+def is_bottom_product(title: str) -> bool:
+    """商品是不是下装（裤/半身裙）——提示词要换一套「看得见下半身」的说法。"""
+    from . import scene_planner
+
+    return scene_planner.is_bottom(str(title or ""))
+
+
+# 下装锁定段（2026-12-21）：原来照抄上衣那套「领口/门襟/纽扣/袖口/下摆」，裤子根本没这些部位，
+# 机位还排到半身/过肩/领口特写 → 出来的图几乎看不见裤子。这里换成腰头/裤长/裤腿/裤脚/口袋，
+# 并且明写「必须全身入镜、从腰头到裤脚完整可见」。
+PRODUCT_LOCK_BOTTOM_ZH = (
+    "商品锁定：下装必须就是参考图里这一条{features_zh}。颜色、图案及其位置、腰头、长度、"
+    "裤腿或裙摆的廓形、裤脚/下摆、口袋、门襟拉链或纽扣都和参考图一致；不要改款、不要改色、"
+    "不要换图案、不要挪动细节位置，不要自己加 logo、花纹、腰带或破洞；不要改材质"
+    "（牛仔不要画成呢料、毛呢不要画成针织）、不要加减任何部件；"
+    "参考图没拍到的部位（背面、里侧）按同一颜色、同一面料延续，不要自己加拼色块、横向拼接或口袋；"
+    "商品结构一处都不能动。"
+)
+PRODUCT_LOCK_BOTTOM_EN = (
+    "The bottoms must be exactly the reference item{features_en}: keep the colour, the pattern and its "
+    "placement, the waistband, the length, the leg or skirt silhouette, the hem, the pockets and the "
+    "placket/zip identical; do not redesign, recolour or change the fabric, and do not add a belt, "
+    "rips, logos or patterns. Unseen surfaces (back, inside) continue in the same colour and fabric — "
+    "no invented panels, yokes or pockets."
+)
+# 下装额外要求：全身入镜（否则模型按半身机位把裤子裁掉）
+BOTTOM_FRAMING_ZH = ("下装是主角：必须全身入镜，从腰头到裤脚/裙摆完整可见，"
+                     "不要裁到膝盖、不要只拍上半身，镜头不能切掉脚。")
+BOTTOM_FRAMING_EN = ("The bottoms are the subject: full-body framing, the whole garment visible from "
+                     "waistband to hem — never crop at the knee, never show only the upper body. ")
+# 下装的上衣约束（原来的「这件就是最外层、不要外套」对裤子不成立）
+WARDROBE_BOTTOM_ZH = ("穿搭：上衣只用黑、白、米、灰、驼这类中性色纯色简单款，衣摆塞进腰头或短款不盖住腰头，"
+                      "不要用长外套或长下摆盖住裤子；不要加腰带，不要用大包挡住裤腿；商品不能被任何东西遮挡。")
+WARDROBE_BOTTOM_EN = ("Plain neutral top, tucked in or cropped so the waistband stays visible; "
+                      "no long coat over it, no belt, no bag covering the leg.")
+
+
 def allows_outerwear(title: str) -> bool:
     """商品本身是不是外套类（外套才允许人物身上出现外套/围巾这类季节痕迹）。"""
     return bool(OUTERWEAR_RE.search(str(title or "")))
@@ -1297,6 +1334,9 @@ def drop_sleeveless(text: str) -> str:
 
 
 def wardrobe_rule(title: str) -> str:
+    # 2026-12-21：下装（裤/裙）单独一套——「这件就是最外层、不要外套」对裤子不成立
+    if is_bottom_product(title):
+        return WARDROBE_BOTTOM_ZH + " " + WARDROBE_BOTTOM_EN
     if winter_vest(title):
         return WARDROBE_VEST_ZH + " " + WARDROBE_VEST_EN
     if allows_outerwear(title):
@@ -1304,12 +1344,19 @@ def wardrobe_rule(title: str) -> str:
     return WARDROBE_TOP_ZH + " " + WARDROBE_TOP_EN
 
 
-def product_lock(features_en="", features_zh=""):
-    """拼商品锁定段。没有特征时也保留「与参考图一致」的要求（只是少了括号里的描述）。"""
+def product_lock(features_en="", features_zh="", *, bottom=False):
+    """拼商品锁定段。没有特征时也保留「与参考图一致」的要求（只是少了括号里的描述）。
+
+    bottom=True（裤/裙）：换成腰头/裤长/裤腿/裤脚/口袋那套说法——原来照抄上衣的
+    「领口/门襟/纽扣/袖口/下摆」，裤子根本没这些部位（2026-12-21）。
+    """
     en = str(features_en or "").strip()
     zh = str(features_zh or "").strip()
     if zh in ("单品",):
         zh = ""
+    if bottom:
+        return (PRODUCT_LOCK_BOTTOM_ZH.format(features_zh=f"（{zh or en}）" if (zh or en) else "")
+                + " " + PRODUCT_LOCK_BOTTOM_EN.format(features_en=f" ({en})" if en else ""))
     return (PRODUCT_LOCK_ZH.format(features_zh=f"（{zh or en}）" if (zh or en) else "")
             + " " + PRODUCT_LOCK_EN.format(features_en=f" ({en})" if en else ""))
 
@@ -1388,6 +1435,9 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     # 浅蓝棒球领棉服连着两次重出图都带帽）。商品标题里没有「帽」就把这个动作换成撩头发：
     # 生成新场景时 batch_axes 已经不排这条动作，这里再兜一层老批次已落库的场景。
     prompt = scene_planner.sanitize_headwear(prompt, product_title)
+    # 2026-12-21：下装（裤/裙）——老场景里的「半身/过肩/领口特写/袖口特写」换成看得见裤子的说法
+    prompt = scene_planner.sanitize_bottom(prompt, product_title)
+    bottom = is_bottom_product(product_title)
     if vest:
         prompt = drop_sleeveless(prompt) or prompt
         style_extra = drop_sleeveless(style_extra)
@@ -1447,7 +1497,9 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             "阴天散射光下保留柔和阴影；如果场景有窗光，朝窗一侧较亮，背窗一侧自然暗下来。"
             "如果同时有暖色灯光，暖色集中在灯具附近。保留下巴、领口和褶皱的自然阴影，"
             "避免摄影棚式的正面补光。"
-            + product_lock(features_en, features_zh)
+            # 2026-12-21 下装：必须全身入镜（不加这句，半身机位就把裤子裁掉了）
+            + (BOTTOM_FRAMING_ZH + BOTTOM_FRAMING_EN if bottom else "")
+            + product_lock(features_en, features_zh, bottom=bottom)
             + (f" {wardrobe}" if wardrobe else "")
             + f"\n\n场景：{prompt}"
         )
@@ -1468,7 +1520,7 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
         look_index = (int(look_seed[:8], 16) + max(0, idx - 1)) % len(looks)
         full_prompt = (f"{prompt}\n\nRealistic casual snapshot of this exact product. "
                        f"只拍商品本身，不出人，静物摆放. Look: {looks[look_index]}.\n"
-                       + product_lock(features_en, features_zh))
+                       + product_lock(features_en, features_zh, bottom=bottom))
     full_prompt += (
         " Not a studio render, no text overlay, no watermark."
         # 即梦对中文否定指令跟随更稳，尤其是参考图里的促销贴图。
@@ -2470,7 +2522,11 @@ def merge_soutui_images(connection, run_id, product_id, sources):
          copy_source["body"], sources_json, stamp, stamp))
     return {"idx": idx, "count": count}
 AUTO_MAX_DROP = 2       # 去掉坏图重发：最多 2 次（去掉后剩下的图又被标，就转去重出）
-AUTO_MAX_REGEN = 1      # 重新生图：最多 1 轮
+# 2026-12-21 运营要求：4 张里有 1 张被标劣质 AI、还剩 3 张能用的，直接去掉坏图用 3 张重发，
+# **不要再花积分重新生图**（搜推下限就是 3 张）。所以「还剩 ≥3 张」这种情况不受 AUTO_MAX_DROP 限制：
+# 只要好图够 3 张就一直走「去掉坏图」（每掉一张少一张，掉到不足 3 张自然会转去重出，不会死循环）。
+AUTO_MAX_REGENDROP = 4
+AUTO_MAX_REGEN = 1      # 重新生图：最多 1 轮（只在好图不足 3 张时才重出）
 AUTO_MAX_RETRY = 1      # 非图片原因失败的原样重发：最多 1 次
 
 
@@ -2583,7 +2639,10 @@ def soutui_auto_after(connection, payload, result, status):
     if bad and used:
         bad_used = [n for n in bad if n in used]
         good = [n for n in used if n not in bad]
-        if not slot_full and len(good) >= SOUTUI_MIN_IMAGES and state["drops"] < AUTO_MAX_DROP:
+        # 还剩 ≥3 张（搜推下限）就只去掉坏图重发，不重新生图（2026-12-21 运营要求；原先还卡着
+        # drops<2，会被拖去重新生图）。只有好图不足 3 张才走下面重出坏图那条路。
+        enough = len(good) >= SOUTUI_MIN_IMAGES
+        if not slot_full and enough and state["drops"] < AUTO_MAX_REGENDROP:
             state["drops"] += 1
             ok = _auto_republish(connection, identity, good, link, state,
                                  f"第 {label(bad_used)} 张被标劣质 AI，去掉后用剩下 {len(good)} 张重发")

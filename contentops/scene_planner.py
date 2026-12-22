@@ -315,6 +315,56 @@ def safe_action(action_zh: str, action_en: str, title: str):
     return action_zh, action_en
 
 
+# ---------------------------------------------------------------- 下装（2026-12-21）
+# 裤子和半身裙以前走的是和上衣一模一样的机位/动作池：机位会排到「半身平视」「过肩视角」
+# （从膝盖往上裁，裤子根本看不见），近景还排「领口与门襟特写」「袖口与下摆特写」——
+# 裤子没有领口袖口，模型只能瞎编；动作也全是「整理衣襟」「把袖子往上推」这种上装动作。
+# 文案侧早有 BOTTOM_CATEGORIES 特判，图这边一直没做。
+BOTTOM_TITLE_WORDS = ("裤", "半身裙", "长裙", "短裙", "A字裙", "百褶裙", "包臀裙", "伞裙", "鱼尾裙")
+BOTTOM_CAMERA_BANNED = ("半身", "过肩")               # 会裁掉下半身的机位
+BOTTOM_CLOSE_BANNED = ("领口与门襟特写", "袖口与下摆特写")   # 下装没有领口袖口
+BOTTOM_ACTION_BANNED = ("坐下整理衣襟", "把袖子往上推了推", "把外套搭在手臂上",
+                        "整理衣架上的外套", "对镜整理衣摆")     # 上装动作
+BOTTOM_ACTIONS = (
+    ("手插口袋站着", "stands with her hands in her pockets"),
+    ("迈步走上台阶", "walks up a few steps"),
+    ("侧身站立看镜头", "stands sideways facing the camera"),
+)
+# 老场景（已经落库的）里这些机位/近景说法要换成看得见裤子的说法
+BOTTOM_SCENE_REPLACE = (
+    ("half-body eye-level shot", "full-body eye-level shot"),
+    ("three-quarter half-body angle", "full-body eye-level shot"),
+    ("low oblique half-body shot", "low-angle full-body shot"),
+    ("over-the-shoulder angle", "full-body eye-level shot"),
+    ("close-up of the collar and placket", "close-up of the trouser leg and hem"),
+    ("close-up of the cuff and hem", "close-up of the trouser leg and hem"),
+    ("半身平视", "全身平视"),
+    ("斜 45° 半身", "全身平视"),
+    ("低角度斜侧半身", "低角度全身"),
+    ("过肩视角", "全身平视"),
+    ("领口与门襟特写", "裤脚与裤腿特写"),
+    ("袖口与下摆特写", "裤脚与裤腿特写"),
+)
+
+
+def is_bottom(title: str) -> bool:
+    """商品是不是下装（裤 / 半身裙）。连衣裙是一件的，不算下装。"""
+    text = str(title or "")
+    if "连衣裙" in text or "连体" in text:
+        return False
+    return any(word in text for word in BOTTOM_TITLE_WORDS)
+
+
+def sanitize_bottom(text: str, title: str) -> str:
+    """下装：把老场景/提示词里「半身、过肩、领口特写、袖口特写」换成看得见下半身的说法。"""
+    out = str(text or "")
+    if not out or not is_bottom(title):
+        return out
+    for old, new in BOTTOM_SCENE_REPLACE:
+        out = out.replace(old, new)
+    return out
+
+
 # 时段/天气修饰：接在地点后面，让同一地点在不同篇里也不一样
 LOCATION_MODIFIERS = (
     ("清早时分", "in the early morning"),
@@ -348,6 +398,9 @@ CAMERAS = (
     ("领口与门襟特写", "close-up of the collar and placket"),
     ("袖口与下摆特写", "close-up of the cuff and hem"),
     ("面料纹理贴面特写", "skin-close shot of the fabric texture"),
+    # 2026-12-21 下装专用近景（裤/裙没有领口袖口）
+    ("裤脚与裤腿特写", "close-up of the trouser leg and hem"),
+    ("腰头与口袋特写", "close-up of the waistband and pocket"),
 )
 LIGHTS = (
     ("正午明亮树荫光", "bright midday light filtered through leaves"),
@@ -565,16 +618,25 @@ def season_of(title: str = "", when=None, default: str = "") -> str:
     return season or default or "autumn"
 
 
-def _camera_pool(kind: str, style: str = ""):
+def _camera_pool(kind: str, style: str = "", bottom: bool = False):
     """按机位距离取候选，并排掉跟拍摄风格不搭的机位。
 
     「俯拍平铺」是静物机位，放在人物款上会变成拍地板；「镜面自拍视角」是人物机位，
     放在静物平铺款上不成立。这类硬冲突以前没人管，会直接喂给模型。
+    bottom=True（裤/裙）：再排掉「半身/过肩」这类裁掉下半身的机位，以及「领口与门襟特写」
+    「袖口与下摆特写」这两种只有上衣才有的近景（2026-12-21）。
     """
-    banned = {"model": {"俯拍平铺"}, "product": {"镜面自拍视角"}}.get(str(style), set())
+    banned = set({"model": {"俯拍平铺"}, "product": {"镜面自拍视角"}}.get(str(style), set()))
+    if bottom:
+        banned |= {row[0] for row in CAMERAS if any(word in row[0] for word in BOTTOM_CAMERA_BANNED)}
+        if kind == "close":
+            banned |= set(BOTTOM_CLOSE_BANNED)
     rows = [row for row in CAMERAS
             if CAMERA_KIND.get(row[0], "mid") == kind and row[0] not in banned]
-    return rows or [row for row in CAMERAS if CAMERA_KIND.get(row[0], "mid") == kind] or list(CAMERAS)
+    if not rows:
+        rows = [row for row in CAMERAS
+                if CAMERA_KIND.get(row[0], "mid") == kind and row[0] not in banned] or list(CAMERAS)
+    return rows
 
 
 INDOOR_MARKS = ("室内", "展厅", "大堂", "车厢", "图书馆", "商场", "电梯", "店", "室", "房",
@@ -788,8 +850,13 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
     if not headwear_ok(title):
         # 商品不是帽子：不许排「抬手整理帽子」——模型会给人戴帽子（见 HEADWEAR_* 注释）
         actions = [row for row in actions if not needs_headwear(row[0])] or actions
-    wide, close, mid = (_camera_pool("wide", style), _camera_pool("close", style),
-                        _camera_pool("mid", style))
+    bottom = is_bottom(title)
+    if bottom and str(style) == "model":
+        # 下装：去掉上装动作（整理衣襟/推袖子/搭外套），补几条能看见裤子的动作
+        actions = ([row for row in actions if row[0] not in BOTTOM_ACTION_BANNED]
+                   + list(BOTTOM_ACTIONS)) or actions
+    wide, close, mid = (_camera_pool("wide", style, bottom), _camera_pool("close", style, bottom),
+                        _camera_pool("mid", style, bottom))
     if need_face:
         # 口罩/贴纸/涂鸦都要脸在画面里：领口/袖口/面料特写这类机位抽到就白瞎了，
         # 所以这种模式下不再安排 close 机位（用它时一律换成中景）。
@@ -1130,6 +1197,7 @@ CAMERA_KIND = {
     "过肩视角": "wide", "斜 45° 半身": "wide",
     "微距质感特写": "close", "微俯近景": "close",
     "领口与门襟特写": "close", "袖口与下摆特写": "close", "面料纹理贴面特写": "close",
+    "裤脚与裤腿特写": "close", "腰头与口袋特写": "close",
 }
 
 # ----------------------------------------------------------------- 季节轴（2026-12-03 新增）

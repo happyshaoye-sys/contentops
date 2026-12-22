@@ -124,6 +124,24 @@ check("脸部是哑光干爽的妆面" in single, "没有参考图 B 时仍然�
 # 被 prompt[:2000] 砍掉整段中文否定清单；上限提到 2600 之后这里改成真判失败。
 check(len(dual) < LIMIT, f"双参考 + 穿搭 + 油光 + 未见部位规则总长 < {LIMIT}", f"{len(dual)} 字")
 
+print("\n=========== 下装（2026-12-21：裤/裙要全身入镜，不能沿用上衣的领口袖口）===========")
+PANTS = "百家好通勤宽松版型毛呢阔腿裤女"
+pants = buyershow.build_prompt("bs-verify", "1099915903971", 1, "model", SCENE, "",
+                               features_en="office-ready relaxed fit trousers",
+                               features_zh="通勤宽松版型长裤",
+                               wardrobe=buyershow.wardrobe_rule(PANTS), product_title=PANTS)
+check("必须全身入镜" in pants, "下装：明确要求全身入镜（腰头到裤脚完整可见）")
+check("下装必须就是参考图里这一条" in pants, "下装：锁定段换成腰头/裤长/裤腿/裤脚")
+check("领口/门襟/纽扣/袖口/下摆" not in pants, "下装：不再出现上衣那套部位清单")
+check("over-the-shoulder" not in pants, "下装：老场景里的过肩/半身机位被换成全身")
+check(buyershow.WARDROBE_BOTTOM_ZH in pants, "下装：穿搭段是「上衣不盖住腰头」那套")
+check(len(pants) < LIMIT, f"下装：总长 < {LIMIT}", f"{len(pants)} 字")
+tops = buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", SCENE, STYLE_EXTRA,
+                              features_en="blue sweater", features_zh="圆领毛衣",
+                              wardrobe=buyershow.wardrobe_rule("百家好简约圆领毛衣女"))
+check("必须全身入镜" not in tops, "上衣：不受下装规则影响")
+check("领口/门襟/纽扣/袖口/下摆" in tops, "上衣：锁定段还是老的那套")
+
 print("\n=========== 空场景 ===========")
 try:
     buyershow.build_prompt("bs-verify", "1097022831204", 1, "model", {}, "")
