@@ -1264,10 +1264,13 @@ def flywheel_categories():
                     f"上一次拉取失败（{snapshot.get('blocked_reason') or '被限流'}），"
                     f"素材中心会限流，请 {snapshot['blocked_minutes']} 分钟后再拉；"
                     f"确实要立刻重拉就带上 force")
+            # mode: gmv（默认，四分类 + GMV 达标补充）/ ids（只按 GMV 达标读，省 44 个请求）
             mode = str(payload.get("mode") or "gmv")
+            if mode not in ("gmv", "ids"):
+                mode = "gmv"
             product_ids = []
             threshold = ""
-            if mode == "gmv":
+            if mode in ("gmv", "ids"):
                 # 只查「窗口内 GMV 达标」的商品：整表 807 页会在第 108 页被千牛打断，
                 # 而 GMV 达标的只有几百个 → 10 个/请求，几十个请求就够。
                 # GMV 由调度循环（engine.tick）在后台从生意参谋同步，不再在这个请求里读共享盘。
@@ -1285,9 +1288,14 @@ def flywheel_categories():
     engine.wake()
     if product_ids:
         batches = (len(product_ids) + 9) // 10
-        message = (f"已排队读取分类快照：四个分类筛选（约 44 个请求）"
-                   f" + {len(product_ids)} 个 GMV 超过 {threshold} 元商品的补充（{batches} 个请求）"
-                   f"，合计约 {44 + batches} 个请求 / 2~3 分钟")
+        if mode == "ids":
+            message = (f"已排队读取分类快照（省电模式）：只按 GMV 超过 {threshold} 元的 "
+                       f"{len(product_ids)} 个商品读标签和坑位（{batches} 个请求 / 约 1~2 分钟）；"
+                       f"跳过四分类筛选，所以「重点待新增精选素材」这个标签拿不到")
+        else:
+            message = (f"已排队读取分类快照：四个分类筛选（约 44 个请求）"
+                       f" + {len(product_ids)} 个 GMV 超过 {threshold} 元商品的补充（{batches} 个请求）"
+                       f"，合计约 {44 + batches} 个请求 / 2~3 分钟")
     else:
         message = "已排队读取素材中心的四类商品"
     return jsonify(ok=True, rpa_id=rpa_id, message=message,

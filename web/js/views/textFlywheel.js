@@ -167,6 +167,7 @@ export async function render(root, ctx) {
             <button class="btn" type="button" data-act="fw-preview">预览排期</button>
             <button class="btn btn-primary" type="button" data-act="fw-start">启动今天的排期</button>
           </div>
+          <label class="hint"><input type="checkbox" data-fw-lite> 省电模式：只按 GMV 达标商品读标签和坑位（省掉 44 个请求，被限流时用；代价是「重点待新增精选素材」这个标签拿不到）</label>
           <small class="hint">预览只计算计划，不落任何数据。空余坑位随分类快照一起读回来，不用单独拉。</small>
         </div>
       </div>
@@ -360,8 +361,11 @@ export async function render(root, ctx) {
         draft.selected.clear();
       } else if (action === "fw-categories") {
         // 把当前选的 GMV 截止日/范围带上：拉的是「这个窗口里 GMV 达标的商品」的标签和坑位
+        // 省电模式（2026-12-22 被限流之后加的）：跳过四分类筛选，只要 36 个请求
+        const lite = Boolean(section.querySelector("[data-fw-lite]")?.checked);
         const result = await api.post("/api/flywheel/categories", {
           shop, day: draft.day, gmv_day: draft.gmvDay, gmv_days: draft.gmvDays,
+          ...(lite ? { mode: "ids" } : {}),
         });
         toast(result.message || "已排队读取分类", "ok");
         draft.preview = null;

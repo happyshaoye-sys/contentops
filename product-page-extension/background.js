@@ -12715,13 +12715,22 @@ async function runFlywheelCategories(item, config, payload) {
       }
       progress("四分类筛选", true, filters.map((filter) =>
         `${filter.label}=${JSON.stringify(filter.condition)}`).join("｜"));
-      const tagged = await collectFlywheelCategories(
-        (requests) => run(flywheelCategoryListPage,
-          [FLYWHEEL_SLOTS_API, requests.map((one) => ({
-            pageNo: one.pageNo, pageSize: FLYWHEEL_CATE_PAGE_SIZE, scene: "material_center",
-            condition: JSON.stringify(one.condition), orderBys: "", statWindow: "30d",
-            source: "qn_material_center"})), 20000, 250, 2]),
-        {codeMap, filters, expect, onProgress: progress});
+      // 2026-12-22：限流期间给一条「便宜」的路 —— mode=ids 跳过四分类（省 44 个请求），
+      // 只按 GMV 达标商品读标签+坑位（36 个请求）。代价：「重点待新增精选素材」拿不到
+      // （那个标签不在 itemCateList 里，只有按标签筛才知道）。
+      let tagged = {rows: [], counts: {}, totals: {}, pages: 0, scanned: 0};
+      if (rawMode === "ids") {
+        progress("跳过四分类筛选", true,
+          "只按 GMV 达标商品读标签和坑位（省掉 44 个请求，今天被限流时的省电模式）");
+      } else {
+        tagged = await collectFlywheelCategories(
+          (requests) => run(flywheelCategoryListPage,
+            [FLYWHEEL_SLOTS_API, requests.map((one) => ({
+              pageNo: one.pageNo, pageSize: FLYWHEEL_CATE_PAGE_SIZE, scene: "material_center",
+              condition: JSON.stringify(one.condition), orderBys: "", statWindow: "30d",
+              source: "qn_material_center"})), 20000, 250, 2]),
+          {codeMap, filters, expect, onProgress: progress});
+      }
       const merged = new Map();
       for (const row of tagged.rows) merged.set(row.product_id, {...row, tags: [...row.tags]});
       let extra = {rows: [], batches: 0, asked: 0, scanned: 0, dropped: 0};
@@ -12757,9 +12766,11 @@ async function runFlywheelCategories(item, config, payload) {
         message: `读到 ${rows.length} 个商品（四分类筛选 ${tagged.rows.length} 个 + GMV 达标补充 `
           + `${extra.rows.length} 个；四类标签 `
           + `${FLYWHEEL_CATEGORIES.map((label) => counts[label].listed).join("/")} 个｜`
-          + `两段合计 ${44 + extra.batches} 个请求左右）`,
+          + `${rawMode === "ids" ? "只按 ID 读" : "两段合计"} `
+          + `${(rawMode === "ids" ? 0 : 44) + extra.batches} 个请求左右）`,
         facts: {rows, counts, categories: FLYWHEEL_CATEGORIES,
-          platform_shop_id: payload.platform_shop_id, mode: "tags+gmv",
+          platform_shop_id: payload.platform_shop_id,
+          mode: rawMode === "ids" ? "ids" : "tags+gmv",
           scan: {tagged: tagged.rows.length, asked: wanted.length, batches: extra.batches,
             scanned: tagged.scanned + extra.scanned, dropped: extra.dropped},
         },
