@@ -1519,10 +1519,13 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     # 换成正面机位，别把镜头对着参考图没拍到的后背
     prompt = scene_planner.sanitize_backview(prompt, product_title)
     # 2026-12-22：老场景里动作点名的道具现场没有（电梯里整理衣架、公交上靠着柜台、
-    # 快递柜旁落座户外椅……）→ 换成不挑地方的动作
+    # 快递柜旁落座户外椅……）→ 换成不挑地方的动作；
+    # 老场景里「房间专属」的光线和当季痕迹（空调房/暖气/落地灯/窗帘）→ 按地点换掉
+    # （运营：「电梯里面你自己动动脑子，怎么会有这种空调呢？」——重出同一篇时场景句是原文照抄的）
     if isinstance(scene, dict):
         place_zh = scene_planner.place_zh_of((scene.get("axes") or {}).get("location") or "")
         prompt = scene_planner.sanitize_action_props(prompt, place_zh)
+        prompt = scene_planner.sanitize_place_fixtures(prompt, place_zh)
     bottom = is_bottom_product(product_title)
     motif = scene_planner.has_motif(product_title)
     if vest:

@@ -863,6 +863,76 @@ def action_place_ok(action_zh: str, location_zh: str) -> bool:
     return True
 
 
+# 2026-12-22 二次（运营：「电梯里面你自己动动脑子，怎么会有这种空调呢？」）：
+# 上一条只改了**新排的场景**，可已经落库的场景句子一个字没变——重出同一篇时
+# build_prompt 还是把那句「under crisp light under cool air-conditioner tubes」原样发给即梦。
+# 查库确认：1100912033122 第 7 篇 12-22 11:50 重出（在修复之后），提示词里依旧是空调 + 暖气。
+# 所以这里把老场景里的「房间专属」光线/当季痕迹按地点换掉（封闭小空间才动）。
+PLACE_FIXTURE_LIGHT_REPLACE = (
+    ("crisp light under cool air-conditioner tubes", "cool white fluorescent indoor light"),
+    ("cool white light inside an air-conditioned room", "cool white fluorescent indoor light"),
+    ("diffused indoor daylight by the window", "soft indoor light"),
+    ("soft overcast daylight from the window", "soft indoor light"),
+    ("warm spotlights over the counter", "soft indoor light"),
+    ("ceiling light mixed with under-cabinet strips", "cool white fluorescent indoor light"),
+    ("a single warm pool from a floor lamp", "warm indoor tungsten light"),
+    ("mixed desk-lamp and window light", "warm indoor tungsten light"),
+    ("warm indoor heating lamp against a cold window", "warm indoor tungsten light"),
+    ("warm indoor lamp against a grey-blue autumn sky", "warm indoor tungsten light"),
+)
+# 当季痕迹整句删掉（电梯/车厢里没有暖气、空调、风扇、窗帘、窗台上的绿植）
+PLACE_FIXTURE_MARK_REMOVE = (
+    "the dry warmth of indoor heating",
+    "the cool hum of air-conditioning indoors",
+    "the breeze from a small fan indoors",
+    "strong light through sun-bleached curtains",
+    "fresh shoots on a windowsill plant",
+)
+PLACE_FIXTURE_LIGHT_ZH = {
+    "空调房里冷白灯的清晰光": "室内冷白日光灯",
+    "空调房里偏冷的白炽光": "室内冷白日光灯",
+    "窗边漫射的室内白光": "室内冷白日光灯",
+    "窗边自然光（阴天散射）": "室内冷白日光灯",
+    "顶灯与柜下灯带的混合光": "室内冷白日光灯",
+    "柜台上的暖色射灯": "室内暖黄灯光",
+    "落地灯的单点暖光": "室内暖黄灯光",
+    "台灯与窗光混合光": "室内暖黄灯光",
+    "室内暖气暖黄灯映着窗外冷调": "室内暖黄灯光",
+    "室内暖灯配窗外灰蓝天光": "室内暖黄灯光",
+}
+PLACE_FIXTURE_MARK_ZH = (
+    "室内暖气烘着的干燥暖意",
+    "室内空调吹出的凉意",
+    "屋里风扇吹动的衣角",
+    "晒得发白的窗帘透进强光",
+    "窗台上绿植刚冒出的新芽",
+)
+
+
+def sanitize_place_fixtures(text: str, location_zh: str) -> str:
+    """封闭小空间的老场景：把「空调房/暖气/落地灯/窗帘」这类房间专属光线和当季痕迹换掉。
+
+    只在 is_spartan_place(地点) 时动手；拿不到地点（空串）也不动。
+    """
+    out = str(text or "")
+    place = str(location_zh or "")
+    if not out or not place or not is_spartan_place(place):
+        return out
+    lowered = out.lower()
+    for phrase, replacement in PLACE_FIXTURE_LIGHT_REPLACE:
+        if phrase in lowered:
+            out = re.sub(re.escape(phrase), replacement, out, flags=re.IGNORECASE)
+            lowered = out.lower()
+    for phrase in PLACE_FIXTURE_MARK_REMOVE:
+        if phrase in out.lower():
+            out = re.sub(r"\s*" + re.escape(phrase) + r"\.", "", out, flags=re.IGNORECASE)
+    for old, new in PLACE_FIXTURE_LIGHT_ZH.items():
+        out = out.replace(old, new)
+    for phrase in PLACE_FIXTURE_MARK_ZH:
+        out = re.sub(r"[，。]?" + re.escape(phrase) + r"[，。]?", "", out)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
 def sanitize_action_props(text: str, location_zh: str) -> str:
     """老场景里动作点名的道具现场没有（电梯里整理衣架、公交上靠着柜台、外卖口蹲着翻书…）→ 换成安全动作。
 

@@ -4,10 +4,23 @@
     Inside a small elevator under crisp light under cool air-conditioner tubes, … The dry warmth
     of indoor heating.
 （光线「空调房里冷白灯的清晰光」+ 痕迹「室内暖气烘着的干燥暖意」）
+
+2026-12-22 二次：只改新排场景不够——**已落库的老场景是原文照抄的**，12-22 11:50 重出同一篇时
+电梯里又画了一台空调。所以加了 sanitize_place_fixtures()，拼提示词时按地点换掉。
 """
 import unittest
 
-from contentops import scene_planner
+from contentops import buyershow, scene_planner
+
+OLD_ELEVATOR = {
+    "en": "Inside a small elevator under crisp light under cool air-conditioner tubes, a young "
+          "Chinese woman in her twenties with average build pushes her sleeves up. The dry warmth "
+          "of indoor heating. A straight-on eye-level shot captures the denim trousers she is "
+          "wearing.",
+    "zh": "空调房里冷白灯的清晰光，电梯间里，一位长发、随性风格的年轻女性把袖子往上推了推，"
+          "正面平视展示这件牛仔裤的上身效果。室内暖气烘着的干燥暖意。",
+    "axes": {"location": "inside a small elevator"},
+}
 
 BAD_LIGHT_WORDS = ("空调", "暖气", "风扇", "灯带", "落地灯", "台灯", "射灯", "柜台",
                    "窗边", "窗外", "窗帘")
@@ -87,6 +100,35 @@ class PlaceFixtureTest(unittest.TestCase):
                             for word in BAD_MARK_WORDS:
                                 self.assertNotIn(word, axis["mark"][0], label)
         self.assertEqual(checked, 5760)
+
+    def test_old_stored_scenes_lose_the_room_fixtures_by_place(self):
+        """已落库的场景：封闭小空间里的空调/暖气说法要换掉，房间里照旧不动。"""
+        text = OLD_ELEVATOR["en"]
+        fixed = scene_planner.sanitize_place_fixtures(text, "电梯间里")
+        self.assertNotIn("air-conditioner", fixed)
+        self.assertNotIn("indoor heating", fixed)
+        self.assertIn("cool white fluorescent indoor light", fixed)
+        # 房间里（卧室窗边）原样保留
+        self.assertEqual(scene_planner.sanitize_place_fixtures(text, "卧室窗边"), text)
+        # 拿不到地点就不动
+        self.assertEqual(scene_planner.sanitize_place_fixtures(text, ""), text)
+        # 中文场景句也一起换
+        zh_fixed = scene_planner.sanitize_place_fixtures(OLD_ELEVATOR["zh"], "电梯间里")
+        self.assertNotIn("空调房", zh_fixed)
+        self.assertNotIn("暖气", zh_fixed)
+        self.assertIn("室内冷白日光灯", zh_fixed)
+
+    def test_build_prompt_sanitizes_the_stored_scene_before_sending(self):
+        """拼提示词时按地点修老场景——1100912033122 第 7 篇重出时踩的就是这个坑。"""
+        prompt = buyershow.build_prompt(
+            "bs-1797841196-798e7551", "1100912033122", 7, "model", OLD_ELEVATOR, "",
+            features_en="high-waist straight jeans", features_zh="高腰直筒牛仔裤",
+            wardrobe=buyershow.wardrobe_rule("百家好高腰直筒牛仔裤女"),
+            product_title="百家好高腰直筒牛仔裤女")
+        self.assertNotIn("air-conditioner", prompt)
+        self.assertNotIn("indoor heating", prompt)
+        self.assertIn("cool white fluorescent indoor light", prompt)
+        self.assertIn("Inside a small elevator", prompt)
 
 
 if __name__ == "__main__":
