@@ -53,8 +53,9 @@ function fileField(label, name, draft, hint) {
     ? ".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     : ".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
   return field(label, `
+    <small data-fw-source="${name}"></small>
     <input type="file" accept="${accept}" data-fw-file="${name}">
-    <small data-fw-name="${name}">${esc(picked ? `${picked.name}（${size}）` : "尚未选择")}</small>`, hint);
+    <small data-fw-name="${name}">${esc(picked ? `已选 ${picked.name}（${size}）` : "")}</small>`, hint);
 }
 
 // 候选 0 时把原因写清楚（2026-12-22：运营截图只看到「没有符合条件的商品」，不知道该动哪里）
@@ -69,8 +70,7 @@ function skips(preview, eligible, full, missingSlots) {
       + "把设置页「图文飞轮 GMV 门槛」调低，或把统计范围改成近 7 天累计";
   }
   if (missingSlots && missingSlots >= eligible) {
-    return `超门槛的 ${fmt.n(eligible)} 个商品都没有坑位数据：快照是旧的或表里没带「空余坑位」列，`
-      + "重新拉一次分类或上传带坑位的表";
+    return `超门槛的 ${fmt.n(eligible)} 个商品都没有坑位数据。请换一份含「商品素材坑位」或「空余坑位」的表再预览。`;
   }
   if (full) {
     return `超门槛的 ${fmt.n(eligible)} 个商品里，${fmt.n(full)} 个搜推坑位已满（空余 0），所以排不出期：`
@@ -90,11 +90,17 @@ function previewMarkup(preview, selected) {
   return `
     <div class="card">
       <div class="card-head"><div><h3>排期预览</h3>
+        <p><strong>${fmt.n(products.length)} 个候选商品 · ${fmt.n(total)} 套</strong></p>
         <p>${esc(period)} ${rolling ? "累计" : "单日"} GMV 超过 ${fmt.money(win.min_gmv)}${coverage}</p>
-        <p>商品池 ${fmt.n(win.pool || win.tagged_products || 0)} 个 · 其中匹配到 GMV ${fmt.n(win.matched_gmv || 0)} 个 · 候选 ${fmt.n(products.length)} 个商品 · 共 ${fmt.n(total)} 套 · 查到坑位 ${fmt.n(matched)} 个 · 缺坑位数据 ${fmt.n(missingSlots)} 个${full ? ` · 坑位已满 ${fmt.n(full)} 个` : ""}${win.slots_total ? ` · 坑位表 ${fmt.n(win.slots_total)} 个商品（其中 ${fmt.n(win.slots_in_pool || 0)} 个在商品池里）` : ""}${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
+        <p>商品池 ${fmt.n(win.pool || win.tagged_products || 0)} 个 · 匹配到 GMV ${fmt.n(win.matched_gmv || 0)} 个 · 查到坑位 ${fmt.n(matched)} 个${missingSlots ? ` · 缺坑位数据 ${fmt.n(missingSlots)} 个` : ""}${full ? ` · 坑位已满 ${fmt.n(full)} 个` : ""}${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
         ${products.length ? "" : `<p class="hint">${esc(skips(preview, eligible, full, missingSlots))}</p>`}
-        <p data-fw-selection aria-live="polite"></p>
-      </div>${products.length ? `<label class="check-field"><input type="checkbox" data-fw-pick-all> 全选候选商品</label>` : ""}</div>
+      </div></div>
+      ${products.length ? `<div class="card-body toolbar">
+        <label class="check-field"><input type="checkbox" data-fw-pick-all> 全选候选商品</label>
+        <span class="hint" data-fw-selection aria-live="polite"></span>
+        <span class="spacer"></span>
+        <button class="btn" type="button" data-act="fw-start" disabled>启动今天的排期</button>
+      </div>` : ""}
       ${table([
         { label: "勾选", render: (row) => `<input type="checkbox" data-fw-pick="${esc(row.product_id)}" aria-label="勾选商品 ${esc(row.product_id)}"${selected.has(row.product_id) ? " checked" : ""}>` },
         { label: "商品 ID", key: "product_id" },
@@ -161,15 +167,17 @@ export async function render(root, ctx) {
   root.innerHTML = `
     <section class="grid" data-flywheel>
       <div class="card">
-        <div class="card-head"><div><h3>手动排期</h3>
-          <p>按商品分类 + GMV + 搜推空位挑商品。一个空位排一套图。</p>
+        <div class="card-head"><div><h3>本地文件排期</h3>
+          <p>按商品 GMV 和搜推空位筛选，一个空位排一套图。业务日 ${esc(draft.day)}</p>
         </div></div>
         <div class="card-body grid">
           <div class="field-row">
-            ${field("业务日（分类和坑位快照）",
-              `<div class="toolbar">${chip("pass", "今天")}${chip("plain", esc(draft.day))}
-                <span data-fw-snapshot></span></div>`,
-              "分类和坑位只能读当天：点「拉素材分类」＝四个分类筛选（拿准四个标签）+ 当前 GMV 窗口里达标商品的补充（拿全量池和坑位），合计约 50~80 个请求 / 2~3 分钟。往天的记录看下面的执行记录。")}
+            ${fileField("商品分类和坑位（CSV 或 XLSX）", "categories", draft,
+              "可用素材中心的搜推素材经营数据导出表，也可用含商品 ID、分类标签和空余坑位的快照表。")}
+            ${fileField("商品 GMV（CSV 或 Excel）", "gmv", draft,
+              "需要商品 ID 和 GMV。多天数据需带统计日期。同一天重新上传会覆盖该日 GMV。")}
+          </div>
+          <div class="field-row">
             ${field("GMV 统计截止日",
               `<input type="date" data-fw-gmv-day max="${esc(draft.day)}" value="${esc(draft.gmvDay)}">`,
               "单日只查这一天。近 7 天包含截止日及前 6 天。")}
@@ -178,30 +186,34 @@ export async function render(root, ctx) {
               <option value="7"${draft.gmvDays === 7 ? " selected" : ""}>近 7 天累计</option>
             </select>`)}
           </div>
-          ${field("商品分类（决定商品池）",
-            `<div class="toolbar" data-fw-labels>
-              <label class="check-field"><input type="checkbox" data-fw-label="全量"${draft.labels.includes("全量") ? " checked" : ""}> 全量（全店商品）</label>
+          <div role="group" aria-label="商品标签">
+            <strong>商品标签</strong>
+            <div class="toolbar">
+              <label class="check-field"><input type="checkbox" data-fw-label="全量"${draft.labels.includes("全量") ? " checked" : ""}> 快照内全部商品</label>
               ${tagChoices.map(labelBox).join("")}
-            </div>`,
-            "「全量」= 不看分类标签，全店商品都能排；只勾某几个标签 = 按搜推后台的分类选（和勾选框互斥，勾了全量就不再按标签筛）。")}
-          <div class="field-row">
-            ${fileField("商品 GMV（CSV 或 .xlsx）", "gmv", draft,
-              "需要商品 ID 和商品 GMV。上传多天数据时加上统计日期，每个商品每天一行。同一天重新上传会覆盖该日数据。")}
-            ${fileField("商品分类 CSV（兜底，正常不用传）", "categories", draft,
-              "正常走「拉素材分类」。素材中心被限流时才手工传：中台格式（商品 ID + 四个标签列 + 空余坑位），"
-              + "也可以直接传素材中心「导出数据」的「…-搜推素材数据经营数据_….csv（或 .xlsx）」——"
-              + "按文件名前缀认分类（高价值 → 搜推高价值），「商品素材坑位 已用/上限」自动算成空余坑位。")}
+            </div>
           </div>
           <div class="toolbar">
-            <button class="btn" type="button" data-act="fw-categories">拉素材分类</button>
-            <button class="btn" type="button" data-act="fw-preview">预览排期</button>
-            <button class="btn btn-primary" type="button" data-act="fw-start">启动今天的排期</button>
+            <button class="btn btn-primary" type="button" data-act="fw-preview">预览排期</button>
+            <small class="hint">预览后可逐个勾选商品。启动排期需另行确认。</small>
           </div>
-          <label class="hint"><input type="checkbox" data-fw-lite> 省电模式：只按 GMV 达标商品读标签和坑位（省掉 44 个请求，被限流时用；代价是「重点待新增精选素材」这个标签拿不到）</label>
-          <small class="hint">预览只计算计划，不落任何数据。空余坑位随分类快照一起读回来，不用单独拉。</small>
         </div>
       </div>
       <div data-fw-preview hidden></div>
+      <details class="steps">
+        <summary>在线拉取分类和坑位</summary>
+        <div class="card-body grid">
+          <div class="toolbar">
+            <button class="btn" type="button" data-act="fw-categories">拉素材分类</button>
+            <span class="hint" data-fw-online-status role="status"></span>
+          </div>
+          <label class="check-field"><input type="checkbox" data-fw-lite>
+            <span class="check-text">只查 GMV 达标商品
+              <small class="hint">减少请求。此模式无法读取「重点待新增精选素材」标签。</small>
+            </span>
+          </label>
+        </div>
+      </details>
       <div class="card">
         <div class="card-head"><div><h3>每日自动排期</h3>
           <p>中台匹配当天从素材中心读取的商品分类和上一日 GMV，生图前复查空位。</p>
@@ -234,22 +246,23 @@ export async function render(root, ctx) {
     const categoriesButton = section.querySelector('[data-act="fw-categories"]');
     categoriesButton.disabled = busy || draft.day !== status.day || cooldown > 0;
     categoriesButton.textContent = cooldown > 0 ? `拉素材分类（${cooldown} 分钟后再拉）` : "拉素材分类";
-    const snapshotLabel = section.querySelector("[data-fw-snapshot]");
-    if (snapshotLabel) {
-      const tagged = Number(snapshot.tagged) || 0;
-      const rows = Number(snapshot.rows) || 0;
-      snapshotLabel.innerHTML = snapshot.exists
-        ? `${chip("pass", "已拉")}<span class="hint"> ${esc(String(snapshot.pulled_at || "").slice(11))} 拉的 · `
-          + `${fmt.n(rows)} 个商品${tagged && tagged < rows ? `（带标签 ${fmt.n(tagged)}）` : ""}</span>`
-        : (Number(snapshot.blocked_minutes) > 0
-          ? `${chip("warn", "上次失败")}<span class="hint"> ${esc(String(snapshot.blocked_reason || "").slice(0, 80))}`
-            + ` · ${Number(snapshot.blocked_minutes)} 分钟后再拉</span>`
-          : chip("warn", "今天还没拉"));
-    }
+    section.querySelector('[data-fw-source="categories"]').textContent = draft.files.categories
+      ? "本次使用所选分类表"
+      : snapshot.exists ? `当天快照可用 · ${fmt.n(snapshot.rows ?? 0)} 个商品` : "暂无当天快照，可选择本地文件";
+    section.querySelector('[data-fw-source="gmv"]').textContent = draft.files.gmv
+      ? "本次读取所选 GMV 文件"
+      : status.latest_gmv_day ? `已入库 GMV 最新到 ${status.latest_gmv_day}` : "暂无已入库 GMV";
+    section.querySelector("[data-fw-online-status]").textContent = snapshot.blocked_minutes > 0
+      ? snapshot.blocked_reason || "上次拉取失败"
+      : "拉取结果保存为当天快照";
     section.querySelector('[data-act="fw-preview"]').disabled = busy || !dated;
     const rows = selectedProducts();
-    section.querySelector('[data-act="fw-start"]').disabled =
-      busy || startedToday || draft.day !== status.day || !draft.preview?.supports_selection || !rows.length;
+    const startButton = previewHost.querySelector('[data-act="fw-start"]');
+    if (startButton) {
+      startButton.textContent = startedToday ? "今天已启动排期" : "启动今天的排期";
+      startButton.disabled = busy || startedToday || draft.day !== status.day
+        || !draft.preview?.supports_selection || !rows.length;
+    }
     section.querySelectorAll('input, select, [data-act="fw-policy"], [data-act="fw-refresh"]')
       .forEach((control) => { control.disabled = busy; });
     const summary = previewHost.querySelector("[data-fw-selection]");
@@ -314,15 +327,15 @@ export async function render(root, ctx) {
         // 顺手把内容留在内存里，万一待会儿文件引用失效还能顶上
         try {
           draft.read[name] = await filePayload(file);
-          label.textContent = `${file.name}（${fmt.n(Math.max(1, Math.round(file.size / 1024)))} KB）`;
+          label.textContent = `已选 ${file.name}（${fmt.n(Math.max(1, Math.round(file.size / 1024)))} KB）`;
         } catch (error) {
           draft.files[name] = null;
           input.value = "";
-          label.textContent = "尚未选择";
+          label.textContent = "";
           toast(error.message || "文件读取失败", "err");
         }
       } else {
-        label.textContent = "尚未选择";
+        label.textContent = "";
       }
     } else {
       return;
@@ -349,7 +362,7 @@ export async function render(root, ctx) {
           const input = section.querySelector(`[data-fw-file="${key}"]`);
           const label = section.querySelector(`[data-fw-name="${key}"]`);
           if (input) input.value = "";
-          if (label) label.textContent = "尚未选择";
+          if (label) label.textContent = "";
           throw error;
         }
         // 留底能顶上：用选它时读到的内容，并且明说
@@ -407,7 +420,7 @@ export async function render(root, ctx) {
           if (task.status === "failed") throw new Error(task.message);
           if (task.status === "done") {
             toast(task.message, "ok");
-            await refresh();   // 刷出「已拉 + 几点拉的」和 30 分钟冷却
+            await refresh();  // 更新当天快照和冷却状态
             return;
           }
           await new Promise((resolve) => setTimeout(resolve, 4000));
