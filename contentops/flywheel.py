@@ -239,6 +239,7 @@ def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_da
                       key=lambda pid: (-totals[pid], pid))
     products = []
     missing = 0
+    full = 0
     for product_id in eligible:
         if product_id not in slots:
             missing += 1
@@ -246,6 +247,8 @@ def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_da
         available = slots[product_id]
         reserved = reservations[product_id]
         count = min(buyershow.MAX_COUNT, max(0, available - reserved))
+        if not count:
+            full += 1        # 有坑位数据但都占满了：候选 0 时要说清楚是这个原因
         if count:
             products.append({"product_id": product_id, "gmv": str(totals[product_id]), "available": available,
                              "reserved": reserved, "count": count})
@@ -254,6 +257,8 @@ def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_da
     selected = products[:buyershow.MAX_PRODUCTS]
     plan = {"day": day, "products": selected, "total": sum(row["count"] for row in selected),
             "matched": len(eligible) - missing, "missing_slots": missing,
+            # 2026-12-22：候选 0 的时候，运营要能一眼看出是「没 GMV 达标」「没坑位数据」还是「坑位都满了」
+            "eligible": len(eligible), "full_slots": full,
             "deferred_products": len(products) - len(selected), "window": window}
     if categories is not None:
         plan["supports_selection"] = True

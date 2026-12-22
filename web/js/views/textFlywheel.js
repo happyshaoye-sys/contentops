@@ -57,8 +57,32 @@ function fileField(label, name, draft, hint) {
     <small data-fw-name="${name}">${esc(picked ? `${picked.name}（${size}）` : "尚未选择")}</small>`, hint);
 }
 
+// 候选 0 时把原因写清楚（2026-12-22：运营截图只看到「没有符合条件的商品」，不知道该动哪里）
+function skips(preview, eligible, full, missingSlots) {
+  const win = preview.window || {};
+  const matchedGmv = Number(win.matched_gmv) || 0;
+  if (!matchedGmv) {
+    return "商品池里的商品在所选 GMV 范围里都没有数据：换一个统计截止日/统计范围，或检查 GMV 文件";
+  }
+  if (!eligible) {
+    return `商品池里有 GMV 的 ${fmt.n(matchedGmv)} 个商品，没有一个超过门槛 ${fmt.money(win.min_gmv)}：`
+      + "把设置页「图文飞轮 GMV 门槛」调低，或把统计范围改成近 7 天累计";
+  }
+  if (missingSlots && missingSlots >= eligible) {
+    return `超门槛的 ${fmt.n(eligible)} 个商品都没有坑位数据：快照是旧的或表里没带「空余坑位」列，`
+      + "重新拉一次分类或上传带坑位的表";
+  }
+  if (full) {
+    return `超门槛的 ${fmt.n(eligible)} 个商品里，${fmt.n(full)} 个搜推坑位已满（空余 0），所以排不出期：`
+      + "等坑位空出来再排，或把 GMV 门槛调低换一批商品";
+  }
+  return "没有符合条件的商品";
+}
+
 function previewMarkup(preview, selected) {
   const { products, total, matched, missing_slots: missingSlots, window: win } = preview;
+  const eligible = preview.eligible ?? null;
+  const full = preview.full_slots || 0;
   const deferred = preview.deferred_products || 0;
   const rolling = win.days > 1;
   const period = rolling ? `${win.start} 至 ${win.end}` : win.end;
@@ -67,7 +91,8 @@ function previewMarkup(preview, selected) {
     <div class="card">
       <div class="card-head"><div><h3>排期预览</h3>
         <p>${esc(period)} ${rolling ? "累计" : "单日"} GMV 超过 ${fmt.money(win.min_gmv)}${coverage}</p>
-        <p>商品池 ${fmt.n(win.pool || win.tagged_products || 0)} 个 · 其中匹配到 GMV ${fmt.n(win.matched_gmv || 0)} 个 · 候选 ${fmt.n(products.length)} 个商品 · 共 ${fmt.n(total)} 套 · 查到坑位 ${fmt.n(matched)} 个 · 缺坑位数据 ${fmt.n(missingSlots)} 个${win.slots_total ? ` · 坑位表 ${fmt.n(win.slots_total)} 个商品（其中 ${fmt.n(win.slots_in_pool || 0)} 个在商品池里）` : ""}${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
+        <p>商品池 ${fmt.n(win.pool || win.tagged_products || 0)} 个 · 其中匹配到 GMV ${fmt.n(win.matched_gmv || 0)} 个 · 候选 ${fmt.n(products.length)} 个商品 · 共 ${fmt.n(total)} 套 · 查到坑位 ${fmt.n(matched)} 个 · 缺坑位数据 ${fmt.n(missingSlots)} 个${full ? ` · 坑位已满 ${fmt.n(full)} 个` : ""}${win.slots_total ? ` · 坑位表 ${fmt.n(win.slots_total)} 个商品（其中 ${fmt.n(win.slots_in_pool || 0)} 个在商品池里）` : ""}${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
+        ${products.length ? "" : `<p class="hint">${esc(skips(preview, eligible, full, missingSlots))}</p>`}
         <p data-fw-selection aria-live="polite"></p>
       </div>${products.length ? `<label class="check-field"><input type="checkbox" data-fw-pick-all> 全选候选商品</label>` : ""}</div>
       ${table([
