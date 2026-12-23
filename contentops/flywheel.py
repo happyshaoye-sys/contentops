@@ -535,7 +535,14 @@ def _start_batch(connection, row):
         if check and check["status"] in ("queued", "claimed"):
             return False
         if not check or check["status"] != "done":
-            _update(connection, row, "attention", "生图前复查坑位失败，请核对扩展和店铺连接")
+            detail = "生图前复查坑位失败，请核对扩展和店铺连接"
+            try:
+                receipt = json.loads(check["result"]) if check else {}
+            except (TypeError, ValueError):
+                receipt = {}
+            if isinstance(receipt, dict) and receipt.get("error_type") == "flywheel_slots_platform_blocked":
+                detail = "千牛要求验证或限制访问，已停止本次坑位复查。恢复访问后再核对。"
+            _update(connection, row, "attention", detail)
             return True
         if datetime.now(timezone.utc) - datetime.fromisoformat(check["updated_at"]) > SLOT_CHECK_MAX_AGE:
             check_id = None

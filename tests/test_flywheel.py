@@ -1,4 +1,5 @@
 """图文飞轮：滚动 GMV 窗口、空位 1:1、坑位快照落文件。内存库，不连店铺。"""
+import base64
 import io
 import json
 import os
@@ -335,6 +336,21 @@ class FlywheelTests(unittest.TestCase):
             self.assertEqual(json.loads(row()["plan"])["total"], 2)
             self.assertFalse((db.DATA / "flywheel" / SHOP / self.day / "slots.csv").exists())
 
+    def test_verification_blocks_generation_and_shows_the_reason(self):
+        plan = {"products": [{"product_id": "100001", "count": 1}], "total": 1}
+        self.c.execute("INSERT INTO flywheel_days VALUES (?,?,?,?,?,?,?,?)",
+                       (SHOP, self.day, json.dumps(plan), None, "queued", "", db.now(), db.now()))
+        def row():
+            return self.c.execute("SELECT * FROM flywheel_days").fetchone()
+        with patch.object(buyershow, "create_run") as generate:
+            self.assertTrue(flywheel._start_batch(self.c, row()))
+            rpa_id = json.loads(row()["plan"])["slot_check_id"]
+            engine.finish_rpa(self.c, rpa_id, {"state": "failed", "error_type": "flywheel_slots_platform_blocked"})
+            self.assertTrue(flywheel._start_batch(self.c, row()))
+            generate.assert_not_called()
+        self.assertEqual(row()["phase"], "attention")
+        self.assertIn("千牛要求验证或限制访问", row()["detail"])
+
     def test_category_receipt_keeps_only_scoped_confirmed_snapshot(self):
         rpa_id = engine.enqueue_flywheel_categories(self.c, SHOP, self.day, shop_name="测试店",
                                                     platform_shop_id="183654511")
@@ -426,6 +442,44 @@ class FlywheelTests(unittest.TestCase):
         scope = {"shop_name": "测试店", "platform_shop_id": "183654511"}
         slots = api._flywheel_slots({"shop": SHOP, "day": self.day}, SHOP, self.day, scope, text)
         self.assertEqual(slots, {"100001": 4, "100002": 0})
+
+    def test_slot_preview_counts_distinct_products_without_gmv_or_tasks(self):
+        from flask import Flask
+
+        from contentops import api
+
+        app = Flask(__name__)
+        app.register_blueprint(api.bp)
+        body = {
+            "shop": SHOP,
+            "categories_file": {
+                "name": "高价值-搜推素材数据经营数据.csv",
+                "base64": base64.b64encode(
+                    "商品id,商品素材坑位,素材id\n100001,3/9,1\n100001,3/9,2\n100002,9/9,3\n".encode()
+                ).decode(),
+            },
+        }
+        with patch.object(db, "connect", return_value=self.c):
+            client = app.test_client()
+            self.assertEqual(client.post("/api/flywheel/slot-preview", json={"shop": SHOP}).status_code, 400)
+            response = client.post("/api/flywheel/slot-preview", json=body)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            self.assertEqual(response.get_json(), {
+                "source": body["categories_file"]["name"],
+                "products": [{"product_id": "100001", "available": 6},
+                             {"product_id": "100002", "available": 0}],
+                "total_available": 6,
+                "full_products": 1,
+            })
+            self.assertFalse((db.DATA / "flywheel").exists())
+            _, slot_path = flywheel_inputs.daily_paths(db.DATA / "flywheel", SHOP, self.day)
+            slot_path.parent.mkdir(parents=True)
+            slot_path.write_text("商品ID,空余坑位\n100003,0\n", encoding="utf-8")
+            snapshot = client.post("/api/flywheel/slot-preview", json={"shop": SHOP})
+            self.assertEqual(snapshot.status_code, 200, snapshot.get_json())
+            self.assertEqual(snapshot.get_json()["products"], [{"product_id": "100003", "available": 0}])
+        for table_name in ("flywheel_gmv", "flywheel_days", "rpa_queue"):
+            self.assertEqual(self.c.execute(f"SELECT count(*) FROM {table_name}").fetchone()[0], 0)
 
     def test_plan_says_why_when_slots_do_not_line_up(self):
         """分类表读到了、坑位表却是空的 / 对不上 → 直接说清楚，不要只报「缺坑位数据 N 个」。"""

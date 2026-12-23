@@ -23,8 +23,8 @@ const UNREADABLE = "读不到这个文件了：多半是选完之后文件被改
 
 async function filePayload(file) {
   if (!file) return null;
-  if (file.size > 2 * 1024 * 1024) {
-    throw new Error("单个文件别超过 2 MB（上传上限 4 MB）：请只保留商品 ID 和匹配所需列");
+  if (file.size >= 3 * 1024 * 1024) {
+    throw new Error("单个文件需小于 3 MB，请只保留商品 ID 和匹配所需列");
   }
   if (!file.size) throw new Error("选的文件是空的（0 字节）：请确认导出成功后重新选一次");
   let bytes = null;
@@ -172,8 +172,14 @@ export async function render(root, ctx) {
         </div></div>
         <div class="card-body grid">
           <div class="field-row">
-            ${fileField("商品分类和坑位（CSV 或 XLSX）", "categories", draft,
-              "优先上传素材中心导出的原始 XLSX。使用 CSV 时，商品 ID 须保留完整数字，快照表还需包含分类标签和空余坑位。")}
+            <div class="grid">
+              ${fileField("商品分类和坑位（CSV 或 XLSX）", "categories", draft,
+                "优先上传素材中心导出的原始 XLSX。使用 CSV 时，商品 ID 须保留完整数字，快照表还需包含分类标签和空余坑位。")}
+              <div class="toolbar">
+                <button class="btn" type="button" data-act="fw-slot-preview">核对坑位</button>
+                <small class="hint">按商品 ID 汇总空位，无需 GMV。</small>
+              </div>
+            </div>
             ${fileField("商品 GMV（CSV 或 Excel）", "gmv", draft,
               "需要商品 ID 和 GMV。多天数据需带统计日期。同一天重新上传会覆盖该日 GMV。")}
           </div>
@@ -199,6 +205,7 @@ export async function render(root, ctx) {
           </div>
         </div>
       </div>
+      <div data-fw-slot-summary hidden></div>
       <div data-fw-preview hidden></div>
       <details class="steps">
         <summary>在线拉取分类和坑位</summary>
@@ -228,6 +235,7 @@ export async function render(root, ctx) {
 
   const section = root.querySelector("[data-flywheel]");
   const previewHost = section.querySelector("[data-fw-preview]");
+  const slotHost = section.querySelector("[data-fw-slot-summary]");
   let busy = false;
   let notes = [];
 
@@ -256,6 +264,7 @@ export async function render(root, ctx) {
       ? snapshot.blocked_reason || "上次拉取失败"
       : "拉取结果保存为当天快照";
     section.querySelector('[data-act="fw-preview"]').disabled = busy || !dated;
+    section.querySelector('[data-act="fw-slot-preview"]').disabled = busy;
     const rows = selectedProducts();
     const startButton = previewHost.querySelector('[data-act="fw-start"]');
     if (startButton) {
@@ -278,6 +287,24 @@ export async function render(root, ctx) {
     previewHost.hidden = !draft.preview;
     previewHost.innerHTML = draft.preview ? previewMarkup(draft.preview, draft.selected) : "";
     syncControls();
+  }
+
+  function paintSlots(report) {
+    slotHost.hidden = !report;
+    slotHost.innerHTML = report ? `
+      <div class="card">
+        <div class="card-head"><div><h3>坑位核对</h3>
+          <p><strong>${fmt.n(report.products.length)} 个商品 · ${fmt.n(report.total_available)} 个空位 · ${fmt.n(report.full_products)} 个商品已满</strong></p>
+          <p>数据来源 ${esc(report.source)}</p>
+        </div></div>
+        <details class="steps">
+          <summary>逐个查看商品空位</summary>
+          ${table([
+            { label: "商品 ID", key: "product_id" },
+            { label: "空余坑位", key: "available", align: "right" },
+          ], report.products)}
+        </details>
+      </div>` : "";
   }
 
   section.addEventListener("change", async (event) => {
@@ -317,6 +344,7 @@ export async function render(root, ctx) {
       draft.preview = null;
       paintPreview();
       const name = input.dataset.fwFile;
+      if (name === "categories") paintSlots(null);
       const file = input.files[0] || null;
       const label = section.querySelector('[data-fw-name="' + name + '"]');
       draft.files[name] = file;
@@ -378,6 +406,7 @@ export async function render(root, ctx) {
 
   async function refresh() {
     status = await api.get(url);
+    if (draft.day !== status.day) paintSlots(null);
     draft.day = status.day;
     paintStatus(section, status);
   }
@@ -394,7 +423,12 @@ export async function render(root, ctx) {
     notes = [];
     syncControls();
     try {
-      if (action === "fw-preview") {
+      if (action === "fw-slot-preview") {
+        paintSlots(null);
+        const { categories_file } = await payload({}, ["categories"]);
+        paintSlots(await api.post("/api/flywheel/slot-preview", { shop, day: draft.day, categories_file }));
+        slotHost.scrollIntoView({ block: "nearest" });
+      } else if (action === "fw-preview") {
         const preview = await api.post("/api/flywheel/plan", await payload());
         if (!preview.supports_selection || preview.window.days !== draft.gmvDays) {
           draft.preview = null;
@@ -417,9 +451,13 @@ export async function render(root, ctx) {
         const taskUrl = `/api/flywheel/categories/${encodeURIComponent(result.rpa_id)}?shop=${encodeURIComponent(shop)}`;
         while (section.isConnected && Date.now() < end) {
           const task = await api.get(taskUrl);
-          if (task.status === "failed") throw new Error(task.message);
+          if (task.status === "failed" || task.status === "cancelled") {
+            await refresh();
+            throw new Error(task.message || "素材分类读取未完成");
+          }
           if (task.status === "done") {
             toast(task.message, "ok");
+            if (!draft.files.categories) paintSlots(null);
             await refresh();  // 更新当天快照和冷却状态
             return;
           }
@@ -452,7 +490,10 @@ export async function render(root, ctx) {
       if (notes.length) toast(notes.join("；"), "warn");
     } catch (error) {
       if (action === "fw-start" && error.status === 409) draft.preview = null;
-      toast(error.message || "操作失败", "err");
+      const message = action === "fw-slot-preview" && error.status === 404
+        ? "中台尚未加载坑位核对功能。请重启中台并刷新页面。"
+        : error.message || "操作失败";
+      toast(message, "err");
     } finally {
       busy = false;
       paintPreview();

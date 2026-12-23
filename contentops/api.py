@@ -1268,17 +1268,15 @@ def flywheel_categories():
                 raise ValueError("素材中心只能读取当前分类快照")
             # 一次几十个素材中心请求，当天拉一次就够；连点会把千牛打到「访问太频繁」（2026-12-21 中招）
             snapshot = flywheel.category_snapshot(shop, day)
+            if snapshot.get("blocked_minutes"):
+                raise ValueError(
+                    f"上一次拉取失败（{snapshot.get('blocked_reason') or '被限流'}），"
+                    f"请至少等待 {snapshot['blocked_minutes']} 分钟，"
+                    "并确认千牛已恢复访问。现有坑位可用本地导出表核对。")
             if snapshot["exists"] and snapshot["cooldown_minutes"] and not payload.get("force"):
                 raise ValueError(
                     f"今天 {snapshot['pulled_at'][11:]} 刚拉过（{snapshot['rows']} 个商品），"
-                    f"素材中心会限流，请 {snapshot['cooldown_minutes']} 分钟后再拉；"
-                    f"确实要立刻重拉就带上 force")
-            if not snapshot["exists"] and snapshot.get("blocked_minutes"):
-                # 2026-12-22：上一次拉取失败（第 15/36 批被 mtop 打断），失败也要冷却，不许马上再来一轮
-                raise ValueError(
-                    f"上一次拉取失败（{snapshot.get('blocked_reason') or '被限流'}），"
-                    f"素材中心会限流，请 {snapshot['blocked_minutes']} 分钟后再拉；"
-                    f"确实要立刻重拉就带上 force")
+                    f"请使用当前快照，或在 {snapshot['cooldown_minutes']} 分钟后再拉。")
             # mode: gmv（默认，四分类 + GMV 达标补充）/ ids（只按 GMV 达标读，省 44 个请求）
             mode = str(payload.get("mode") or "gmv")
             if mode not in ("gmv", "ids"):
@@ -1327,6 +1325,44 @@ def flywheel_categories_result(rpa_id):
         return jsonify(error="找不到分类读取任务"), 404
     receipt = json.loads(row["result"])
     return jsonify(status=row["status"], message=receipt.get("message"), counts=receipt.get("counts"))
+
+
+@bp.post("/api/flywheel/slot-preview")
+def flywheel_slot_preview():
+    """核对已有坑位数据，不拉素材中心、不创建排期。"""
+    payload = json_payload()
+    shop = payload.get("shop")
+    with db.connect() as connection:
+        try:
+            scope = flywheel.validate_shop(connection, shop)
+            day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
+            upload = _flywheel_upload(payload, "categories_file")
+            if upload:
+                data, source = upload
+                category_text = flywheel_inputs.coerce_categories_text(
+                    flywheel_inputs.categories_text_from_bytes(data, source), file_name=source)
+                slots = flywheel_inputs.read_slots(category_text, day=day, shop=shop,
+                                                   allow_same_slots=True, **scope)
+            else:
+                category_path = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, day)
+                _, slot_path = flywheel_inputs.daily_paths(db.DATA / "flywheel", shop, day)
+                if category_path.is_file():
+                    source = f"{day} 分类和坑位快照"
+                    slots = flywheel_inputs.read_slots(category_path.read_text(encoding="utf-8-sig"),
+                                                       day=day, shop=shop, allow_same_slots=True, **scope)
+                elif slot_path.is_file():
+                    source = f"{day} 坑位快照"
+                    slots = flywheel_inputs.read_slots_file(slot_path, day=day, shop=shop, **scope)
+                else:
+                    raise ValueError("暂无坑位快照，请选择素材中心导出的原始 XLSX 或 CSV")
+            if not slots:
+                raise ValueError("表里没有商品坑位数据")
+        except (ValueError, OSError) as error:
+            return jsonify(error=str(error)), 400
+    return jsonify(source=source, total_available=sum(slots.values()),
+                   full_products=sum(count == 0 for count in slots.values()),
+                   products=[{"product_id": product_id, "available": available}
+                             for product_id, available in slots.items()])
 
 
 @bp.post("/api/flywheel/plan")
@@ -1384,7 +1420,7 @@ def flywheel_policy():
 
 @bp.post("/api/flywheel/slots")
 def flywheel_slots():
-    """让扩展批量读搜推坑位（mtop 接口，不开标签页），回执落成当天 slots.csv。"""
+    """让扩展读取搜推坑位，回执保存为当天 slots.csv。"""
     payload = json_payload()
     shop = payload.get("shop")
     with db.connect() as connection:

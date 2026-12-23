@@ -12211,16 +12211,18 @@ async function runPageMtop(item, config, payload) {
 
 /** 图文飞轮 · 坑位快照：读商品在素材中心「搜推素材」的坑位（已用/上限），只读。
  *  接口 mtop.taobao.feeds.material.item.list：condition.itemIds 一批最多 10 个，
- *  data.model.data[] 带 maxSlotLimit / selfContentCount。
- *  两条通道：
- *   ① Service Worker 直打 h5api（快、不开标签页，参数照 2026-12-18 抓到的页面真实请求：
- *     jsv/appKey/t/sign/api/v/ttid/type/syncCookieMode/dataType，**不带** H5Request/AntiCreep）；
- *   ② 回退：开素材中心页，用页面里的 lib.mtop.request 发（和页面自己、素材大师同一条路）。
- *  2026-12-18 实测：通道①只带 H5Request 那套参数会被拒 FAIL_SYS_ILLEGAL_ACCESS::非法请求。 */
+ *  data.model.data[] 带 maxSlotLimit / selfContentCount。 */
 const FLYWHEEL_SLOTS_API = "mtop.taobao.feeds.material.item.list";
-const FLYWHEEL_SLOTS_TTID = "11320@taobao_WEB_9.99.99";
 const FLYWHEEL_SLOTS_PAGE = "https://myseller.taobao.com/home.htm/material-center/material-management?tab=recommend";
 const FLYWHEEL_CATEGORIES = ["搜推高价值", "店铺优选", "超级新品", "重点待新增精选素材"];
+const FLYWHEEL_BLOCK_PATTERNS = {
+  reply: /RGV587|USER_VALIDATE|TOO_MANY|FLOW_?LIMIT|TRAFFIC_?LIMIT|访问太频繁|访问过于频繁|操作过于频繁|请稍后重试|限流|被挤爆|滑块验证/i.source,
+  page: /访问太频繁|访问过于频繁|操作过于频繁|请(?:先)?(?:完成|进行)安全验证|(?:拖动|滑动)(?:下方)?滑块/.source,
+};
+
+function flywheelBlockedMessage(reply) {
+  return `素材中心要求验证或提示访问频繁，已停止读取（${String(reply.why || "平台限制").slice(0, 100)}）`;
+}
 
 /* 2026-12-21 实测（探针 tools/_fw_cate_probe*.py + 抓包 tools/_fw_cate_capture.py）：
  *   ① 分类 code ↔ 中文名在 mtop.taobao.feeds.material.item.config 里
@@ -12343,6 +12345,7 @@ async function collectFlywheelInventory(readWave, options = {}) {
     return rows.length;
   };
   const head = (await readWave([1])) || [];
+  if (head[0]?.throttled) throw new Error(flywheelBlockedMessage(head[0]));
   if (!head[0] || !head[0].ok) throw new Error(`素材中心商品列表第 1 页读不到：${why(head[0])}`);
   const firstRows = absorb(head[0]);
   const total = Number((head[0].model && head[0].model.totalCount) || 0);
@@ -12357,10 +12360,13 @@ async function collectFlywheelInventory(readWave, options = {}) {
     const batch = [];
     for (let no = start; no <= Math.min(pages, start + wave - 1); no += 1) batch.push(no);
     const replies = (await readWave(batch)) || [];
+    const blocked = replies.find((reply) => reply?.throttled);
+    if (blocked) throw new Error(flywheelBlockedMessage(blocked));
     for (let index = 0; index < batch.length; index += 1) {
       const reply = replies[index];
       if (reply && reply.ok) { absorb(reply); continue; }
       const retry = ((await readWave([batch[index]])) || [])[0];
+      if (retry?.throttled) throw new Error(flywheelBlockedMessage(retry));
       if (retry && retry.ok) { absorb(retry); continue; }
       throw new Error(`素材中心第 ${batch[index]} 页读不到：${why(retry || reply)}`);
     }
@@ -12410,18 +12416,12 @@ async function collectFlywheelByIds(readChunk, chunks, options = {}) {
       throw new Error(`查素材中心超时（第 ${index + 1}/${chunks.length} 批，已读 ${byId.size} 个）`);
     }
     let reply = ((await readChunk(chunks[index])) || [])[0];
-    if (reply && reply.throttled) {
-      throw new Error(`素材中心限流（${why(reply)}）：第 ${index + 1}/${chunks.length} 批就没读完，`
-        + `先停手别再点了，过 45 分钟再拉`);
-    }
+    if (reply?.throttled) throw new Error(flywheelBlockedMessage(reply));
     if (!reply || !reply.ok) {
       // 失败批等 4 秒再重试一次（连着重打等于自己加码，2026-12-22 就是这么凉的）
       await new Promise((done) => setTimeout(done, 4000));
       reply = ((await readChunk(chunks[index])) || [])[0];   // 失败批单独重试一次
-      if (reply && reply.throttled) {
-        throw new Error(`素材中心限流（${why(reply)}）：第 ${index + 1}/${chunks.length} 批重试也没过，`
-          + `先停手别再点了，过 45 分钟再拉`);
-      }
+      if (reply?.throttled) throw new Error(flywheelBlockedMessage(reply));
       if (!reply || !reply.ok) {
         throw new Error(`第 ${index + 1}/${chunks.length} 批（${chunks[index].length} 个商品）读不到：`
           + why(reply));
@@ -12493,12 +12493,10 @@ async function collectFlywheelCategories(readWave, options = {}) {
   // 四个分类的第 1 页一起读
   const heads = (await readWave(filters.map((filter) => ({
     label: filter.label, condition: filter.condition, pageNo: 1})))) || [];
+  const blockedHead = heads.find((reply) => reply?.throttled);
+  if (blockedHead) throw new Error(flywheelBlockedMessage(blockedHead));
   const plans = filters.map((filter, index) => {
     const reply = heads[index];
-    if (reply && reply.throttled) {
-      throw new Error(`素材中心限流（${why(reply)}）：${filter.label} 第 1 页就没读到，`
-        + `先停手别再点了，过 45 分钟再拉`);
-    }
     if (!reply || !reply.ok) throw new Error(`${filter.label} 第 1 页读不到：${why(reply)}`);
     const got = absorb(filter.label, reply);
     const total = Number((reply.model && reply.model.totalCount) || 0);
@@ -12518,21 +12516,16 @@ async function collectFlywheelCategories(readWave, options = {}) {
       for (let no = start; no <= Math.min(plan.pages, start + wave - 1); no += 1) batch.push(no);
       const replies = (await readWave(batch.map((no) => ({
         label: plan.label, condition: plan.condition, pageNo: no})))) || [];
+      const blocked = replies.find((reply) => reply?.throttled);
+      if (blocked) throw new Error(flywheelBlockedMessage(blocked));
       for (let index = 0; index < batch.length; index += 1) {
         const reply = replies[index];
         if (reply && reply.ok) { absorb(plan.label, reply); continue; }
-        if (reply && reply.throttled) {
-          throw new Error(`素材中心限流（${why(reply)}）：${plan.label} 第 ${batch[index]} 页就没读到，`
-            + `先停手别再点了，过 45 分钟再拉`);
-        }
         await new Promise((done) => setTimeout(done, 4000));
         const retry = ((await readWave([{label: plan.label, condition: plan.condition,
           pageNo: batch[index]}])) || [])[0];
+        if (retry?.throttled) throw new Error(flywheelBlockedMessage(retry));
         if (retry && retry.ok) { absorb(plan.label, retry); continue; }
-        if (retry && retry.throttled) {
-          throw new Error(`素材中心限流（${why(retry)}）：${plan.label} 第 ${batch[index]} 页重试也没过，`
-            + `先停手别再点了，过 45 分钟再拉`);
-        }
         throw new Error(`${plan.label} 第 ${batch[index]} 页读不到：${why(retry || reply)}`);
       }
       onProgress(`${plan.label} 第 ${batch[0]}–${batch[batch.length - 1]}/${plan.pages} 页`, true,
@@ -12556,9 +12549,15 @@ async function collectFlywheelCategories(readWave, options = {}) {
 }
 
 /** 页面里读分类配置 + 核对店铺身份（lib.mtop 可能还没加载完，轮询等它出来）。 */
-function flywheelCategoryConfigPage(api, scene, expectedShop, timeoutMs) {
+function flywheelCategoryConfigPage(api, scene, expectedShop, timeoutMs, blockPatterns) {
   return new Promise((resolve) => {
     const started = Date.now();
+    const replyPattern = new RegExp(blockPatterns.reply, "i");
+    const pagePattern = new RegExp(blockPatterns.page);
+    const blocked = (why) => {
+      const match = replyPattern.exec(String(why || "")) || pagePattern.exec(document.body?.innerText || "");
+      return match ? {ok: false, why: match[0], throttled: true} : null;
+    };
     const pick = () => {
       const lib = window.lib && window.lib.mtop;
       if (lib && typeof lib.request === "function") return lib;
@@ -12570,6 +12569,8 @@ function flywheelCategoryConfigPage(api, scene, expectedShop, timeoutMs) {
       return ((node && node.innerText) || "").trim();
     };
     const wait = (done) => {
+      const restriction = blocked();
+      if (restriction) { resolve(restriction); return; }
       const mtop = pick();
       if (mtop && shopName()) { done(mtop); return; }
       if (Date.now() - started > timeoutMs) { done(null); return; }
@@ -12583,47 +12584,49 @@ function flywheelCategoryConfigPage(api, scene, expectedShop, timeoutMs) {
         resolve({ok: false, why: `素材中心登录的是「${shop}」，与飞轮选的「${expectedShop}」不一致`});
         return;
       }
-      const timer = setTimeout(() => resolve({ok: false, why: "分类配置请求超时"}), timeoutMs + 5000);
+      const timer = setTimeout(() => resolve(blocked() || {ok: false, why: "分类配置请求超时"}), timeoutMs + 5000);
       mtop.request({api, v: "1.0", data: scene, type: "GET", dataType: "json", timeout: timeoutMs})
         .then((res) => {
           clearTimeout(timer);
           const model = (res && res.data && (res.data.model || res.data)) || null;
-          resolve({ok: Boolean(model), why: model ? "OK" : "分类配置没有返回 model",
+          resolve(blocked(res?.ret) || {ok: Boolean(model), why: model ? "OK" : "分类配置没有返回 model",
             model: model || null, shop});
         })
         .catch((error) => {
           clearTimeout(timer);
           const ret = error && error.ret
             ? (Array.isArray(error.ret) ? error.ret.join("|") : String(error.ret)) : "";
-          resolve({ok: false, why: ret || String((error && (error.message || error)) || "无返回")});
+          const why = ret || String((error && (error.message || error)) || "无返回");
+          resolve(blocked(why) || {ok: false, why});
         });
     });
   });
 }
 
-/** 页面里是不是弹了「亲，访问太频繁，请稍后重试。」这类风控提示（2026-12-22 又中招一次）。 */
-function flywheelThrottleShown() {
-  try {
-    const text = String((document.body && document.body.innerText) || "");
-    return /访问太频繁|请稍后重试|操作过于频繁|系统繁忙/.test(text);
-  } catch (error) {
-    return false;
-  }
-}
-
-/** mtop 的错误文本是不是限流 */
-function flywheelThrottleText(text) {
-  return /访问太频繁|请稍后重试|RGV587|FAIL_SYS_USER_VALIDATE|USER_VALIDATE|TOO_MANY|限流|风控|被挤爆|spam/i
-    .test(String(text || ""));
-}
-
 /** 页面里批量读商品列表页（并发 + 每个请求之间等 delayMs），只回传需要的字段，避免几 MB 消息体。 */
-function flywheelCategoryListPage(api, paramsList, timeoutMs, delayMs = 40, workers = 4) {
+function flywheelCategoryListPage(api, paramsList, timeoutMs, delayMs, workers, blockPatterns, expectedShop = "") {
   return new Promise((resolve) => {
+    const replyPattern = new RegExp(blockPatterns.reply, "i");
+    const pagePattern = new RegExp(blockPatterns.page);
+    let stopped;
+    // Chrome 只注入当前函数。识别规则随参数传入，页面内的 worker 共用停止状态。
+    const blocked = (why) => {
+      const match = replyPattern.exec(String(why || "")) || pagePattern.exec(document.body?.innerText || "");
+      if (match && !stopped) stopped = {ok: false, why: match[0], throttled: true};
+      return stopped;
+    };
+    const list = Array.isArray(paramsList) ? paramsList : [];
+    if (blocked()) { resolve(list.map(() => stopped)); return; }
+    if (expectedShop) {
+      const shop = document.querySelector('[class^="shopName--"],[class*="shopName--"]');
+      if (shop?.innerText.trim() !== expectedShop) {
+        resolve(list.map(() => ({ok: false, why: "素材中心登录的店铺与预期不一致"})));
+        return;
+      }
+    }
     const lib = window.lib && window.lib.mtop;
     const mtop = (lib && typeof lib.request === "function") ? lib
       : ((window.mtop && typeof window.mtop.request === "function") ? window.mtop : null);
-    const list = Array.isArray(paramsList) ? paramsList : [];
     if (!mtop) { resolve(list.map(() => ({ok: false, why: "页面里没有 lib.mtop"}))); return; }
     const slim = (rows) => (Array.isArray(rows) ? rows : []).map((row) => ({
       itemId: row && row.itemId,
@@ -12633,10 +12636,12 @@ function flywheelCategoryListPage(api, paramsList, timeoutMs, delayMs = 40, work
       selfContentLen: row && Array.isArray(row.selfContents) ? row.selfContents.length : null,
     }));
     const one = (data) => new Promise((done) => {
-      const timer = setTimeout(() => done({ok: false, why: "列表请求超时"}), timeoutMs + 5000);
+      const timer = setTimeout(() => done(blocked() || {ok: false, why: "列表请求超时"}), timeoutMs + 5000);
       mtop.request({api, v: "1.0", data, type: "GET", dataType: "json", timeout: timeoutMs})
         .then((res) => {
           clearTimeout(timer);
+          const restriction = blocked(res?.ret);
+          if (restriction) { done(restriction); return; }
           const model = (res && res.data && (res.data.model || res.data)) || null;
           if (!model) { done({ok: false, why: "列表没有返回 model"}); return; }
           done({ok: true, why: "OK", model: {data: slim(model.data), totalCount: model.totalCount}});
@@ -12646,8 +12651,7 @@ function flywheelCategoryListPage(api, paramsList, timeoutMs, delayMs = 40, work
           const ret = error && error.ret
             ? (Array.isArray(error.ret) ? error.ret.join("|") : String(error.ret)) : "";
           const why = ret || String((error && (error.message || error)) || "无返回");
-          // 2026-12-22：被限流时要立刻停手（继续打只会更凉），把 throttle 标记带回后台
-          done({ok: false, why, throttled: flywheelThrottleText(why) || flywheelThrottleShown()});
+          done(blocked(why) || {ok: false, why});
         });
     });
     const out = new Array(list.length);
@@ -12655,6 +12659,7 @@ function flywheelCategoryListPage(api, paramsList, timeoutMs, delayMs = 40, work
     const pause = Math.max(0, Math.min(2000, Number(delayMs) || 0));
     const worker = async () => {
       for (;;) {
+        if (blocked()) return;
         const mine = next;
         next += 1;
         if (mine >= list.length) return;
@@ -12664,8 +12669,8 @@ function flywheelCategoryListPage(api, paramsList, timeoutMs, delayMs = 40, work
     };
     const lanes = Math.max(1, Math.min(8, Number(workers) || 1));
     Promise.all(Array.from({length: Math.min(lanes, list.length)}, worker))
-      .then(() => resolve(out))
-      .catch((error) => resolve(list.map(() => ({ok: false, why: String(error.message || error)}))));
+      .then(() => resolve(Array.from(out, (reply) => reply || stopped)))
+      .catch((error) => resolve(list.map(() => stopped || {ok: false, why: String(error.message || error)})));
   });
 }
 
@@ -12690,11 +12695,12 @@ async function runFlywheelCategories(item, config, payload) {
     }
     const run = async (func, args) => {
       const [entry] = await chrome.scripting.executeScript(
-        {target: {tabId: tab.id}, world: "MAIN", args, func});
+        {target: {tabId: tab.id}, world: "MAIN", args: [...args, FLYWHEEL_BLOCK_PATTERNS], func});
       return (entry && entry.result) || null;
     };
     const cfg = await run(flywheelCategoryConfigPage,
       [FLYWHEEL_CATE_CONFIG_API, FLYWHEEL_CATE_SCENE, payload.shop_name, 20000]);
+    if (cfg?.throttled) throw new Error(flywheelBlockedMessage(cfg));
     if (!cfg || !cfg.ok) throw new Error(`分类配置读不到：${String((cfg && cfg.why) || "无返回").slice(0, 120)}`);
     const codeMap = flywheelCategoryMap(cfg.model);
     const expect = flywheelCategoryExpect(cfg.model);
@@ -12975,11 +12981,12 @@ function projectSlotRows(rows) {
   const out = [];
   for (const row of rows || []) {
     if (!row || row.itemId == null) continue;
-    const limit = Number(row.maxSlotLimit);
-    const used = row.selfContentCount != null
-      ? Number(row.selfContentCount)
-      : (Array.isArray(row.selfContents) ? row.selfContents.length : NaN);
-    if (!Number.isFinite(limit) || !Number.isFinite(used)) continue;
+    const limitText = String(row.maxSlotLimit ?? "").trim();
+    const usedText = String(row.selfContentCount ?? row.selfContentLen ?? "").trim();
+    if (!/^\d+$/.test(limitText) || !/^\d+$/.test(usedText)) continue;
+    const limit = Number(limitText);
+    const used = Number(usedText);
+    if (!Number.isSafeInteger(limit) || !Number.isSafeInteger(used)) continue;
     out.push({product_id: String(row.itemId), used_slots: used, max_slots: limit});
   }
   return out;
@@ -13007,15 +13014,7 @@ async function runFlywheelSlots(item, config, payload) {
   const slots = [];
   const missing = [];
   const errors = [];
-  const rowsOf = (reply) => (reply && reply.rows) || [];
-  const readViaWorker = async (chunk) => {
-    const reply = await mtopCall(FLYWHEEL_SLOTS_API, flywheelSlotParams(chunk), {
-      method: "GET", ttid: FLYWHEEL_SLOTS_TTID, syncCookie: true, flags: false,
-    });
-    const model = reply && reply.data && reply.data.model;
-    return {ok: Boolean(reply && reply.ok), why: String((reply && (reply.ret || reply.why)) || "无返回"),
-      rows: (model && Array.isArray(model.data) && model.data) || []};
-  };
+  const rowsOf = (reply) => reply?.model?.data || [];
   let tabId = 0;
   const readViaPage = async (chunk) => {
     if (!tabId) {
@@ -13026,37 +13025,12 @@ async function runFlywheelSlots(item, config, payload) {
       await new Promise((resolve) => setTimeout(resolve, 2500));
       progress("素材中心标签页", true, `tab=${tabId}`);
     }
-    const reply = await chrome.scripting.executeScript({
-      target: {tabId}, world: "MAIN", args: [flywheelSlotParams(chunk), 25000, payload.preflight ? payload.shop_name : ""],
-      func: (data, timeoutMs, expectedShop) => new Promise((resolve) => {
-        if (expectedShop && document.querySelector('[class^="shopName--"]')?.innerText.trim() !== expectedShop) {
-          resolve({ok: false, why: "素材中心登录的店铺与预期不一致", rows: []});
-          return;
-        }
-        const mtop = (window.lib && window.lib.mtop) || window.mtop;
-        if (!mtop || typeof mtop.request !== "function") {
-          resolve({ok: false, why: "页面里没有 lib.mtop（素材中心还没加载完？）", rows: []});
-          return;
-        }
-        const timer = setTimeout(() => resolve({ok: false, why: "页面 mtop 请求超时", rows: []}), timeoutMs);
-        mtop.request({api: "mtop.taobao.feeds.material.item.list", v: "1.0", data,
-          type: "GET", dataType: "json", timeout: 20000})
-          .then((res) => {
-            clearTimeout(timer);
-            const model = res && res.data && res.data.model;
-            resolve({ok: true, why: "OK", rows: (model && Array.isArray(model.data) && model.data) || []});
-          })
-          .catch((error) => {
-            clearTimeout(timer);
-            const ret = error && error.ret
-              ? (Array.isArray(error.ret) ? error.ret.join("|") : String(error.ret)) : "";
-            resolve({ok: false, why: ret || String((error && (error.message || error)) || "ERR"), rows: []});
-          });
-      }),
-    }).then((list) => (list && list[0] && list[0].result) || {ok: false, why: "页面脚本没返回", rows: []})
-      .catch((error) => ({ok: false, why: String(error.message || error), rows: []}));
-    return {ok: Boolean(reply && reply.ok), why: String((reply && reply.why) || "无返回"),
-      rows: (reply && reply.rows) || []};
+    const [entry] = await chrome.scripting.executeScript({
+      target: {tabId}, world: "MAIN", func: flywheelCategoryListPage,
+      args: [FLYWHEEL_SLOTS_API, [flywheelSlotParams(chunk)], 20000, 0, 1, FLYWHEEL_BLOCK_PATTERNS,
+        payload.preflight ? payload.shop_name : ""],
+    }).catch((error) => [{result: [{ok: false, why: String(error.message || error)}]}]);
+    return entry?.result?.[0] || {ok: false, why: "页面脚本没返回"};
   };
   try {
     if (!ids.length) throw new Error("没带 product_ids（先上传当天 GMV，中台会算出要探坑位的商品）");
@@ -13064,22 +13038,21 @@ async function runFlywheelSlots(item, config, payload) {
     const batch = 10;
     const chunks = [];
     for (let start = 0; start < ids.length; start += batch) chunks.push(ids.slice(start, start + batch));
-    // 2026-12-18 实测：Worker 直打即使照页面参数发也还是 ILLEGAL_ACCESS，页面里的 lib.mtop 才通。
-    // 所以默认直接走页面通道；想试 Worker 就传 payload.worker=true。
-    let channel = payload.worker && !payload.preflight ? "service-worker" : "page";
     const results = [];
     for (let index = 0; index < chunks.length; index += 1) {
       const chunk = chunks[index];
-      let reply = channel === "page" ? await readViaPage(chunk) : await readViaWorker(chunk);
-      if (!reply.ok && channel === "service-worker") {
-        progress(`第 ${index + 1} 批 Worker 直打被拒`, false, reply.why);
-        channel = "page";
-        reply = await readViaPage(chunk);
-      }
-      results.push(reply);
+      const reply = await readViaPage(chunk);
       progress(`坑位 ${index * batch + 1}–${index * batch + chunk.length}`,
         reply.ok && rowsOf(reply).length > 0,
-        `通道=${channel}｜${reply.why}｜返回 ${rowsOf(reply).length} 条`);
+        `${reply.why}｜返回 ${rowsOf(reply).length} 条`);
+      if (reply.throttled) {
+        return await report(config, item.rpa_id, {
+          state: "failed", error_type: "flywheel_slots_platform_blocked",
+          message: flywheelBlockedMessage(reply),
+          facts: {shop_id: payload.shop_id || "", day: payload.day || "", slots: [], missing: ids, steps},
+        });
+      }
+      results.push(reply);
       if (index + 1 < chunks.length) await new Promise((resolve) => setTimeout(resolve, 400));
     }
     chunks.forEach((chunk, index) => {
@@ -13097,7 +13070,7 @@ async function runFlywheelSlots(item, config, payload) {
       message: `坑位快照读到 ${slots.length}/${ids.length} 个商品`
         + (missing.length ? `，接口没返回 ${missing.length} 个` : "")
         + (errors.length ? `，${errors.length} 批失败：${errors[0]}` : ""),
-      facts: {shop_id: payload.shop_id || "", day: payload.day || "", channel,
+      facts: {shop_id: payload.shop_id || "", day: payload.day || "", channel: "page",
         verified_shop_name: payload.preflight && !errors.length ? payload.shop_name : "",
         slots, missing, errors, steps},
     });
