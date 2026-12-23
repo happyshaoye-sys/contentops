@@ -12970,26 +12970,65 @@ function flywheelCateCapturePage(label, waitMs, readyMs) {
   });
 }
 
-function flywheelSlotParams(ids) {
-  return {
-    pageNo: 1, pageSize: 10, scene: "material_center",
-    condition: JSON.stringify({itemIds: ids}), orderBys: "", source: "qn_material_center",
-  };
-}
+async function readFlywheelSlotsPage(ids, expectedShop, pageBlockPattern, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  const visible = (node) => node.getClientRects().length > 0;
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 200));
+  const blocked = () => new RegExp(pageBlockPattern).test(document.body?.innerText || "") ||
+    [...document.querySelectorAll('iframe[src*="captcha"], iframe[src*="_____tmd_____"], #nc_1_wrapper')].some(visible);
+  const normalizeShop = (value) => String(value || "").replace(/\s+/g, "");
+  const shopName = () => [...document.querySelectorAll('[class*="shopName--"]')]
+    .filter(visible).map((node) => node.innerText.trim()).find(Boolean) || "";
 
-function projectSlotRows(rows) {
-  const out = [];
-  for (const row of rows || []) {
-    if (!row || row.itemId == null) continue;
-    const limitText = String(row.maxSlotLimit ?? "").trim();
-    const usedText = String(row.selfContentCount ?? row.selfContentLen ?? "").trim();
-    if (!/^\d+$/.test(limitText) || !/^\d+$/.test(usedText)) continue;
-    const limit = Number(limitText);
-    const used = Number(usedText);
-    if (!Number.isSafeInteger(limit) || !Number.isSafeInteger(used)) continue;
-    out.push({product_id: String(row.itemId), used_slots: used, max_slots: limit});
+  let submitted = false;
+  while (Date.now() < deadline) {
+    if (blocked()) return {throttled: true, why: "页面要求验证或暂时限制访问"};
+    const shop = shopName();
+    if (shop && normalizeShop(shop) !== normalizeShop(expectedShop)) {
+      return {why: "千牛当前店铺与排期店铺不一致"};
+    }
+    const field = document.querySelector('input#itemIds');
+    if (!shop || !field || !visible(field) || field.disabled) {
+      await pause();
+      continue;
+    }
+    if (!submitted) {
+      const value = ids.join(",");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, value);
+      field.dispatchEvent(new Event("input", {bubbles: true}));
+      await pause();
+      if (blocked()) return {throttled: true, why: "页面要求验证或暂时限制访问"};
+      if (normalizeShop(shopName()) !== normalizeShop(expectedShop)) return {why: "筛选期间店铺发生变化"};
+      const current = document.querySelector('input#itemIds');
+      if (!current || current.value !== value) return {why: "千牛未接受商品 ID 筛选条件"};
+      current.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true,
+      }));
+      submitted = true;
+      await pause();
+      continue;
+    }
+
+    const rows = [...document.querySelectorAll("table tbody tr")].filter(visible).map((row) => {
+      const id = row.cells[0]?.innerText.match(/商品\s*ID[\s:：]*(\d{6,20})(?!\d)/i)?.[1];
+      const grid = row.cells[2]?.querySelector('[class*="MaterialCell_container"]');
+      return {id, cards: [...(grid?.children || [])]};
+    }).filter((row) => row.id);
+    if (rows.length !== ids.length || new Set(rows.map((row) => row.id)).size !== ids.length ||
+        rows.some((row) => !ids.includes(row.id))) {
+      await pause();
+      continue;
+    }
+    const slots = rows.map(({id, cards}) => {
+      if (!cards.length || !cards.every((card) => card.classList.contains("feeds-single-goods-content-item"))) return null;
+      const free = cards.filter((card) => card.querySelector('button[aria-label="发布素材"], button[aria-label^="发布素材，"]'));
+      if (cards.some((card) => !free.includes(card) && !/\bID\s*[：:]?\s*\d{6,20}\b/.test(card.innerText))) return null;
+      return {product_id: id, used_slots: cards.length - free.length, max_slots: cards.length};
+    });
+    if (slots.every(Boolean)) return {ok: true, slots, shop};
+    await pause();
   }
-  return out;
+  return {why: submitted ? "页面未完整返回所查商品或坑位结构无法确认" : "未找到已登录的素材中心商品筛选框"};
 }
 
 async function runFlywheelSlots(item, config, payload) {
@@ -13012,74 +13051,48 @@ async function runFlywheelSlots(item, config, payload) {
     }).catch(() => {});
   };
   const slots = [];
-  const missing = [];
-  const errors = [];
-  const rowsOf = (reply) => reply?.model?.data || [];
-  let tabId = 0;
-  const readViaPage = async (chunk) => {
-    if (!tabId) {
-      const tab = await ensureSoutuiTab(FLYWHEEL_SLOTS_PAGE);
-      tabId = tab && tab.id ? tab.id : 0;
-      if (!tabId) throw new Error("打不开素材中心标签页");
-      if (tab.status && tab.status !== "complete") await waitForTab(tabId, 45000).catch(() => {});
-      await new Promise((resolve) => setTimeout(resolve, 2500));
-      progress("素材中心标签页", true, `tab=${tabId}`);
-    }
-    const [entry] = await chrome.scripting.executeScript({
-      target: {tabId}, world: "MAIN", func: flywheelCategoryListPage,
-      args: [FLYWHEEL_SLOTS_API, [flywheelSlotParams(chunk)], 20000, 0, 1, FLYWHEEL_BLOCK_PATTERNS,
-        payload.preflight ? payload.shop_name : ""],
-    }).catch((error) => [{result: [{ok: false, why: String(error.message || error)}]}]);
-    return entry?.result?.[0] || {ok: false, why: "页面脚本没返回"};
-  };
+  let tab;
+  const facts = {shop_id: payload.shop_id || "", day: payload.day || "", channel: "material_center_ui", steps};
   try {
-    if (!ids.length) throw new Error("没带 product_ids（先上传当天 GMV，中台会算出要探坑位的商品）");
-    if (payload.preflight && !payload.shop_name) throw new Error("缺少生图前复查所需的店铺名称");
+    if (!ids.length) throw new Error("没有待查询的商品 ID");
+    if (!payload.shop_name) throw new Error("缺少用于核对千牛页面的店铺名称");
+    tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
+    const loaded = await waitForTab(tab.id, 25000);
+    if (!samePath(loaded.url, FLYWHEEL_SLOTS_PAGE)) throw new Error("未进入素材中心，请检查千牛登录状态");
     const batch = 10;
-    const chunks = [];
-    for (let start = 0; start < ids.length; start += batch) chunks.push(ids.slice(start, start + batch));
-    const results = [];
-    for (let index = 0; index < chunks.length; index += 1) {
-      const chunk = chunks[index];
-      const reply = await readViaPage(chunk);
-      progress(`坑位 ${index * batch + 1}–${index * batch + chunk.length}`,
-        reply.ok && rowsOf(reply).length > 0,
-        `${reply.why}｜返回 ${rowsOf(reply).length} 条`);
+    let verifiedShop = "";
+    for (let start = 0; start < ids.length; start += batch) {
+      const chunk = ids.slice(start, start + batch);
+      const [entry] = await chrome.scripting.executeScript({
+        target: {tabId: tab.id}, func: readFlywheelSlotsPage,
+        args: [chunk, payload.shop_name, FLYWHEEL_BLOCK_PATTERNS.page, 16000],
+      });
+      const reply = entry?.result || {why: "素材中心页面未返回坑位"};
+      progress(`坑位 ${start + 1}–${start + chunk.length}`, reply.ok,
+        reply.ok ? `返回 ${reply.slots.length} 个商品` : reply.why);
       if (reply.throttled) {
         return await report(config, item.rpa_id, {
           state: "failed", error_type: "flywheel_slots_platform_blocked",
           message: flywheelBlockedMessage(reply),
-          facts: {shop_id: payload.shop_id || "", day: payload.day || "", slots: [], missing: ids, steps},
+          facts: {...facts, slots: [], missing: ids},
         });
       }
-      results.push(reply);
-      if (index + 1 < chunks.length) await new Promise((resolve) => setTimeout(resolve, 400));
+      if (!reply.ok) throw new Error(reply.why);
+      verifiedShop = payload.shop_name;
+      slots.push(...reply.slots);
     }
-    chunks.forEach((chunk, index) => {
-      const reply = results[index];
-      const rows = projectSlotRows(rowsOf(reply)).filter((row) => chunk.includes(row.product_id));
-      const got = new Set(rows.map((row) => row.product_id));
-      slots.push(...rows);
-      missing.push(...chunk.filter((id) => !got.has(id)));
-      if (!reply.ok) errors.push(`第 ${index + 1} 批 ${reply.why}`);
-      else if (!rows.length) errors.push(`第 ${index + 1} 批返回里没有坑位字段`);
-    });
     await report(config, item.rpa_id, {
-      state: slots.length ? "ok" : "failed",
-      error_type: slots.length ? "" : "flywheel_slots_empty",
-      message: `坑位快照读到 ${slots.length}/${ids.length} 个商品`
-        + (missing.length ? `，接口没返回 ${missing.length} 个` : "")
-        + (errors.length ? `，${errors.length} 批失败：${errors[0]}` : ""),
-      facts: {shop_id: payload.shop_id || "", day: payload.day || "", channel: "page",
-        verified_shop_name: payload.preflight && !errors.length ? payload.shop_name : "",
-        slots, missing, errors, steps},
+      state: "ok", message: `素材中心页面读到 ${slots.length}/${ids.length} 个商品的坑位`,
+      facts: {...facts, verified_shop_name: verifiedShop, slots, missing: []},
     });
   } catch (error) {
     await report(config, item.rpa_id, {
       state: "failed", error_type: "flywheel_slots_failed",
       message: `坑位快照失败：${String(error.message || error).slice(0, 160)}`,
-      facts: {shop_id: payload.shop_id || "", day: payload.day || "", slots, missing, errors, steps},
+      facts: {...facts, slots: [], missing: ids},
     });
+  } finally {
+    if (tab?.id) await chrome.tabs.remove(tab.id).catch(() => {});
   }
 }
 

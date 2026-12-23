@@ -96,7 +96,9 @@ class FlywheelTests(unittest.TestCase):
         rpa_id = engine.enqueue_flywheel_slots(self.c, SHOP, ["100001", "100002"], self.day)
         ok, message = engine.finish_rpa(self.c, rpa_id, {
             "state": "ok", "message": "坑位快照读到 2/2 个商品",
-            "facts": {"slots": [{"product_id": "100001", "used_slots": 2, "max_slots": 3},
+            "facts": {"channel": "material_center_ui", "shop_id": SHOP, "day": self.day,
+                      "verified_shop_name": "测试店",
+                      "slots": [{"product_id": "100001", "used_slots": 2, "max_slots": 3},
                                 {"product_id": "100002", "used_slots": 1, "max_slots": 1}]}})
         self.assertTrue(ok)
         self.assertIn("slots.csv", message)
@@ -114,6 +116,19 @@ class FlywheelTests(unittest.TestCase):
             flywheel.write_slots(SHOP, self.day, [{"product_id": "abc", "used_slots": 1, "max_slots": 3}])
         with self.assertRaises(ValueError):
             flywheel.write_slots(SHOP, self.day, [{"product_id": "100001"}])
+
+    def test_page_slots_receipt_requires_complete_coverage_before_replacing_snapshot(self):
+        path, _ = flywheel.write_slots(SHOP, self.day,
+                                      [{"product_id": "100001", "used_slots": 1, "max_slots": 3}])
+        initial = path.read_bytes()
+        rpa_id = engine.enqueue_flywheel_slots(self.c, SHOP, ["100001", "100002"], self.day)
+        ok, message = engine.finish_rpa(self.c, rpa_id, {
+            "state": "ok", "facts": {"channel": "material_center_ui", "shop_id": SHOP, "day": self.day,
+                                      "verified_shop_name": "测试店",
+                                      "slots": [{"product_id": "100001", "used_slots": 3, "max_slots": 3}]}})
+        self.assertFalse(ok)
+        self.assertIn("没有覆盖全部", message)
+        self.assertEqual(initial, path.read_bytes())
 
     def test_uploaded_excel_and_csv(self):
         try:

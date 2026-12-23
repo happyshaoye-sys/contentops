@@ -2029,10 +2029,9 @@ def finish_page_mtop(connection, row, result):
 
 
 def enqueue_flywheel_slots(connection, shop_id, product_ids, day, *, preflight=False):
-    """图文飞轮：让扩展批量读这些商品的搜推坑位（mtop 接口，不开标签页）。"""
-    payload = {"shop_id": shop_id, "day": day, "product_ids": list(product_ids), "preflight": preflight}
-    if preflight:
-        payload.update(flywheel.validate_shop(connection, shop_id))
+    """让执行端从千牛素材中心页面批量读取商品坑位。"""
+    payload = {"shop_id": shop_id, "day": day, "product_ids": list(product_ids), "preflight": preflight,
+               **flywheel.validate_shop(connection, shop_id)}
     rpa_id = uuid4().hex
     connection.execute(
         "INSERT INTO rpa_queue VALUES (?, '', ?, 'flywheel_slots', ?, 'queued', NULL, '',"
@@ -2052,6 +2051,18 @@ def finish_flywheel_slots(connection, row, result):
     facts = (result or {}).get("facts") or {}
     rows = facts.get("slots") or []
     detail = str((result or {}).get("message") or "")
+    if state == "ok" and facts.get("channel") == "material_center_ui":
+        try:
+            expected = {str(pid) for pid in payload["product_ids"]}
+            if (facts.get("shop_id") != row["shop_id"] or facts.get("day") != payload["day"]
+                    or "".join(str(facts.get("verified_shop_name") or "").split())
+                    != "".join(str(payload["shop_name"]).split())):
+                raise ValueError("页面回执的日期或店铺与任务不匹配")
+            if len(rows) != len(expected) or flywheel.slot_availability(rows, expected).keys() != expected:
+                raise ValueError("页面回执没有覆盖全部待查商品")
+        except (KeyError, TypeError, ValueError) as error:
+            state, detail = "failed", f"坑位回执无效：{error}"
+            result = {**result, "state": state, "message": detail}
     if state == "ok" and not payload.get("preflight"):
         try:
             path, written = flywheel.write_slots(

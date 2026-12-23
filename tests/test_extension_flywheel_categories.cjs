@@ -12,7 +12,7 @@ const vm = require("node:vm");
 const source = readFileSync(path.join(__dirname, "../product-page-extension/background.js"), "utf8");
 const block = source.slice(
   source.indexOf("const FLYWHEEL_SLOTS_API ="),
-  source.indexOf("\nfunction flywheelSlotParams("),
+  source.indexOf("\nasync function readFlywheelSlotsPage("),
 );
 const tags = ["搜推高价值", "店铺优选", "超级新品", "重点待新增精选素材"];
 // 2026-12-21 从 mtop.taobao.feeds.material.item.config 实测到的结构（截短）
@@ -40,6 +40,75 @@ function load() {
     Date,
   });
 }
+
+function slotPage({shop = "测试店", rows = [], pageText = "", afterSubmit = ""} = {}) {
+  const script = source.slice(source.indexOf("async function readFlywheelSlotsPage("),
+    source.indexOf("\nasync function runFlywheelSlots("));
+  const events = [];
+  const visible = {getClientRects: () => [1]};
+  let elapsed = 0;
+  let submitted = false;
+  class Input {
+    get value() { return this.text; }
+    set value(text) { this.text = text; }
+    dispatchEvent(event) {
+      events.push(event.type);
+      if (event.type === "keydown" && event.key === "Enter") submitted = true;
+    }
+    getClientRects() { return [1]; }
+  }
+  class PageEvent {
+    constructor(type, options) { Object.assign(this, {type}, options); }
+  }
+  const field = new Input();
+  const document = {
+    get body() { return {innerText: submitted ? afterSubmit : pageText}; },
+    querySelector(selector) { return selector === "input#itemIds" ? field : null; },
+    querySelectorAll(selector) {
+      if (selector.includes("shopName--")) return [{...visible, innerText: shop}];
+      if (selector !== "table tbody tr" || !submitted) return [];
+      return rows.map(([id, cards]) => ({...visible,
+        cells: [{innerText: `标题\n商品ID\n${id}`}, {}, {
+          querySelector: () => ({children: cards.map((kind) => ({
+            classList: {contains: (value) => value === "feeds-single-goods-content-item"},
+            querySelector: () => kind === "free" ? {} : null,
+            innerText: kind === "used" ? "ID\n1234567890\n曝光" : "",
+          }))}),
+        }],
+      }));
+    },
+  };
+  const run = vm.runInNewContext(`${script}\nreadFlywheelSlotsPage`, {
+    document, HTMLInputElement: Input, Event: PageEvent, KeyboardEvent: PageEvent,
+    Date: {now: () => elapsed}, setTimeout: (callback, delay) => { elapsed += delay; callback(); },
+  });
+  return {events, run: (ids) => run(ids, "测试店", "访问太频繁|安全验证", 1000)};
+}
+
+test("原生商品筛选读取空位及满位，提交一次且允许店铺名空白差异", async () => {
+  const page = slotPage({shop: "测试 店", rows: [["100001", ["used", "free"]], ["100002", ["used"]]]});
+  const result = await page.run(["100001", "100002"]);
+  assert.deepEqual(page.events, ["input", "keydown"]);
+  assert.deepEqual(plain(result.slots), [
+    {product_id: "100001", used_slots: 1, max_slots: 2},
+    {product_id: "100002", used_slots: 1, max_slots: 1},
+  ]);
+});
+
+test("校验弹窗、错店、缺商品或未知卡片都不会产出坑位快照", async () => {
+  const blocked = slotPage({pageText: "请完成安全验证"});
+  assert.equal((await blocked.run(["100001"])).throttled, true);
+  assert.deepEqual(blocked.events, []);
+  const wrongShop = slotPage({shop: "其他店"});
+  assert.match((await wrongShop.run(["100001"])).why, /店铺/);
+  assert.deepEqual(wrongShop.events, []);
+  const duringQuery = slotPage({afterSubmit: "亲，访问太频繁"});
+  assert.equal((await duringQuery.run(["100001"])).throttled, true);
+  const partial = slotPage({rows: [["100001", ["free"]]]});
+  assert.equal((await partial.run(["100001", "100002"])).slots, undefined);
+  const broken = slotPage({rows: [["100001", ["unknown"]]]});
+  assert.equal((await broken.run(["100001"])).slots, undefined);
+});
 
 const row = (itemId, itemCateList, extra = {}) => ({
   itemId, itemCateList, maxSlotLimit: 9, selfContentCount: 0, ...extra,
@@ -98,7 +167,7 @@ test("一行列表数据 → 分类快照行：查询分类必打标，itemCateL
     plain(flywheelCategoryRow(row("1090506359491", [], {maxSlotLimit: 3, selfContentCount: 9}), tags[1], map)), {
       product_id: "1090506359491", used_slots: 3, max_slots: 3, tags: [tags[1]],
     });
-  // selfContentCount 缺失时退 selfContents 长度（projectSlotRows 的老口径）
+  // selfContentCount 缺失时退 selfContents 长度。
   assert.deepEqual(
     plain(flywheelCategoryRow({itemId: "100001", maxSlotLimit: 9, selfContentLen: 2}, tags[2], map)), {
       product_id: "100001", used_slots: 2, max_slots: 9, tags: [tags[2]],
