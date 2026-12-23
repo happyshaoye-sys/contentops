@@ -293,6 +293,13 @@ def main() -> int:
         ("web/js/views/textFlywheel.js", "data-fw-export-status", "导出：按钮下方显示上次导出结果"),
         ("web/js/views/textFlywheel.js", "导出中…已等", "导出：等待期间显示已等多久"),
         ("tools/flywheel_export_status.py", "export_status", "导出：命令行查询工具"),
+        # 2026-12-23 两次实测：串行等法把时间吃光，全量两次都「等生成超时」→ 改成一起建、轮着查
+        ("product-page-extension/background.js", "先把 5 个导出任务一次性全建起来",
+         "导出：5 张表一起建任务、轮着查"),
+        ("product-page-extension/background.js", "轮询 ${record.polls} 次",
+         "导出：超时回执写清轮询次数与最后状态"),
+        ("tests/test_extension_flywheel_export.cjs", "轮着查",
+         "单测：导出 5 张表并行建任务 + 超时诊断"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

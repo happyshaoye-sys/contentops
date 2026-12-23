@@ -12837,7 +12837,9 @@ async function runFlywheelCategories(item, config, payload) {
  *        status 0（排队）→ 1（生成中）→ 完成时直接给 fileName + fileUrl
  *        （fileUrl 是约 2 分钟过期的签名 OSS 链接，中台拿到立刻下载）
  * 导出**不碰** mtop.taobao.feeds.material.item.list，所以不会触发「亲，访问太频繁」。
- * 全量那张表最大（1.4 MB）生成得最慢，单独给更长的等待。
+ * 全量那张表最大（1.4 MB、全店上万个商品）生成得最慢：5 个任务**一起建、轮着查**，
+ * 总耗时约等于最慢那张，而不是 5 张相加（2026-12-23 两次实测：串行等法前 4 张小表
+ * 吃掉 40 秒~3.5 分钟，全量只剩一点点预算，两次都「等生成超时」，快照缺的正是全量）。
  */
 async function runFlywheelExport(item, config, payload) {
   let tab;
@@ -12902,43 +12904,57 @@ function flywheelExportPage(exports, pollMs, totalMs) {
     });
     const paused = (ms) => new Promise((done) => setTimeout(done, ms));
     (async () => {
-      const out = [];
-      const deadline = Date.now() + totalMs;
+      const started = Date.now();
+      const deadline = started + totalMs;
+      const records = [];
+      // ① 先把 5 个导出任务一次性全建起来：生成在平台那一侧排队，我们只是等。
+      //    2026-12-23 实测教训：原来是「建一张 → 等它好 → 再建下一张」，5 张串起来跑，
+      //    前 4 张吃掉 ~3.5 分钟，最后那张「全量」（全店 11289 个商品、1.4 MB）
+      //    只剩 180 秒预算 → 直接「等生成超时」，而当天快照缺的就是它。
       for (const item of exports) {
-        const record = {prefix: item.prefix, condition: item.condition};
+        const record = {prefix: item.prefix, condition: item.condition, polls: 0, ready: false};
+        records.push(record);
         try {
           const created = await call("mtop.taobao.guangguang.creator.download.task.create", {
             scene: "search_rcmd_material_data",
             params: JSON.stringify({pageNo: 1, pageSize: 10, condition: item.condition, statWindow: "1d"}),
             source: "qn_material_center",
           }, 20000);
-          if (!created.ok) { record.why = created.why; out.push(record); continue; }
-          record.taskId = created.model.taskId;
-          // 每张表各自算截止时间：全量那张要生成约 1 分钟，不能被前面的表把时间吃光
-          const waitUntil = Math.min(deadline, Date.now() + 180000);
-          let finished = false;
-          while (Date.now() < waitUntil) {
-            await paused(pollMs);
-            const status = await call("mtop.taobao.guangguang.creator.download.task.status", {
-              taskId: record.taskId, source: "qn_material_center",
-            }, 20000);
-            if (!status.ok) { record.why = status.why; continue; }
-            const model = status.model || {};
-            record.status = model.status;
-            if (model.fileUrl) {
-              record.fileName = model.fileName || `${item.prefix}.xlsx`;
-              record.fileUrl = model.fileUrl;
-              finished = true;
-              break;
-            }
-          }
-          if (!finished) record.why = record.why || "等生成超时";
+          if (created.ok) record.taskId = created.model.taskId;
+          else record.why = created.why;
         } catch (error) {
           record.why = String((error && error.message) || error).slice(0, 100);
         }
-        out.push(record);
       }
-      resolve({exports: out, shop: shopOf()});
+      // ② 轮着问每个任务好了没：总耗时 ≈ 最慢那张表，而不是 5 张相加
+      while (Date.now() < deadline) {
+        const pending = records.filter((one) => one.taskId && !one.ready);
+        if (!pending.length) break;
+        await paused(pollMs);
+        for (const record of pending) {
+          if (Date.now() >= deadline) break;
+          const status = await call("mtop.taobao.guangguang.creator.download.task.status", {
+            taskId: record.taskId, source: "qn_material_center",
+          }, 20000);
+          record.polls += 1;
+          if (!status.ok) { record.why = status.why; continue; }
+          const model = status.model || {};
+          record.status = model.status;
+          if (model.fileUrl) {
+            record.fileName = model.fileName || `${record.prefix}.xlsx`;
+            record.fileUrl = model.fileUrl;
+            record.why = "";
+            record.ready = true;
+          }
+        }
+      }
+      for (const record of records) {
+        if (record.ready || !record.taskId) continue;
+        // 说清楚是「还在生成」还是「平台没回」：下次再超时能直接判断是加时间还是查接口
+        record.why = `等生成超时（轮询 ${record.polls} 次，最后一次 status=`
+          + `${record.status === undefined ? "无" : record.status}）`;
+      }
+      resolve({exports: records, shop: shopOf(), waited: Math.round((Date.now() - started) / 1000)});
     })();
   });
 }
