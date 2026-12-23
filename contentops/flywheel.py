@@ -18,6 +18,10 @@ CHINA_TZ = timezone(timedelta(hours=8))
 PUBLISH_MODE = "flywheel_soutui"
 GMV_DAYS_LIMIT = 90
 SLOT_PROBE_MAX = 300
+# 2026-12-23 运营：「图文飞轮自动运行时按照 GMV 排序每次最多 300 个」。
+# 自动排期（intake → queue_day(automatic=True)）一次最多建 300 个商品的批次，
+# 排序沿用方案 A：先「搜推高价值 ∪ 重点待新增」、再全量，组内按 GMV 从高到低。
+AUTO_MAX_PRODUCTS = 300
 TAGGED_MIN_GMV = Decimal("500")
 SLOT_CHECK_MAX_AGE = timedelta(minutes=5)
 # 「拉素材分类」一次要打 45 个素材中心请求（2026-12-21 实测 40 秒），当天拉一次就够了。
@@ -235,8 +239,14 @@ def _candidate_totals(connection, shop, day, document, categories, gmv_day, gmv_
     return {pid: totals[pid] for pid in categories if pid in totals}, window, minimum
 
 
-def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_day=None, gmv_days=1):
-    """按所选日期范围汇总商品 GMV，再按空位计算套数。"""
+def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_day=None, gmv_days=1,
+              max_products=None, sort="priority"):
+    """按所选日期范围汇总商品 GMV，再按空位计算套数。
+
+    max_products：这一批最多放多少个商品（默认 buyershow.MAX_PRODUCTS=200；
+    图文飞轮自动排期传 AUTO_MAX_PRODUCTS=300）。
+    sort：priority（默认，手排用：高价值/重点先、组内按 GMV）/ gmv（自动排期用：一律按 GMV 从高到低）。
+    """
     totals, window, minimum = _candidate_totals(connection, shop, day, document, categories, gmv_day, gmv_days)
     # 2026-12-22：分类表读到了、坑位却一个都对不上时，要明说到底缺什么，
     # 别只丢一句「缺坑位数据 N 个」（手工上传导出表那次就是这样卡住的）
@@ -275,8 +285,12 @@ def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_da
     # 两组都在同一份计划里，只是一组的套数先占位、排在前面。
     for row in products:
         row["priority"] = priority_of(row.get("tags"))
-    products.sort(key=lambda row: (row["priority"], -_decimal_of(row["gmv"]), row["product_id"]))
-    selected = products[:buyershow.MAX_PRODUCTS]
+    if sort == "gmv":
+        # 2026-12-23 运营：自动运行按 GMV 从高到低排（不再按「高价值/重点」分组打头）
+        products.sort(key=lambda row: (-_decimal_of(row["gmv"]), row["product_id"]))
+    else:
+        products.sort(key=lambda row: (row["priority"], -_decimal_of(row["gmv"]), row["product_id"]))
+    selected = products[:int(max_products or buyershow.MAX_PRODUCTS)]
     plan = {"day": day, "products": selected, "total": sum(row["count"] for row in selected),
             "matched": len(eligible) - missing, "missing_slots": missing,
             # 2026-12-22：候选 0 的时候，运营要能一眼看出是「没 GMV 达标」「没坑位数据」还是「坑位都满了」
@@ -307,7 +321,11 @@ def queue_day(connection, shop, day, gmv, slots, *, expected_plan=None, automati
     if automatic and not connection.execute(
             "SELECT 1 FROM flywheel_policy WHERE shop_id=? AND auto=1", (shop,)).fetchone():
         return None
-    plan = make_plan(connection, shop, day, gmv, slots, categories=categories, gmv_day=gmv_day, gmv_days=gmv_days)
+    # 2026-12-23：自动排期一次最多 300 个商品、按 GMV 从高到低取
+    #（手动排期仍按 buyershow.MAX_PRODUCTS=200、方案 A 的优先级排序）
+    plan = make_plan(connection, shop, day, gmv, slots, categories=categories, gmv_day=gmv_day,
+                     gmv_days=gmv_days, max_products=AUTO_MAX_PRODUCTS if automatic else None,
+                     sort="gmv" if automatic else "priority")
     if expected_plan is not None and expected_plan != plan["plan_id"]:
         return None
     if selected_product_ids is not None:
@@ -571,7 +589,8 @@ def intake():
                     _source_errors[shop, day] = "等待扩展读取素材中心的商品分类"
                     continue
                 text = path.read_text(encoding="utf-8-sig")
-                categories = flywheel_inputs.read_categories(text)
+                # 2026-12-23：自动排期用「全量」商品池（含没打标签的），再按 GMV 从高到低取前 300 个
+                categories = flywheel_inputs.read_categories(text, include_all=True)
                 slots = (flywheel_inputs.read_slots(text, day=day, shop=shop, allow_same_slots=True, **scope)
                          if categories else {})
                 moved = bool(queue_day(connection, shop, day, gmv, slots, automatic=True,
@@ -647,7 +666,8 @@ def _start_batch(connection, row):
         return True
     try:
         result = buyershow.create_run(connection, row["shop_id"], [{"product_id": pid} for pid in counts],
-                                      count=1, counts=counts, publish_mode=PUBLISH_MODE, defer_references=True)
+                                      count=1, counts=counts, publish_mode=PUBLISH_MODE,
+                                      defer_references=True, max_products=AUTO_MAX_PRODUCTS)
     except ValueError as error:
         if row["detail"] != str(error):
             _update(connection, row, "queued", str(error))

@@ -596,6 +596,35 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual((groups["first"]["products"], groups["first"]["count"]), (2, 8))
         self.assertEqual((groups["second"]["products"], groups["second"]["count"]), (2, 6))
 
+    def test_auto_run_caps_at_300_products_sorted_by_gmv(self):
+        """2026-12-23 运营：图文飞轮自动运行时按 GMV 排序，每次最多 300 个商品。"""
+        categories, slots, rows = {}, {}, []
+        for index in range(320):
+            pid = f"{100000 + index}"
+            categories[pid] = ["搜推高价值"] if index == 0 else []
+            slots[pid] = 1
+            rows.append((pid, 1000 - index, self.day))      # GMV 从 1000 递减
+        document = self.gmv(rows, days=1)
+        # 手动排期：200 上限 + 方案 A 的优先级排序
+        manual = flywheel.make_plan(self.c, SHOP, self.day, document, slots, categories=categories,
+                                    gmv_day=self.day, gmv_days=1)
+        self.assertEqual(len(manual["products"]), buyershow.MAX_PRODUCTS)
+        self.assertEqual(manual["products"][0]["product_id"], "100000")
+        flywheel.set_auto(self.c, SHOP, True)
+        self.c.commit()
+        result = flywheel.queue_day(self.c, SHOP, self.day, document, slots, categories=categories,
+                                    gmv_day=self.day, gmv_days=1, automatic=True)
+        self.assertTrue(result)
+        saved = json.loads(self.c.execute(
+            "SELECT plan FROM flywheel_days WHERE shop_id=? AND day=?", (SHOP, self.day)).fetchone()["plan"])
+        self.assertEqual(flywheel.AUTO_MAX_PRODUCTS, 300)
+        self.assertEqual(len(saved["products"]), 300)
+        self.assertEqual(saved["deferred_products"], 20)
+        # 按 GMV 从高到低：100000（1000 元）在最前，100300 排在最后
+        self.assertEqual(saved["products"][0]["product_id"], "100000")
+        self.assertEqual(saved["products"][-1]["product_id"], "100299")
+        self.assertEqual([row["gmv"] for row in saved["products"][:3]], ["1000", "999", "998"])
+
     def test_material_export_csv_is_converted_into_a_snapshot(self):
         """2026-12-22：素材中心「导出数据」拿到的「高价值-搜推素材数据经营数据_….csv」不是中台格式，
         手工传到「商品分类 CSV（兜底）」原来直接报「缺少列：搜推高价值」。

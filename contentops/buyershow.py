@@ -569,11 +569,13 @@ def count_of(run, product_id, counts=None):
 
 
 def create_run(connection, shop_id, product_inputs, count=4, style="model", publish_mode="review",
-               prompts=None, mode="free", counts=None, *, defer_references=False):
+               prompts=None, mode="free", counts=None, *, defer_references=False,
+               max_products=None):
     """product_inputs: [{product_id, image}] —— image 是本地路径或 http(s) URL。
 
     counts：可选，{商品ID: 篇数} 或 [{product_id, count}] —— 不同商品可以出不同套数；
     没配的商品用 count（默认套数）。
+    max_products：单批商品数上限，默认 MAX_PRODUCTS（200）；图文飞轮自动排期传 300。
     """
     if not defer_references:
         ensure_tables(connection)
@@ -582,8 +584,9 @@ def create_run(connection, shop_id, product_inputs, count=4, style="model", publ
     count = max(1, min(MAX_COUNT, int(count)))
     if not product_inputs:
         raise ValueError("至少给一个商品")
-    if len(product_inputs) > MAX_PRODUCTS:
-        raise ValueError(f"单批最多 {MAX_PRODUCTS} 个商品")
+    limit = int(max_products or MAX_PRODUCTS)
+    if len(product_inputs) > limit:
+        raise ValueError(f"单批最多 {limit} 个商品")
     counts = normalize_counts(product_inputs, count, counts)
     if mode == "free" and style not in ("product", "model"):
         raise ValueError("style 只能是 product 或 model")
