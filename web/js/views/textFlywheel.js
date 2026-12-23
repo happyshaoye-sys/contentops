@@ -188,6 +188,7 @@ export async function render(root, ctx) {
                 <button class="btn" type="button" data-act="fw-slot-preview">核对坑位</button>
                 <small class="hint">导出走素材中心的「导出数据」接口（5 张表，约 5 分钟），不碰会被限流的列表接口；完成后自动变成当天快照。</small>
               </div>
+              <div class="hint" data-fw-export-status role="status"></div>
             </div>
             ${fileField("商品 GMV（CSV 或 Excel）", "gmv", draft,
               "需要商品 ID 和 GMV。多天数据需带统计日期。同一天重新上传会覆盖该日 GMV。")}
@@ -252,6 +253,37 @@ export async function render(root, ctx) {
     return (draft.preview?.products || []).filter((row) => draft.selected.has(row.product_id));
   }
 
+  /** 导出到底成没成：队列状态 + 回执原话 + 几张表落盘 + 快照多少商品（刷新页面也看得见）。 */
+  function paintExportStatus(text) {
+    const host = section.querySelector("[data-fw-export-status]");
+    if (!host) return;
+    if (text) {
+      host.textContent = text;
+      return;
+    }
+    const info = status.export || {};
+    const snap = info.snapshot || {};
+    const files = Number(info.file_count) || 0;
+    const total = Number(info.total_files) || 5;
+    const missing = (info.missing || []).join("/");
+    const state = String(info.state || "");
+    if (!state) {
+      host.textContent = "还没导出过。点「导出数据（推荐）」，5 张表约 5 分钟。";
+      return;
+    }
+    const when = info.at ? `（${String(info.at).slice(5, 16)}）` : "";
+    if (state === "done") {
+      host.textContent = `上次导出成功${when}：${info.message || "已写入当天快照"}`
+        + (snap.exists ? `｜快照 ${fmt.n(snap.rows || 0)} 个商品、${fmt.n(snap.tagged || 0)} 个带标签` : "");
+    } else if (state === "failed") {
+      host.textContent = `上次导出失败${when}：${info.message || "原因未知"}`
+        + (snap.exists ? `｜快照仍是 ${fmt.n(snap.rows || 0)} 个商品（没被覆盖）` : "");
+    } else {
+      host.textContent = `导出进行中${when}：已落盘 ${files}/${total} 张表`
+        + (missing ? `，还差 ${missing}` : "");
+    }
+  }
+
   function syncControls() {
     const startedToday = status.runs?.some((run) => run.day === status.day);
     const dated = draft.day && draft.gmvDay && draft.gmvDay <= draft.day;
@@ -272,6 +304,7 @@ export async function render(root, ctx) {
     section.querySelector("[data-fw-online-status]").textContent = snapshot.blocked_minutes > 0
       ? snapshot.blocked_reason || "上次拉取失败"
       : "拉取结果保存为当天快照";
+    paintExportStatus();
     section.querySelector('[data-act="fw-preview"]').disabled = busy || !dated;
     section.querySelector('[data-act="fw-slot-preview"]').disabled = busy;
     const exportButton = section.querySelector('[data-act="fw-export"]');
@@ -420,6 +453,8 @@ export async function render(root, ctx) {
     if (draft.day !== status.day) paintSlots(null);
     draft.day = status.day;
     paintStatus(section, status);
+    paintExportStatus();
+    syncControls();
   }
 
   paintStatus(section, status);
@@ -453,9 +488,14 @@ export async function render(root, ctx) {
         const result = await api.post("/api/flywheel/export", { shop, day: draft.day });
         toast(result.message || "已排队导出", "ok");
         draft.preview = null;
-        const end = Date.now() + 12 * 60 * 1000;
+        const startedAt = Date.now();
+        const end = startedAt + 12 * 60 * 1000;
         const taskUrl = `/api/flywheel/categories/${encodeURIComponent(result.rpa_id)}?shop=${encodeURIComponent(shop)}`;
         while (section.isConnected && Date.now() < end) {
+          // 干等 5~10 分钟什么也看不见，所以在按钮下面实时显示等了多久、几张表到了
+          const waited = Math.floor((Date.now() - startedAt) / 1000);
+          paintExportStatus(`导出中…已等 ${Math.floor(waited / 60)} 分 ${waited % 60} 秒`
+            + "（5 张表串行：高价值/优选/重点/超级新品/全量，全量最慢约 1 分钟）");
           const task = await api.get(taskUrl);
           if (task.status === "failed" || task.status === "cancelled") {
             await refresh();
@@ -468,7 +508,10 @@ export async function render(root, ctx) {
           }
           await new Promise((resolve) => setTimeout(resolve, 4000));
         }
-        if (section.isConnected) toast("导出仍在后台进行", "warn");
+        if (section.isConnected) {
+          paintExportStatus("导出仍在后台进行，稍后点「刷新」看结果");
+          toast("导出仍在后台进行", "warn");
+        }
       } else if (action === "fw-categories") {
         // 把当前选的 GMV 截止日/范围带上：拉的是「这个窗口里 GMV 达标的商品」的标签和坑位
         // 省电模式（2026-12-22 被限流之后加的）：跳过四分类筛选，只要 36 个请求

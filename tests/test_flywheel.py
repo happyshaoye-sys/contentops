@@ -814,6 +814,33 @@ class FlywheelTests(unittest.TestCase):
         third = engine.claim_rpa(self.c, shop_id=SHOP, lane="video", exact_images=True)
         self.assertEqual(third["action"], "content_publish")
 
+    def test_export_status_answer_whether_it_worked(self):
+        """2026-12-23：页面和命令行都要能回答「导出成没成」——
+        队列状态 + 回执原话 + 落盘几张表 + 缺哪张 + 当天快照规模。"""
+        info = flywheel.export_status(self.c, SHOP, self.day)
+        self.assertEqual((info["state"], info["file_count"], info["total_files"]), ("", 0, 5))
+        self.assertFalse(info["snapshot"]["exists"])
+        self.assertEqual(set(info["missing"]), {"高价值", "优选", "重点", "超级新品", "全量"})
+        rpa_id = engine.enqueue_flywheel_export(self.c, SHOP, self.day, shop_name="测试店",
+                                                platform_shop_id="183654511")
+        row = dict(self.c.execute("SELECT * FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone())
+        body = ("商品id,商品名称,商品类目,商品素材坑位,素材id\n"
+                "100001,品,女装,0/9,1000011\n").encode()
+        facts = {"exports": [
+            {"prefix": "高价值", "fileName": "高价值.xlsx", "fileUrl": "https://x/a"},
+            {"prefix": "全量", "fileName": "全量.xlsx", "fileUrl": "https://x/b"},
+        ]}
+        engine.finish_flywheel_export(self.c, row, {"state": "ok", "facts": facts},
+                                      download=lambda url: body)
+        info = flywheel.export_status(self.c, SHOP, self.day)
+        self.assertEqual(info["state"], "done")
+        self.assertIn("读到 1 个商品", info["message"])
+        self.assertEqual((info["file_count"], info["total_files"]), (2, 5))
+        self.assertEqual(set(info["missing"]), {"优选", "重点", "超级新品"})
+        self.assertTrue(info["snapshot"]["exists"])
+        self.assertEqual((info["snapshot"]["rows"], info["snapshot"]["tagged"]), (1, 1))
+        self.assertTrue(info["at"])
+
     def test_auto_intake_asks_for_export_not_item_list(self):
         """自动排期没有当天快照时，派的是「导出数据」（download.task.*），不是会被限流的列表接口。"""
         rpa_id = engine.enqueue_flywheel_export(self.c, SHOP, self.day, shop_name="测试店",

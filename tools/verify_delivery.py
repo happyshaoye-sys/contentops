@@ -288,6 +288,11 @@ def main() -> int:
          "发布通道：搜推图文与光合发布串行"),
         ("product-page-extension/background.js", "chrome.debugger.getTargets()",
          "扩展：不关掉别的通道正在驱动的标签页"),
+        # 2026-12-23：「怎么知道导出是否成功」——状态块 + 页面实时等待提示 + 命令行工具
+        ("contentops/flywheel.py", "def export_status", "导出：页面/命令行都能看到成没成"),
+        ("web/js/views/textFlywheel.js", "data-fw-export-status", "导出：按钮下方显示上次导出结果"),
+        ("web/js/views/textFlywheel.js", "导出中…已等", "导出：等待期间显示已等多久"),
+        ("tools/flywheel_export_status.py", "export_status", "导出：命令行查询工具"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

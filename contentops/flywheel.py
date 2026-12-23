@@ -614,6 +614,46 @@ def category_snapshot(shop, day):
             "blocked_minutes": 0, "blocked_reason": "", "last_attempt_at": "", "last_attempt_ok": None}
 
 
+def export_status(connection, shop, day):
+    """最近一次「导出数据」到底成没成：队列状态 + 回执原话 + 落盘几张表 + 当天快照规模。
+
+    2026-12-23 用户问「怎么知道导出是否成功」——原来只有点按钮那一下的 toast，
+    刷新页面就什么都看不到了。这个块让页面随时能显示「上次导出几点、成没成、
+    哪几张表到了、快照现在多少商品」。
+    """
+    row = connection.execute(
+        "SELECT status, result, updated_at FROM rpa_queue WHERE shop_id=?"
+        " AND action='flywheel_export' AND json_extract(payload,'$.day')=?"
+        " ORDER BY created_at DESC LIMIT 1", (shop, day)).fetchone()
+    receipt = {}
+    if row:
+        try:
+            receipt = json.loads(row["result"] or "{}")
+        except (TypeError, ValueError):
+            receipt = {}
+    folder = export_dir(shop, day)
+    files = []
+    if folder.is_dir():
+        for path in sorted(folder.glob("*"), key=lambda item: item.stat().st_mtime, reverse=True):
+            if not path.is_file():
+                continue
+            stat = path.stat()
+            files.append({"name": path.name, "bytes": stat.st_size,
+                          "at": datetime.fromtimestamp(stat.st_mtime, CHINA_TZ).strftime("%H:%M:%S")})
+    prefixes = [prefix for prefix, _ in EXPORT_CONDITIONS]
+    missing = [prefix for prefix in prefixes
+               if not any(item["name"].startswith(prefix + "-") for item in files)]
+    snapshot = category_snapshot(shop, day)
+    return {"state": str(row["status"] or "") if row else "",
+            "message": str(receipt.get("message") or ""),
+            "at": str(row["updated_at"] or "")[:19].replace("T", " ") if row else "",
+            "files": files[:8], "file_count": len(files), "total_files": len(prefixes),
+            "missing": missing,
+            "snapshot": {"exists": bool(snapshot.get("exists")), "rows": snapshot.get("rows", 0),
+                         "tagged": snapshot.get("tagged", 0),
+                         "pulled_at": snapshot.get("pulled_at", "")}}
+
+
 def status(connection, shop):
     day = business_day()
     policy = connection.execute("SELECT auto FROM flywheel_policy WHERE shop_id=?", (shop,)).fetchone()
@@ -629,6 +669,7 @@ def status(connection, shop):
             "gmv": {**window, "products": len(totals),
                     "above_min": sum(1 for value in totals.values() if value > options["min_gmv"])},
             "categories": category_snapshot(shop, day),
+            "export": export_status(connection, shop, day),
             "source": {"error": _source_errors.get((shop, day), "")}}
 
 
