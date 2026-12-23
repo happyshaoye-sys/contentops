@@ -87,11 +87,18 @@ function previewMarkup(preview, selected) {
   const rolling = win.days > 1;
   const period = rolling ? `${win.start} 至 ${win.end}` : win.end;
   const coverage = rolling ? ` · 已有 ${fmt.n(win.covered_days)}/${fmt.n(win.days)} 天 GMV 数据${win.covered_days < win.days ? "，按已入库日期累计" : ""}` : "";
+  // 2026-12-23 运营口径（方案 A）：高价值 ∪ 重点待新增 去重后先排，全量里剩下的排后面
+  const groups = preview.priority_groups || null;
+  const groupLine = groups
+    ? `<p>优先级：<strong>${esc(groups.first.label)} ${fmt.n(groups.first.products)} 个 / ${fmt.n(groups.first.count)} 套</strong>`
+      + ` → ${esc(groups.second.label)} ${fmt.n(groups.second.products)} 个 / ${fmt.n(groups.second.count)} 套</p>`
+    : "";
   return `
     <div class="card">
       <div class="card-head"><div><h3>排期预览</h3>
         <p><strong>${fmt.n(products.length)} 个候选商品 · ${fmt.n(total)} 套</strong></p>
         <p>${esc(period)} ${rolling ? "累计" : "单日"} GMV 超过 ${fmt.money(win.min_gmv)}${coverage}</p>
+        ${groupLine}
         <p>商品池 ${fmt.n(win.pool || win.tagged_products || 0)} 个 · 匹配到 GMV ${fmt.n(win.matched_gmv || 0)} 个 · 查到坑位 ${fmt.n(matched)} 个${missingSlots ? ` · 缺坑位数据 ${fmt.n(missingSlots)} 个` : ""}${full ? ` · 坑位已满 ${fmt.n(full)} 个` : ""}${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
         ${products.length ? "" : `<p class="hint">${esc(skips(preview, eligible, full, missingSlots))}</p>`}
       </div></div>
@@ -103,6 +110,7 @@ function previewMarkup(preview, selected) {
       </div>` : ""}
       ${table([
         { label: "勾选", render: (row) => `<input type="checkbox" data-fw-pick="${esc(row.product_id)}" aria-label="勾选商品 ${esc(row.product_id)}"${selected.has(row.product_id) ? " checked" : ""}>` },
+        { label: "优先级", render: (row) => (row.priority === 1 ? esc("① 高价值/重点") : esc("② 全量")) },
         { label: "商品 ID", key: "product_id" },
         { label: "素材中心标签", render: (row) => esc((row.tags || []).join("、") || "—") },
         { label: rolling ? "近 7 天 GMV" : "单日 GMV", align: "right", render: (row) => fmt.money(row.gmv) },

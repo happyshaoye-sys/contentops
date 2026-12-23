@@ -195,11 +195,20 @@ def read_slots(text: str, *, day=None, shop=None, shop_name=None, platform_shop_
 # 「商品分类 CSV（兜底）」会直接报「缺少列：搜推高价值」。这里补一个转换。
 _EXPORT_PRODUCT = ("商品id", "商品ID", "商品 id", "商品编号", "itemId")
 _EXPORT_SLOTS = ("商品素材坑位", "素材坑位", "坑位")
+# 2026-12-23（运营实际导出的文件名）：
+#   高价值-搜推素材数据经营数据_20261223_….xlsx  → 搜推高价值
+#   优选-…    → 店铺优选
+#   重点-…    → 重点待新增精选素材
+#   全量-…    → 不打标签（condition={} 导的全店，只提供全店商品 + 坑位）
+# 老导出（12-21 之前）文件名没有分类前缀，按「搜推高价值」处理（当初就是从高价值页导的）。
 _EXPORT_TAG_PREFIX = (
     ("重点待新增", "重点待新增精选素材"),
+    ("重点", "重点待新增精选素材"),
     ("高价值", "搜推高价值"),
     ("店铺优选", "店铺优选"),
+    ("优选", "店铺优选"),
     ("超级新品", "超级新品"),
+    ("全量", ""),
 )
 CATEGORY_HEADER = "商品ID," + ",".join(MATERIAL_CATEGORIES) + ",空余坑位"
 
@@ -210,6 +219,50 @@ def _export_tag(file_name):
         if prefix in name:
             return tag
     return ""
+
+
+def has_export_prefix(file_name):
+    """文件名带没带分类前缀（高价值/优选/重点/全量…）。"""
+    name = str(file_name or "")
+    return any(prefix in name for prefix, _tag in _EXPORT_TAG_PREFIX)
+
+
+def merge_material_exports(items):
+    """把同一天的四张导出表合并成一份分类快照（2026-12-23 运营的口径）。
+
+    高价值 290 ⊃ 重点 74；优选 47；全量 5000。合并规则：
+      · 标签按文件名前缀打（全量那张不打）；
+      · 同一个商品在几张表里出现 → 标签取并集；
+      · 坑位必须一致（不一致就先别排，报出来核对）；
+      · 商品以并集为准（全量那张把全店都带进来）。
+    """
+    merged = {}
+    for text, name in items:
+        tag = _export_tag(name)
+        converted = convert_material_export(text, file_name=name)
+        for line in converted.splitlines()[1:]:
+            cells = line.split(",")
+            if len(cells) < 6 or not cells[0].strip():
+                continue
+            product_id = cells[0].strip()
+            free = int(cells[5] or 0)
+            entry = merged.get(product_id)
+            if entry is None:
+                merged[product_id] = {"tags": {tag} if tag else set(), "free": free}
+                continue
+            if tag:
+                entry["tags"].add(tag)
+            if entry["free"] != free:
+                raise ValueError(
+                    f"商品 {product_id} 的坑位在不同导出表里对不上（{entry['free']} / {free}）："
+                    "先把几张表按同一个时间点重新导出再排")
+    if not merged:
+        raise ValueError("导出表里没读到商品")
+    lines = [CATEGORY_HEADER]
+    for product_id, entry in merged.items():
+        flags = ["1" if tag in entry["tags"] else "0" for tag in MATERIAL_CATEGORIES]
+        lines.append(",".join([product_id, *flags, str(entry["free"])]))
+    return "\n".join(lines) + "\n"
 
 
 def _looks_like_export(text):

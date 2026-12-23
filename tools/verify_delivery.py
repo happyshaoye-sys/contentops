@@ -235,6 +235,13 @@ def main() -> int:
         ("contentops/scene_planner.py", "def has_motif", "图案款判定（提花/绣/印花/卡通/撞色）"),
         ("contentops/scene_planner.py", "def sanitize_backview", "图案款：老场景的过肩/镜面机位换成正面"),
         ("contentops/buyershow.py", "ONLY_FRONT_PLAIN_ZH", "图案款：尾部写明背面是素面、别重复正面图案"),
+        # 场景池扩容（2026-12-23 运营：韩系简约、只增不改）：地点 54→88、锚点、家族去重、质感词 6→18
+        ("contentops/scene_planner.py", "LOCATION_ANCHORS", "场景：88 个地点各带视觉锚点"),
+        ("contentops/scene_planner.py", "LOCATION_FAMILIES", "场景：视觉家族（同款不落同一家族）"),
+        ("contentops/scene_planner.py", "GENERIC_LIGHTS", "场景：通用棚光降权（排到池子末尾）"),
+        ("contentops/buyershow.py", "iPhone 11 人像模式", "质感词：iPhone XR/XS Max/11 韩系手感"),
+        ("tests/test_scene_expansion.py", "test_one_product_never_reuses_the_same_visual_family",
+         "单测：同款 4 篇不撞同一视觉家族"),
         ("contentops/engine.py", "def _sync_sycm_gmv", "生意参谋 GMV 改在调度循环里同步（不卡页面）"),
         ("contentops/db.py", "PRAGMA journal_mode", "数据库连接不再每次抢写锁"),
         # 整表翻页 807 页被千牛打断（2026-12-21）：拉素材分类改成只查 GMV 达标商品（10 个/请求）

@@ -191,6 +191,23 @@ def pool_of(category_text, labels):
     return {pid: tags for pid, tags in rows.items() if set(tags) & set(wanted)}
 
 
+# 2026-12-23（运营口径，方案 A）：先排「搜推高价值 ∪ 重点待新增精选素材」（去重），
+# 再排「全量」里剩下的；两组放同一份计划里，只是一组的商品排在前面、套数先占位。
+PRIORITY_TAGS = ("搜推高价值", "重点待新增精选素材")
+
+
+def priority_of(tags):
+    """1 = 优先组（高价值 / 重点待新增），2 = 全量里的其他商品（没有标签信息时按 2 算）。"""
+    return 1 if set(tags or []) & set(PRIORITY_TAGS) else 2
+
+
+def _decimal_of(value):
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return Decimal("0")
+
+
 def _candidate_totals(connection, shop, day, document, categories, gmv_day, gmv_days):
     if categories is None:
         options = gmv_options(connection)
@@ -254,11 +271,24 @@ def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_da
                              "reserved": reserved, "count": count})
             if categories is not None:
                 products[-1]["tags"] = categories[product_id]
+    # 2026-12-23 运营口径（方案 A）：高价值 ∪ 重点待新增 去重后**先排**，全量里剩下的排后面；
+    # 两组都在同一份计划里，只是一组的套数先占位、排在前面。
+    for row in products:
+        row["priority"] = priority_of(row.get("tags"))
+    products.sort(key=lambda row: (row["priority"], -_decimal_of(row["gmv"]), row["product_id"]))
     selected = products[:buyershow.MAX_PRODUCTS]
     plan = {"day": day, "products": selected, "total": sum(row["count"] for row in selected),
             "matched": len(eligible) - missing, "missing_slots": missing,
             # 2026-12-22：候选 0 的时候，运营要能一眼看出是「没 GMV 达标」「没坑位数据」还是「坑位都满了」
             "eligible": len(eligible), "full_slots": full,
+            "priority_groups": {
+                "first": {"label": "高价值 + 重点待新增（去重）",
+                          "products": sum(1 for row in selected if row["priority"] == 1),
+                          "count": sum(row["count"] for row in selected if row["priority"] == 1)},
+                "second": {"label": "全量（其余商品）",
+                           "products": sum(1 for row in selected if row["priority"] == 2),
+                           "count": sum(row["count"] for row in selected if row["priority"] == 2)},
+            },
             "deferred_products": len(products) - len(selected), "window": window}
     if categories is not None:
         plan["supports_selection"] = True
@@ -355,14 +385,20 @@ def _failure_cooldown_minutes(shop, day):
 
 # 素材中心「导出数据」文件的文件名特征（本地兜底用，不联网）
 LOCAL_EXPORT_GLOBS = ("*搜推素材数据经营数据*", "*高价值*.csv", "*店铺优选*.csv", "*超级新品*.csv",
-                      "*重点待新增*.csv")
+                      "*重点待新增*.csv", "*优选*.csv", "*重点*.csv", "*全量*.csv",
+                      "*高价值*.xlsx", "*优选*.xlsx", "*重点*.xlsx", "*全量*.xlsx")
+# 运营每天把四张导出表放这里（2026-12-23 确认的实际目录：E:\09-集团店\04-运营\09-搜索坑位\<MMDD>\）
+LOCAL_EXPORT_FOLDERS = (r"E:\09-集团店\04-运营\09-搜索坑位",)
+# 文件名里的导出日期（…_20261223_….xlsx）
+_EXPORT_DATE = re.compile(r"_(20[0-9]{6})(?:_|$)")
 
 
 def local_export_files(folders=None, *, defaults=True):
-    """本地的素材中心导出表，按修改时间从新到旧（默认 Downloads + data/flywheel/inbox）。"""
+    """本地的素材中心导出表，按修改时间从新到旧（默认 Downloads + inbox + 运营的搜索坑位目录）。"""
     roots = [Path(folder) for folder in (folders or [])]
     if defaults:
-        roots = [Path(Path.home() / "Downloads"), db.DATA / "flywheel" / "inbox", *roots]
+        roots = [Path(Path.home() / "Downloads"), db.DATA / "flywheel" / "inbox",
+                 *[Path(folder) for folder in LOCAL_EXPORT_FOLDERS], *roots]
     seen = {}
     for root in roots:
         try:
@@ -380,36 +416,68 @@ def local_export_files(folders=None, *, defaults=True):
     return [path for path, _ in sorted(seen.items(), key=lambda item: -item[1])]
 
 
+def _export_batch(files):
+    """同一次导出的几张表 = 同一个日期串（没有日期串就同一个目录）。"""
+    if not files:
+        return []
+    match = _EXPORT_DATE.search(files[0].stem)
+    if match:
+        key = match.group(1)
+        return [path for path in files if (_EXPORT_DATE.search(path.stem) or [None, ""])[1] == key]
+    return [path for path in files if path.parent == files[0].parent]
+
+
+def _export_named(path):
+    """把不带分类前缀的老导出当成「高价值」。"""
+    if flywheel_inputs.has_export_prefix(path.name):
+        return path.name
+    return "高价值-" + path.name
+
+
 def adopt_local_export(shop, day, *, folders=None, write=True, defaults=True):
     """用本地的素材中心导出表生成当天的分类快照（**不联网**）。
 
-    2026-12-22：素材中心被限流（「亲，访问太频繁」）时，拉分类这条路走不通；
-    而运营手上本来就有「导出数据」的表。这里按最新的那份自动转成快照，
-    省得再手工上传（文件名没带分类前缀时按「搜推高价值」处理，当初就是从高价值页导的）。
+    2026-12-23：运营每天在素材中心一个一个点标签导出四张表
+    （高价值 / 优选 / 重点 / 全量，文件名前缀区分），放同一目录；
+    这里把**同一天的那一批**合并成一份快照：标签按文件名前缀打，
+    全量那张提供全店商品和坑位，同一个商品坑位必须一致。
     """
-    for path in local_export_files(folders, defaults=defaults):
+    files = local_export_files(folders, defaults=defaults)
+    if not files:
+        return {}
+    chosen = {}
+    for path in _export_batch(files):
+        name = _export_named(path)
+        tag = flywheel_inputs._export_tag(name)
+        if tag in chosen:            # 同一标签只取最新的一份（老导出会重复下两份）
+            continue
+        chosen[tag] = (path, name)
+    items = []
+    sources = []
+    for tag, (path, name) in chosen.items():
         try:
-            raw = path.read_bytes()
-        except OSError:
+            text = flywheel_inputs.categories_text_from_bytes(path.read_bytes(), path.name)
+        except (OSError, ValueError):
             continue
-        name = path.name
-        if not any(word in name for word in ("高价值", "店铺优选", "超级新品", "重点待新增")):
-            name = "高价值-" + name
-        try:
-            text = flywheel_inputs.categories_text_from_bytes(raw, path.name)
-            converted = flywheel_inputs.coerce_categories_text(text, file_name=name)
-            rows = len(flywheel_inputs.read_categories(converted, include_all=True))
-            slots = len(flywheel_inputs.read_slots(converted, allow_same_slots=True))
-        except (ValueError, OSError):
-            continue
-        if not rows:
-            continue
-        if write:
-            target = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(converted, encoding="utf-8")
-        return {"source": str(path), "rows": rows, "slots": slots, "text": converted}
-    return {}
+        items.append((text, name))
+        sources.append(path.name)
+    if not items:
+        return {}
+    try:
+        merged = (flywheel_inputs.merge_material_exports(items) if len(items) > 1
+                  else flywheel_inputs.convert_material_export(items[0][0], file_name=items[0][1]))
+    except ValueError:
+        return {}
+    rows = len(flywheel_inputs.read_categories(merged, include_all=True))
+    slots = len(flywheel_inputs.read_slots(merged, allow_same_slots=True))
+    if not rows:
+        return {}
+    if write:
+        target = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(merged, encoding="utf-8")
+    return {"source": ", ".join(sources), "sources": sources, "rows": rows, "slots": slots,
+            "text": merged}
 
 
 def category_snapshot(shop, day):

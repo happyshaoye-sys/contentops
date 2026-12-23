@@ -536,6 +536,66 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual(flywheel.adopt_local_export(SHOP, self.day, folders=[self.root / "none"],
                                                      defaults=False), {})
 
+    def test_four_exports_merge_with_tags_and_slots(self):
+        """2026-12-23 运营口径：高价值/优选/重点/全量 四张导出表合并成一份快照。
+        标签按文件名前缀打（全量不打），同一商品坑位必须一致。"""
+        def export(rows):
+            head = "商品id,商品名称,商品类目,商品素材坑位,素材id\n"
+            return head + "".join(f"{pid},品{pid},女装,{slot},{pid}1\n" for pid, slot in rows)
+
+        items = [
+            (export([("100001", "1/9"), ("100002", "0/9")]),
+             "高价值-搜推素材数据经营数据_20261223_a.xlsx"),
+            (export([("100002", "0/9"), ("100003", "9/9")]),
+             "重点-搜推素材数据经营数据_20261223_b.xlsx"),
+            (export([("100001", "1/9")]),
+             "优选-搜推素材数据经营数据_20261223_c.xlsx"),
+            (export([("100001", "1/9"), ("100002", "0/9"), ("100003", "9/9"), ("100004", "3/3")]),
+             "全量-搜推素材数据经营数据_20261223_d.xlsx"),
+        ]
+        merged = flywheel_inputs.merge_material_exports(items)
+        self.assertEqual(flywheel_inputs.read_categories(merged, include_all=True), {
+            "100001": ["搜推高价值", "店铺优选"],
+            "100002": ["搜推高价值", "重点待新增精选素材"],
+            "100003": ["重点待新增精选素材"],
+            "100004": [],                      # 全量独有的商品：没标签
+        })
+        self.assertEqual(flywheel_inputs.read_slots(merged, allow_same_slots=True),
+                         {"100001": 8, "100002": 9, "100003": 0, "100004": 0})
+        # 文件名前缀映射（运营实际用的是「优选」「重点」「全量」）
+        self.assertEqual(flywheel_inputs._export_tag("优选-搜推素材数据经营数据_20261223_x.xlsx"),
+                         "店铺优选")
+        self.assertEqual(flywheel_inputs._export_tag("重点-搜推素材数据经营数据_20261223_x.xlsx"),
+                         "重点待新增精选素材")
+        self.assertEqual(flywheel_inputs._export_tag("全量-搜推素材数据经营数据_20261223_x.xlsx"), "")
+        # 同一商品坑位对不上 → 直接报错，不排
+        bad = [
+            (export([("100001", "1/9")]), "高价值-搜推素材数据经营数据_20261223_a.xlsx"),
+            (export([("100001", "9/9")]), "全量-搜推素材数据经营数据_20261223_d.xlsx"),
+        ]
+        with self.assertRaises(ValueError) as caught:
+            flywheel_inputs.merge_material_exports(bad)
+        self.assertIn("坑位在不同导出表里对不上", str(caught.exception))
+
+    def test_plan_puts_the_priority_group_first(self):
+        """方案 A：高价值 ∪ 重点待新增 去重后先排，全量（其余商品）排后面，两组在同一份计划里。"""
+        categories = {
+            "100001": ["店铺优选"],                          # 非优先
+            "100002": ["搜推高价值", "重点待新增精选素材"],   # 优先组（两标签去重成一个商品）
+            "100003": [],                                  # 全量独有
+            "100004": ["搜推高价值"],                       # 优先组
+        }
+        slots = {"100001": 2, "100002": 3, "100003": 4, "100004": 5}
+        document = self.gmv([("100001", 900, self.day), ("100002", 800, self.day),
+                             ("100003", 700, self.day), ("100004", 600, self.day)], days=1)
+        plan = flywheel.make_plan(self.c, SHOP, self.day, document, slots, categories=categories,
+                                  gmv_day=self.day, gmv_days=1)
+        order = [(row["product_id"], row["priority"]) for row in plan["products"]]
+        self.assertEqual(order, [("100002", 1), ("100004", 1), ("100001", 2), ("100003", 2)])
+        groups = plan["priority_groups"]
+        self.assertEqual((groups["first"]["products"], groups["first"]["count"]), (2, 8))
+        self.assertEqual((groups["second"]["products"], groups["second"]["count"]), (2, 6))
+
     def test_material_export_csv_is_converted_into_a_snapshot(self):
         """2026-12-22：素材中心「导出数据」拿到的「高价值-搜推素材数据经营数据_….csv」不是中台格式，
         手工传到「商品分类 CSV（兜底）」原来直接报「缺少列：搜推高价值」。

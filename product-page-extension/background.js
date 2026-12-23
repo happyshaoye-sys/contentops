@@ -12903,6 +12903,16 @@ function flywheelCateCapturePage(label, waitMs, readyMs) {
         note({via: /mtop|h5api|material/i.test(text) ? "xhr" : "xhr-all",
           method: (this.__fwCate || {}).method || "", url: clip(url, 1200),
           body: clip(body, 400)});
+        // 2026-12-23：导出走 download.task.create / download.task.status 两个 mtop 接口，
+        // 光有请求参数不够——要拿 status 的**响应**才知道下载链接在哪个字段。
+        if (/download\.task/i.test(url)) {
+          this.addEventListener("load", () => {
+            try {
+              note({via: "xhr-resp", api: /download\.task\.[a-z]+/i.exec(url)?.[0] || "",
+                url: clip(url, 200), body: clip(this.responseText, 1500)});
+            } catch (error) { /* ignore */ }
+          });
+        }
       } catch (error) { /* ignore */ }
       return sendOriginal.call(this, body);
     };

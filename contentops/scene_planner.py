@@ -217,7 +217,280 @@ LOCATIONS_MODEL = (
     ("斑马线旁等红灯", "beside a crosswalk waiting for the light"),
     ("朋友家的客厅", "in a friend's living room"),
     ("酒店房间落地窗前", "by the floor-to-ceiling window of a hotel room"),
+    # 2026-12-23 扩容（运营：韩系简约风，只增不改，老 54 个全部保留）：
+    # 实测最近 3 个批次 718 个场景里 54 个地点平均每个被用 3.7 次、同款 4 篇里 60% 撞同一个
+    # 「视觉家族」（家居/店铺/楼内/街道/公共室内/交通）→ 池子不够，按韩系简约加 34 个，
+    # 每个配 2 组「视觉锚点」（见 LOCATION_ANCHORS），把模型眼里的背景真正拉开。
+    ("阳台落地窗前的藤椅", "beside a rattan chair by the balcony floor-to-ceiling window"),
+    ("白墙客厅角落的落地灯旁", "beside a floor lamp in the corner of a white-walled living room"),
+    ("卧室里的落地镜前", "in front of a full-length mirror in the bedroom"),
+    ("木质楼梯上", "on a wooden staircase"),
+    ("储物间门口", "at the doorway of a storage room"),
+    ("天台栏杆边", "by the railing on a rooftop"),
+    ("厨房水槽前", "at the kitchen sink"),
+    ("窗台上摆着绿植", "by a windowsill full of plants"),
+    ("书房地毯上", "on the rug in a study"),
+    ("洗衣房白色洗衣机旁", "beside the white washing machine in the laundry room"),
+    ("床头柜旁开着台灯", "beside a bedside table with the lamp on"),
+    ("玄关鞋凳上", "on the shoe bench in the entryway"),
+    ("自习室窗边桌", "at a window seat in a study room"),
+    ("图书馆两排书架间的窄过道", "in the narrow aisle between two rows of library shelves"),
+    ("教学楼楼梯转角", "at the corner of a teaching-building stairwell"),
+    ("操场看台上", "on the bleachers of the campus field"),
+    ("校园林荫路", "on a tree-lined campus path"),
+    ("教室后排靠窗", "by the window in the back row of a classroom"),
+    ("安静巷子里的砖墙", "by a brick wall in a quiet alley"),
+    ("老居民楼防盗门前", "in front of a security door of an old apartment building"),
+    ("地铁出入口玻璃雨棚下", "under the glass canopy of a subway entrance"),
+    ("江边步道的台阶上", "on the steps along a riverside walkway"),
+    ("公园木栈道上", "on a wooden boardwalk in the park"),
+    ("公交站候车亭里", "inside a bus shelter"),
+    ("阴天的天桥桥面上", "on a footbridge under an overcast sky"),
+    ("老街区转角的邮筒旁", "beside a mailbox on an old street corner"),
+    ("小巷尽头的水泥台阶", "on the concrete steps at the end of a narrow alley"),
+    ("屋顶停车区边的栏杆", "by the railing of a rooftop parking area"),
+    ("美术馆的白墙走廊", "in a white-walled corridor of an art museum"),
+    ("书店的窄通道", "in a narrow aisle of a bookstore"),
+    ("咖啡店靠窗木桌", "at a wooden window table in a cafe"),
+    ("咖啡店磨砂玻璃门前", "in front of the frosted glass door of a cafe"),
+    ("地铁车厢靠窗", "by the window in a subway car"),
+    ("电梯厅走廊", "in an elevator lobby corridor"),
 )
+# ---------------------------------------------------------------- 视觉锚点（2026-12-23）
+# 运营：54 个地点名字在模型眼里是同一个背景 —— 因为场景句只有「类别词」，没有具体物件。
+# 这里给每个地点配 2 组锚点（中英），排场景时按 index 轮换一组、写进场景句：
+#   中文：{光线}，{地点}，{锚点}，一位…
+#   英文：{location} {with …} under {light}, …
+# 老 54 个也一起补（运营：锚点既给新地点带也改老的）。
+LOCATION_ANCHORS = {
+    "公寓阳台": (("细金属栏杆和远处的楼群", "a thin metal railing and distant apartment blocks"),
+             ("角落里的折叠晾衣架", "a folding drying rack in the corner")),
+    "阳台落地窗前的藤椅": (("藤编椅面和落地玻璃的反光", "a rattan chair and the reflection on the glass door"),
+                   ("窗边垂下的米色窗帘", "a beige curtain hanging by the glass")),
+    "白墙客厅角落的落地灯旁": (("白墙和一盏落地灯的光斑", "a blank white wall and a warm pool from the floor lamp"),
+                     ("浅木地板上的走线", "the grain of pale wooden floorboards")),
+    "卧室里的落地镜前": (("落地镜和米色地毯", "a full-length mirror and a beige rug"),
+                ("半掩的卧室门", "a half-open bedroom door")),
+    "木质楼梯上": (("木扶手和楼梯转角", "a wooden handrail and the stair turn"),
+              ("墙上的旧画框", "an old picture frame on the wall")),
+    "储物间门口": (("半开的木门和门内昏黄的灯", "a half-open wooden door with dim light inside"),
+              ("墙边的收纳纸箱", "storage boxes stacked by the wall")),
+    "天台栏杆边": (("细金属栏杆和远处天空", "a thin metal railing and open sky"),
+              ("楼顶水箱和水泥地面", "a rooftop water tank and concrete floor")),
+    "厨房水槽前": (("不锈钢水槽和白砖墙", "a stainless sink and white tiled wall"),
+              ("木砧板和抹布", "a wooden cutting board and a cloth")),
+    "窗台上摆着绿植": (("一排小盆绿植和磨砂玻璃", "a row of small potted plants and frosted glass"),
+                ("窗台石面上的水痕", "water marks on the stone sill")),
+    "书房地毯上": (("素色地毯和矮书架", "a plain rug and a low bookshelf"),
+              ("门口露出的一点灯光", "a sliver of light from the doorway")),
+    "洗衣房白色洗衣机旁": (("白色滚筒洗衣机", "a white front-loading washing machine"),
+                  ("编织洗衣篮和瓷砖墙", "a woven laundry basket and tiled wall")),
+    "床头柜旁开着台灯": (("开着的台灯和亚麻床品", "a lit table lamp and linen bedding"),
+                ("白墙上的柔和光影", "soft shadows on the white wall")),
+    "玄关鞋凳上": (("木鞋凳和墙上的挂衣钩", "a wooden shoe bench and hooks on the wall"),
+              ("素色地垫和全身镜边缘", "a plain mat and the edge of a full-length mirror")),
+    "自习室窗边桌": (("素木桌和摊开的笔记本", "a plain wooden desk and an open notebook"),
+              ("百叶窗投下的条状光", "striped light through the blinds")),
+    "图书馆两排书架间的窄过道": (("两侧高高的书架和过道尽头的窗", "tall shelves on both sides and a window at the aisle end"),
+                      ("书脊的彩色书脊", "rows of colourful book spines")),
+    "教学楼楼梯转角": (("水泥台阶和铁扶手", "concrete steps and an iron handrail"),
+                 ("窗外透进来的光", "light coming through the window")),
+    "操场看台上": (("水泥看台和栏杆", "concrete bleachers and a railing"),
+              ("跑道和远处的教学楼", "the running track and a distant teaching building")),
+    "校园林荫路": (("树影和路面", "tree shadows across the path"),
+              ("路边的长椅和落叶", "a bench and fallen leaves by the path")),
+    "教室后排靠窗": (("课桌椅和黑板一角", "desks and a corner of the blackboard"),
+              ("窗外的树和走廊声", "trees outside the window")),
+    "安静巷子里的砖墙": (("灰砖墙和卷帘门", "a grey brick wall and a roll-up shutter"),
+                 ("墙边的空调外机和电线", "an outdoor AC unit and cables along the wall")),
+    "老居民楼防盗门前": (("蓝色防盗门和门铃", "a blue security door and a doorbell"),
+                 ("门口的台阶和地垫", "steps and a mat at the door")),
+    "地铁出入口玻璃雨棚下": (("玻璃雨棚和扶手电梯", "a glass canopy and an escalator"),
+                   ("地砖上的反光", "reflections on the floor tiles")),
+    "江边步道的台阶上": (("江面反光和对岸轮廓", "light on the river and the far bank"),
+                 ("石阶和铁栏杆", "stone steps and an iron railing")),
+    "公园木栈道上": (("木栈道的板缝和两侧草", "the planks of a boardwalk and grass on both sides"),
+              ("远处的树和长椅", "trees and a bench in the distance")),
+    "公交站候车亭里": (("玻璃候车亭和站牌", "a glass shelter and the stop sign"),
+              ("长条金属座椅", "a long metal bench")),
+    "阴天的天桥桥面上": (("桥面栏杆和灰白天空", "bridge railings under a pale grey sky"),
+                 ("脚下的车流", "traffic below the bridge")),
+    "老街区转角的邮筒旁": (("绿色邮筒和砖墙转角", "a green mailbox and a brick corner"),
+                  ("路面的旧标线", "worn markings on the road")),
+    "小巷尽头的水泥台阶": (("水泥台阶和墙上的水管", "concrete steps and pipes on the wall"),
+                  ("巷子尽头的亮处", "the bright end of the alley")),
+    "屋顶停车区边的栏杆": (("停车位标线和栏杆", "parking bay lines and a railing"),
+                  ("远处的屋顶和天空", "rooftops and sky beyond")),
+    "美术馆的白墙走廊": (("白墙和大理石地面", "white walls and a marble floor"),
+                ("墙边一件装置作品", "an installation piece by the wall")),
+    "书店的窄通道": (("两侧书架和悬挂的灯带", "shelves on both sides and a strip light overhead"),
+              ("过道尽头的窗", "a window at the end of the aisle")),
+    "咖啡店靠窗木桌": (("原木桌面和窗外的行人", "a wooden table and passers-by outside the window"),
+              ("玻璃杯和一张纸巾", "a glass and a napkin")),
+    "咖啡店磨砂玻璃门前": (("磨砂玻璃和门下的一点缝隙", "frosted glass and a thin gap under the door"),
+                 ("门口的绿植和地垫", "a plant and a mat at the entrance")),
+    "地铁车厢靠窗": (("车窗外的隧道灯和座椅一角", "tunnel lights outside the window and the edge of a seat"),
+              ("车厢扶手和地板的接缝", "a grab rail and the seam of the carriage floor")),
+    "电梯厅走廊": (("电梯门和楼层显示", "elevator doors and the floor indicator"),
+              ("走廊的地砖和壁灯", "floor tiles and a wall lamp in the corridor")),
+    "老居民楼楼道口": (("水泥台阶和铁门", "concrete steps and an iron gate"),
+                ("墙上的小广告和门牌", "small notices and a doorplate on the wall")),
+    "城市天桥护栏边": (("护栏和一排路灯", "the railing and a row of streetlights"),
+                ("下方的车流和路牌", "traffic and road signs below")),
+    "写字楼一层大堂": (("前台和玻璃幕墙", "a reception desk and a glass wall"),
+                ("大理石地面和装饰绿植", "marble floors and a potted plant")),
+    "社区花园石板路": (("石板路和低矮灌木", "a stone path lined with low shrubs"),
+                ("铸铁长椅和路灯", "a cast-iron bench and a street lamp")),
+    "沿街橱窗前": (("玻璃橱窗和倒影", "a shop window and its reflection"),
+              ("橱窗里的陈列和门框", "a display inside and the door frame")),
+    "艺术展白色展厅": (("白墙和射灯的光斑", "white walls and spots from ceiling lights"),
+                ("画框和展厅地面", "a frame and the gallery floor")),
+    "露台绿植旁": (("几盆绿植和木地板", "a few potted plants and wooden decking"),
+              ("栏杆和远处的楼宇", "a railing and distant buildings")),
+    "菜市场门口": (("摊棚和塑料筐", "stall awnings and plastic crates"),
+              ("门口的台阶和手写价签", "steps and handwritten price signs")),
+    "地铁车厢里": (("车厢扶手和座椅", "grab rails and seats"),
+              ("车窗和灯带", "windows and ceiling light strips")),
+    "江边步道栏杆旁": (("栏杆和水面", "a railing and the water"),
+                ("步道地砖和远处桥体", "paving and a bridge in the distance")),
+    "面包店靠窗位": (("窗边木桌和玻璃柜", "a window table and a glass display case"),
+              ("纸袋和面包架", "a paper bag and a bread rack")),
+    "小区快递柜旁": (("快递柜的格口和屏幕", "the locker slots and their screen"),
+              ("旁边的绿化和地砖", "greenery and paving next to it")),
+    "咖啡店靠墙长桌": (("长木桌和墙上的挂画", "a long wooden table and a print on the wall"),
+                ("桌上的杯子和小盆栽", "a cup and a small plant on the table")),
+    "小区广场石凳旁": (("石凳和树荫", "a stone bench and tree shade"),
+                ("广场地砖和晾晒的被褥", "plaza paving and bedding hung out to dry")),
+    "居民街区": (("老居民楼和晾衣杆", "old apartment blocks and drying poles"),
+             ("路边停着的电动车", "scooters parked at the roadside")),
+    "地铁站出入口旁": (("出入口的玻璃顶和台阶", "the glass roof and steps of the entrance"),
+                ("站牌和下行的人流", "the station sign and people walking down")),
+    "卧室窗边": (("半开的窗和纱帘", "a half-open window and a sheer curtain"),
+             ("窗台和床角", "the sill and the corner of the bed")),
+    "街边咖啡店门口": (("门口的玻璃窗和招牌", "the glass front and signboard of the cafe"),
+                ("人行道和一两把户外椅", "pavement and a chair or two outside")),
+    "图书馆书架前": (("整排书架和书脊", "a whole row of shelves and book spines"),
+              ("过道和窗边的光", "the aisle and light from a window")),
+    "公园长椅旁": (("木条长椅和草地", "a slatted wooden bench and the lawn"),
+              ("行道树和远处的人", "street trees and distant passers-by")),
+    "电梯间里": (("拉丝不锈钢壁和楼层按钮面板", "brushed steel walls and the floor-button panel"),
+             ("顶部格栅灯和扶手", "a gridded ceiling light and the handrail")),
+    "便利店门口": (("自动门和门口灯箱", "sliding doors and a lit box sign"),
+              ("门口的货架和地垫", "a shelf and a mat by the entrance")),
+    "校园长廊": (("长廊立柱和公告栏", "corridor columns and a notice board"),
+             ("地面砖缝和窗外树影", "the paving joints and tree shadows outside")),
+    "家里玄关换鞋处": (("鞋柜和换鞋凳", "a shoe cabinet and a bench"),
+                ("挂衣钩和全身镜边缘", "coat hooks and the edge of a mirror")),
+    "衣柜前的镜子": (("衣柜门和镜面倒影", "wardrobe doors and a reflection in the mirror"),
+               ("地上的一双拖鞋", "a pair of slippers on the floor")),
+    "卫生间镜子前": (("镜柜和台面", "a mirror cabinet and the counter"),
+               ("瓷砖墙和毛巾", "tiled walls and a towel")),
+    "卧室床边地毯上": (("床沿和毛毯", "the edge of the bed and a blanket"),
+                ("地板和落在地上的日光", "floorboards and daylight on them")),
+    "客厅沙发上": (("沙发靠垫和针织毯", "sofa cushions and a knit throw"),
+              ("茶几和落地灯", "a coffee table and a floor lamp")),
+    "飘窗上坐着": (("飘窗垫和窗框", "a bay-window cushion and the frame"),
+              ("窗外的树影", "tree shadows outside")),
+    "厨房操作台旁": (("台面和调味瓶", "the countertop and a few spice bottles"),
+               ("吊柜和灯光", "wall cabinets and their light")),
+    "阳台上晾衣杆下": (("晾衣杆和衣架", "a drying pole and hangers"),
+                ("栏杆和外面的楼群", "a railing and neighbouring blocks")),
+    "楼道台阶上": (("水泥台阶和铁扶手", "concrete steps and an iron handrail"),
+              ("墙上的信箱和声控灯", "letterboxes and a sensor light on the wall")),
+    "小区楼下花坛边": (("花坛石沿和低矮灌木", "the stone edge of a planter and low shrubs"),
+                ("地面砖缝和楼体一角", "paving joints and the corner of a building")),
+    "停车场出口旁": (("出口坡道和道闸", "an exit ramp and a barrier gate"),
+              ("墙上的指示牌和地坪漆", "a wall sign and painted floor lines")),
+    "公交车后排": (("后排座椅和车窗", "back-row seats and the windows"),
+              ("扶手杆和车厢地板", "grab poles and the carriage floor")),
+    "出租车后排": (("后排座椅和车窗", "rear seats and the side window"),
+              ("车门内板和一点街景", "the door panel and a glimpse of the street")),
+    "网约车副驾": (("副驾座椅和安全带", "the passenger seat and its seatbelt"),
+              ("前挡风玻璃外的街景", "the street through the windscreen")),
+    "楼道拐角处": (("墙角和水磨石地面", "a wall corner and terrazzo floor"),
+              ("扶手和窗台", "a handrail and a windowsill")),
+    "小区门口石阶上": (("石阶和门禁柱", "stone steps and an access gate post"),
+                 ("旁边的绿化和门牌", "greenery and a gate sign")),
+    "书店靠墙书架边": (("靠墙书架和梯子", "a wall bookshelf and a step ladder"),
+                ("过道和地板", "the aisle and the floor")),
+    "奶茶店店内座位": (("小圆桌和桌上的杯子", "a small round table and a cup on it"),
+                ("墙上的菜单和吊灯", "a menu board and a pendant lamp")),
+    "快餐店靠窗座位": (("窗边卡座和托盘", "a window booth and a tray"),
+                ("窗外的街景", "the street outside")),
+    "公司工位旁": (("办公桌和显示器", "a desk and a monitor"),
+              ("隔断和绿植", "a divider and a plant")),
+    "办公室茶水间": (("茶水台和咖啡机", "a pantry counter and a coffee machine"),
+               ("杯子架和高脚凳", "a mug rack and a stool")),
+    "快递驿站门口": (("卷帘门和货架", "a roll-up door and shelves"),
+              ("门口的取件台", "a pickup counter by the entrance")),
+    "超市冷柜前": (("冷柜玻璃和冷柜灯", "the glass and lights of the freezer aisle"),
+              ("旁边的货架和价签", "a shelf and price tags beside it")),
+    "健身房更衣区": (("更衣柜和长凳", "lockers and a bench"),
+              ("瓷砖墙和镜面", "tiled walls and a mirror")),
+    "小区门口快递柜旁": (("快递柜和门禁", "parcel lockers and the gate"),
+                ("门口的地砖和绿化", "paving and greenery at the gate")),
+    "学校图书馆自习区": (("自习长桌和台灯", "a study table and desk lamps"),
+                ("两侧书架和窗户", "shelves on both sides and windows")),
+    "地铁站台候车线后": (("候车线和屏蔽门", "the waiting line and platform screen doors"),
+                 ("站台柱子和灯带", "platform columns and light strips")),
+    "斑马线旁等红灯": (("斑马线和信号灯", "zebra crossing and the traffic light"),
+                 ("路边护栏和梧桐树", "a roadside railing and plane trees")),
+    "朋友家的客厅": (("布艺沙发和落地灯", "a fabric sofa and a floor lamp"),
+              ("地毯和电视柜", "a rug and a TV cabinet")),
+    "酒店房间落地窗前": (("落地窗和纱帘", "floor-to-ceiling windows and a sheer curtain"),
+                ("窗外的城市轮廓", "the city skyline outside")),
+}
+
+# 视觉家族（2026-12-23）：同一个家族的地点，模型画出来是同一类背景。
+# 目标：同一款商品的几篇尽量不落同一家族（实测原来 47 款里 28 款撞了）。
+LOCATION_FAMILIES = {
+    "家居": ("公寓阳台", "阳台落地窗前的藤椅", "白墙客厅角落的落地灯旁", "卧室里的落地镜前",
+           "卧室窗边", "卧室床边地毯上", "客厅沙发上", "飘窗上坐着", "厨房操作台旁",
+           "厨房水槽前", "窗台上摆着绿植", "书房地毯上", "洗衣房白色洗衣机旁",
+           "床头柜旁开着台灯", "玄关鞋凳上", "家里玄关换鞋处", "衣柜前的镜子", "卫生间镜子前",
+           "阳台上晾衣杆下", "木质楼梯上", "储物间门口", "朋友家的客厅", "酒店房间落地窗前",
+           "露台绿植旁", "天台栏杆边"),
+    "店铺": ("沿街橱窗前", "面包店靠窗位", "咖啡店靠墙长桌", "咖啡店靠窗木桌",
+           "咖啡店磨砂玻璃门前", "街边咖啡店门口", "便利店门口", "奶茶店店内座位",
+           "快餐店靠窗座位", "书店靠墙书架边", "书店的窄通道", "超市冷柜前", "菜市场门口"),
+    "楼内通道": ("写字楼一层大堂", "美术馆的白墙走廊", "艺术展白色展厅", "校园长廊",
+             "楼道台阶上", "楼道拐角处", "老居民楼楼道口", "电梯间里", "电梯厅走廊",
+             "公司工位旁", "办公室茶水间", "教学楼楼梯转角"),
+    "街道户外": ("居民街区", "城市天桥护栏边", "阴天的天桥桥面上", "江边步道栏杆旁",
+             "江边步道的台阶上", "斑马线旁等红灯", "小区广场石凳旁", "社区花园石板路",
+             "公园长椅旁", "公园木栈道上", "小区门口石阶上", "小区楼下花坛边",
+             "安静巷子里的砖墙", "老居民楼防盗门前", "老街区转角的邮筒旁",
+             "小巷尽头的水泥台阶", "屋顶停车区边的栏杆", "操场看台上", "校园林荫路"),
+    "公共室内": ("图书馆书架前", "图书馆两排书架间的窄过道", "学校图书馆自习区", "自习室窗边桌",
+             "教室后排靠窗", "健身房更衣区", "小区快递柜旁", "小区门口快递柜旁",
+             "快递驿站门口", "停车场出口旁"),
+    "交通": ("地铁车厢里", "地铁车厢靠窗", "地铁站台候车线后", "地铁站出入口旁",
+           "地铁出入口玻璃雨棚下", "公交车后排", "出租车后排", "网约车副驾", "公交站候车亭里"),
+}
+_LOCATION_FAMILY = {name: family for family, names in LOCATION_FAMILIES.items()
+                    for name in names}
+
+
+def location_family(location_zh: str) -> str:
+    """地点属于哪个视觉家族（不认识的原样返回，用来去重）。"""
+    text = str(location_zh or "")
+    if text in _LOCATION_FAMILY:
+        return _LOCATION_FAMILY[text]
+    for name, family in _LOCATION_FAMILY.items():
+        if name and name in text:
+            return family
+    return text
+
+
+def anchor_for(location_zh: str, index: int = 0):
+    """这个地点的一组视觉锚点（(中文, 英文)），按 index 轮换；没有就返回空对。"""
+    rows = LOCATION_ANCHORS.get(str(location_zh or ""))
+    if not rows:
+        return "", ""
+    zh, en = rows[int(index) % len(rows)]
+    return zh, en
+
+
 ACTIONS_PRODUCT = (
     ("平铺展开", "lies neatly spread out"),
     ("自然折叠", "is folded naturally"),
@@ -269,6 +542,21 @@ ACTIONS_MODEL = (
     ("整理衣架上的外套", "tidies the coat on the rack"),
     ("靠着柜台看手机", "leans on the counter checking her phone"),
     ("把袖子往上推了推", "pushes her sleeves up"),
+    # 2026-12-23 扩容（韩系简约，只增不改）：补居家/学生感的自然动作。
+    ("用手指理了理刘海", "tucks her fringe with a finger"),
+    ("把头发拨到一侧", "sweeps her hair to one side"),
+    ("抱膝坐着", "sits hugging her knees"),
+    ("单手托着脸", "rests her cheek on one hand"),
+    ("站在窗前发呆", "stands by the window lost in thought"),
+    ("低头整理袖口", "looks down and straightens her cuffs"),
+    ("抱着一本书", "holds a book against her chest"),
+    ("坐在台阶上曲腿", "sits on the steps with her legs bent"),
+    ("靠着门框回头看", "leans on the door frame and looks back"),
+    ("边走边低头看手机", "looks down at her phone while walking"),
+    ("打着哈欠伸懒腰", "stretches with a small yawn"),
+    ("蹲下看鞋", "crouches to look at her shoes"),
+    ("举起手机对着光", "raises her phone toward the light"),
+    ("用手挡了一下阳光", "shades her eyes with one hand"),
 )
 # ---------------------------------------------------------------- 配饰动作（2026-12-19）
 # 商品 1101705636250 是「浅蓝棒球领棉服，没有帽子」，同一篇连续两次重出图都变成了**带帽**：
@@ -491,6 +779,18 @@ CAMERAS = (
     ("腰头与口袋特写", "close-up of the waistband and pocket"),
     # 2026-12-22 套头款专用近景（没有门襟，别给模型递「门襟」这个词）
     ("领口与肩线特写", "close-up of the collar and shoulder line"),
+    # 2026-12-23 扩容（韩系简约，只增不改）：实测 top5 机位占 62%，全是中景/半身，
+    # 补 10 个「构图/近景」机位把画面拉开。
+    ("平视正面半身", "eye-level front half-body shot"),
+    ("侧后方视角", "three-quarter view from behind"),
+    ("高角度俯看人物", "slightly high angle looking down at her"),
+    ("门框构图", "framed through a doorway"),
+    ("镜子边缘入画", "shot with the mirror edge in frame"),
+    ("手部与袖口特写", "close-up of the hands and cuffs"),
+    ("肩线特写", "close-up of the shoulder line"),
+    ("逆光半身剪影", "backlit half-body silhouette"),
+    ("人在画面一侧的远景", "wide shot with her to one side"),
+    ("膝以上半身", "from the knee up"),
 )
 LIGHTS = (
     ("正午明亮树荫光", "bright midday light filtered through leaves"),
@@ -516,6 +816,21 @@ LIGHTS = (
     ("落地灯的单点暖光", "a single warm pool from a floor lamp"),
     ("窗边自然光（阴天散射）", "soft overcast daylight from the window"),
     ("空调房里冷白灯的清晰光", "crisp light under cool air-conditioner tubes"),
+    # 2026-12-23 扩容（韩系简约，只增不改）：偏阴天/散射/低饱和，避开霓虹射灯一类。
+    ("阴天窗边的柔白散光", "soft white overcast light by the window"),
+    ("上午十点的清爽日光", "crisp mid-morning daylight"),
+    ("午后斜穿过窗帘的柔光", "soft afternoon light slanting through curtains"),
+    ("傍晚六点的低饱和暖光", "low-saturation warm light at six in the evening"),
+    ("白墙反射的均匀漫射光", "even bounce light off a white wall"),
+    ("阴天户外的冷调散射光", "cool diffuse light outdoors under overcast"),
+    ("楼间缝隙落下的条状光", "striped light falling through the gap between buildings"),
+    ("阴天傍晚的灰蓝光", "grey-blue light on an overcast evening"),
+    ("台灯与屏幕混合的柔光", "soft mixed light of a desk lamp and a screen"),
+    ("楼道里明亮的冷白散光", "bright cool diffuse light in a corridor"),
+    ("冬日正午的低角度暖光", "low warm winter midday light"),
+    ("雨前的灰白漫射光", "flat grey diffuse light before rain"),
+    ("水面反射上来的白光", "white light reflected up from the water"),
+    ("室内靠窗的柔和侧光", "soft side light from a window indoors"),
 )
 DETAIL_CLAUSES = (    ("细腻的纱线纹理与门襟细节", "the fine yarn texture and placket detail"),
     ("蓬松的绒感与领口走线", "the fluffy surface and collar stitching"),
@@ -749,6 +1064,10 @@ OUTDOOR_LOCATIONS = {
     "校园长廊", "小区楼下花坛边", "停车场出口旁", "小区门口石阶上", "快递驿站门口",
     "小区门口快递柜旁", "楼道台阶上", "楼道拐角处",
     "斑马线旁等红灯", "地铁站台候车线后", "城市街道人行道上", "超市门口推车区",
+    # 2026-12-23 扩容里的户外地点（不加进这里会被 _is_indoor 当成室内）
+    "天台栏杆边", "屋顶停车区边的栏杆", "校园林荫路", "操场看台上", "安静巷子里的砖墙",
+    "老居民楼防盗门前", "地铁出入口玻璃雨棚下", "江边步道的台阶上", "公园木栈道上",
+    "公交站候车亭里", "阴天的天桥桥面上", "老街区转角的邮筒旁", "小巷尽头的水泥台阶",
     # 静物款（户外/半户外）
     "公园木质长椅上", "阳台木架上", "露营折叠桌上", "庭院木矮凳上",
 }
@@ -759,7 +1078,12 @@ INDOOR_LIGHTS = {
     "室内冷白日光灯", "室内暖黄灯光", "台灯与窗光混合光", "室内暖气暖黄灯映着窗外冷调",
     "窗边漫射的室内白光", "柜台上的暖色射灯", "镜前灯的均匀白光", "顶灯与柜下灯带的混合光",
     "落地灯的单点暖光", "窗边自然光（阴天散射）", "空调房里冷白灯的清晰光",
+    # 2026-12-23 扩容里的「室内」光线（不在这个集合里会被当成户外光，只配得到户外地点）
+    "阴天窗边的柔白散光", "午后斜穿过窗帘的柔光", "白墙反射的均匀漫射光",
+    "台灯与屏幕混合的柔光", "楼道里明亮的冷白散光", "室内靠窗的柔和侧光",
 }
+# 通用棚光（没有画面特征，谁配都一个样）：排光线时放到池子末尾，同款优先用有特征的光
+GENERIC_LIGHTS = ("室内冷白日光灯", "室内暖黄灯光", "柔和顶光")
 OUTDOOR_ACTION_WORDS = ("户外", "迈步出门", "拎着纸袋走出", "靠着栏杆远望", "蹲下系鞋带",
                         "台阶上坐下", "靠着栏杆", "等红灯")
 INDOOR_ACTION_WORDS = ("对镜", "望向窗外", "坐下整理衣襟", "柜台", "窗台", "衣架",
@@ -786,7 +1110,7 @@ SPARTAN_PLACE_WORDS = ("电梯", "车厢", "公交车", "出租车", "网约车"
                        "台阶", "更衣", "快递柜", "驿站", "候车", "站台")
 # 这些光源要求现场真有：空调、暖气、风扇、窗帘/窗台、落地灯、台灯、柜台射灯、柜下灯带
 SPARTAN_BANNED_LIGHT_WORDS = ("空调", "暖气", "风扇", "灯带", "落地灯", "台灯", "射灯", "柜台",
-                              "窗边", "窗外", "窗帘")
+                              "窗边", "窗外", "窗帘", "靠窗")
 # 当季生活痕迹里同样属于「房间」的（电梯里不会有暖气/空调/风扇/窗帘/窗台）
 SPARTAN_BANNED_MARK_WORDS = ("暖气", "空调", "风扇", "窗帘", "窗台")
 # 动作里点名的家具/台面：现场没有就别排（原来只挡了「衣架」）
@@ -794,7 +1118,10 @@ SPARTAN_BANNED_MARK_WORDS = ("暖气", "空调", "风扇", "窗帘", "窗台")
 # 台阶 / 栏杆 / 户外椅 这三种也是**长在地上的道具**，搬不动；翻书和靠墙反过来要求
 # 「不是露天/不是服务场所」。
 ACTION_NEEDS_PLACE = (
-    (("窗台", "望向窗外"), ("窗", "飘窗", "窗前")),           # 「坐在窗台上」/「转身望向窗外」得真有窗
+    # 「坐在窗台上」/「转身望向窗外」得真有窗台/窗边 —— 2026-12-23 把裸「窗」收窄了：
+    # 新加的「地铁车厢靠窗」也含「窗」，但车厢里没有窗台。
+    (("窗台", "望向窗外"), ("飘窗", "窗边", "窗前", "窗台", "靠窗位", "靠窗座位", "落地窗",
+                        "后排靠窗")),
     (("柜台",), ("柜台", "店", "超市", "商场", "奶茶", "快餐", "咖啡", "茶水间")),
     (("台阶",), ("台阶", "石阶", "楼梯", "阶梯", "地铁站出入口", "天桥", "楼道")),
     (("栏杆",), ("栏杆", "护栏", "桥", "江边", "阳台", "露台", "楼梯", "楼道")),
@@ -1187,7 +1514,7 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
     for index in range(total):
         slot = index % count
         if slot == 0:  # 每换一个商品，重置"同款内不许重复"的记录
-            slot_actions, slot_lights = set(), set()
+            slot_actions, slot_lights, slot_families = set(), set(), set()
             camera = wide[(index // count) % len(wide)]
         elif count >= 3 and slot == count - 1:
             camera = close[(index // count) % len(close)]
@@ -1210,6 +1537,10 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
                     continue
                 if strict and candidate_act[0] in slot_actions:
                     continue
+                if strict and location_family(candidate_loc[0]) in slot_families:
+                    # 2026-12-23：同款几篇不落同一「视觉家族」（家居/店铺/楼内/街道/公共室内/交通）——
+                    # 咖啡店 vs 面包店、小区广场 vs 小区快递柜在模型眼里是同一张背景
+                    continue
                 location, action = candidate_loc, candidate_act
                 used_pairs.add((candidate_loc[0], candidate_act[0]))
                 break
@@ -1219,6 +1550,7 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
             location = locations[index % len(locations)]
             action = actions[(index * 3) % len(actions)]
         slot_actions.add(action[0])
+        slot_families.add(location_family(location[0]))
         if not camera_fits(camera[0], location[0]):
             # 没镜子的地方不用「镜面自拍」：同一档距离里换下一个机位
             same_kind = {"wide": wide, "close": close}.get(CAMERA_KIND.get(camera[0], "mid"), mid)
@@ -1230,6 +1562,9 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
         location_indoor = _is_indoor(location[0])
         light_pool = [row for row in lights if _light_fits(row[0], location_indoor)
                       and light_fits_place(row[0], location[0])] or lights
+        # 2026-12-23：通用棚光（室内冷白日光灯 / 室内暖黄灯光 / 柔和顶光）排到池子末尾，
+        # 同款几篇优先吃「有特征的光」（窗边、台灯、灯带、镜头光）——「光线要跟着场景走」
+        light_pool.sort(key=lambda row: row[0] in GENERIC_LIGHTS)
         # 同款内光线也不许重复：从旋转后的池子里挑第一个没用过的
         shift = index % len(light_pool)
         rotated = light_pool[shift:] + light_pool[:shift]
@@ -1251,6 +1586,7 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
                     continue
                 mark = candidate
                 break
+        anchor_zh, anchor_en = anchor_for(location[0], index)
         out.append({
             "location_zh": location[0], "location_en": location[1],
             "action_zh": action[0], "action_en": action[1],
@@ -1259,6 +1595,8 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
             "person": persons[index % len(persons)] if str(style) == "model" else None,
             # 人物款才加"当季生活痕迹"（裹外套/哈气）；静物平铺加了会出人物
             "mark": mark,
+            "anchor_zh": anchor_zh, "anchor_en": anchor_en,
+            "family": location_family(location[0]),
             "season": season,
             "shot": CAMERA_KIND.get(camera[0], "mid"),
         })
@@ -1510,6 +1848,11 @@ CAMERA_KIND = {
     "微距质感特写": "close", "微俯近景": "close",
     "领口与门襟特写": "close", "袖口与下摆特写": "close", "面料纹理贴面特写": "close",
     "裤脚与裤腿特写": "close", "腰头与口袋特写": "close", "领口与肩线特写": "close",
+    # 2026-12-23 扩容的 10 个机位（不写的会落到 mid）：远景/半身归 wide，特写归 close
+    "平视正面半身": "mid", "侧后方视角": "wide", "高角度俯看人物": "mid",
+    "门框构图": "wide", "镜子边缘入画": "mid", "手部与袖口特写": "close",
+    "肩线特写": "close", "逆光半身剪影": "mid", "人在画面一侧的远景": "wide",
+    "膝以上半身": "mid",
 }
 
 # ----------------------------------------------------------------- 季节轴（2026-12-03 新增）
@@ -1590,10 +1933,15 @@ def _scene_model(rng: random.Random, profile: dict, index: int, prompt: str | No
         mark = axes.get("mark")
         mark_en = str(mark[1]) if mark else ""
         prefix = SEASON_ZH_PREFIX.get(str(axes.get("season") or ""), "")
-        zh = (f"{prefix}{light_zh}，{loc_zh}，一位{hair_zh}、{mood_zh}风格的年轻女性{action_zh}，"
+        # 2026-12-23：视觉锚点（地点里具体有什么物件）——模型靠它把「同一个类别」画出不同画面
+        anchor_zh = str(axes.get("anchor_zh") or "")
+        anchor_en = str(axes.get("anchor_en") or "")
+        anchor_tail = f"，{anchor_zh}" if anchor_zh else ""
+        zh = (f"{prefix}{light_zh}，{loc_zh}{anchor_tail}，一位{hair_zh}、{mood_zh}风格的年轻女性{action_zh}，"
               f"{camera_zh}展示这件{profile['short_zh']}的上身效果。")
         build_phrase = build_en if build_en.endswith(("build", "fit")) else f"{build_en} build"
-        en = (f"{loc_en[0].upper() + loc_en[1:]} under {light_en}, a young Chinese woman in her twenties with {build_phrase}, "
+        en = (f"{loc_en[0].upper() + loc_en[1:]}{(' ' + anchor_en) if anchor_en else ''} "
+              f"under {light_en}, a young Chinese woman in her twenties with {build_phrase}, "
               f"{hair_en} and a {mood_en} vibe {action_en}."
               + (f" {mark_en[0].upper() + mark_en[1:]}." if mark_en else "")
               + f" A {camera_en} captures the {profile['short_en']} she is wearing.")
@@ -1602,6 +1950,7 @@ def _scene_model(rng: random.Random, profile: dict, index: int, prompt: str | No
             "en": re.sub(r"\s+", " ", en).strip(),
             "axes": {"location": loc_en, "person": f"{build_zh}、{hair_zh}、{mood_zh}",
                      "action": action_en, "camera": camera_en, "light": light_en,
+                     "anchor": anchor_en, "family": axes.get("family"),
                      "shot": axes.get("shot"), "season": axes.get("season")},
         }
     if anchor["kind"] == "none":
