@@ -1282,6 +1282,10 @@ ONLY_FRONT_PLAIN_ZH = ("参考图只拍到正面：背面是素面、同色同�
                         "不要把正面的刺绣、提花、印花、卡通或字母图案铺到后背。")
 ONLY_FRONT_PLAIN_EN = ("If the reference only shows the front, keep the back plain — "
                        "never repeat the front embroidery, jacquard or print motifs. ")
+# 2026-12-23：蹲下/坐下这类动作会让下半身入镜；没写清楚，模型就画光腿
+#（1089832261643 中长款毛呢大衣蹲下系鞋带 → 出来是光腿）
+LEGS_COVERED_ZH = "下身穿长裤，不要露腿、不要露大腿。"
+LEGS_COVERED_EN = "Long trousers on the lower body; never bare legs. "
 
 
 # 穿搭约束（2026-12-17）：冬季户外场景模型会自己给人物加大衣、围巾、贝雷帽，
@@ -1545,7 +1549,16 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
         place_zh = scene_planner.place_zh_of((scene.get("axes") or {}).get("location") or "")
         prompt = scene_planner.sanitize_action_props(prompt, place_zh)
         prompt = scene_planner.sanitize_place_fixtures(prompt, place_zh)
+    # 2026-12-23：动作会把商品画错（套头款「整理衣襟」画出门襟扣子、非长袖「推袖子」变短袖、
+    # 长款「蹲下」露腿、走路配半身机位出顺拐）→ 按商品换掉
     bottom = is_bottom_product(product_title)
+    # 2026-12-23：蹲下/坐下这类动作会让下半身入镜；没写清楚下身，模型就画光腿
+    # （1089832261643 中长款毛呢大衣蹲下系鞋带 → 光腿）。裙装/下装不补（它们本来就露腿）
+    # 注意：要在 sanitize_actions 之前判断——蹲下被替换成别的动作后，画面也可能还是会拍到腿
+    legs_guard = (not bottom and not any(word in str(product_title or "") for word in ("连衣裙", "裙"))
+                  and any(word in prompt for word in ("蹲下", "坐下整理", "坐在", "落座", "台阶上坐",
+                                                      "crouch", "sits down", "takes a seat", "squat")))
+    prompt = scene_planner.sanitize_actions(prompt, product_title)
     motif = scene_planner.has_motif(product_title)
     if vest:
         prompt = drop_sleeveless(prompt) or prompt
@@ -1618,6 +1631,9 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             (9, f" {lock_en}" if lock_en else ""),
             (0, f" {wardrobe_zh}" if wardrobe_zh else ""),
             (4, f" {wardrobe_en}" if wardrobe_en else ""),
+            # 2026-12-23：蹲下/坐下时把下身写清楚，别画成光腿
+            (0, (" " + LEGS_COVERED_ZH) if legs_guard else ""),
+            (4, (" " + LEGS_COVERED_EN) if legs_guard else ""),
             (0, f"\n\n场景：{prompt}"),
         ]
     else:

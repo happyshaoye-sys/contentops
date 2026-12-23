@@ -597,10 +597,100 @@ def sanitize_headwear(text: str, title: str) -> str:
 
 
 def safe_action(action_zh: str, action_en: str, title: str):
-    """动作要帽子但商品没有帽子 → 换成安全动作（中英一起换）。"""
+    """动作要帽子但商品没有帽子 → 换成安全动作（中英一起换）。
+
+    2026-12-23 又加了三条「动作 × 商品」规则，见 ACTION_SAFE_MAP。
+    """
     if needs_headwear(action_zh) and not headwear_ok(title):
         return HEADWEAR_ACTION_SAFE_ZH, HEADWEAR_ACTION_SAFE_EN
+    if action_blocked(action_zh, title):
+        for zh, _en, safe_zh, safe_en in ACTION_SAFE_MAP:
+            if action_zh == zh:
+                return safe_zh, safe_en
+        return ACTION_SAFE_FALLBACK_ZH, ACTION_SAFE_FALLBACK_EN
     return action_zh, action_en
+
+
+# ---------------------------------------------------------------- 动作 × 商品（2026-12-23 四个返工案例）
+# ① 1026876223060「绵羊毛圆领短款绞花上衣」（套头、has_placket=False）抽到
+#    「坐下整理衣襟 / sits down and adjusts the front placket」——句子里自带 placket，
+#    模型就给套头衫画了带门襟扣子的开襟。
+# ② 1079385463186「韩式小猫印花长袖T恤」抽到「把袖子往上推了推 / pushes her sleeves up」
+#    → 长袖被推成短袖。
+# ③ 1089832261643「中长款毛呢大衣」抽到「蹲下系鞋带 / crouches to tie a shoelace」
+#    → 蹲下露出腿，画出光腿（另外加一句「下身穿长裤」兜底，见 buyershow.LEGS_COVERED_ZH）。
+# ④ 1013983863482「针织开衫」抽到「边走边回头 + 低角度斜侧半身」→ 走路配半身机位，画成顺拐。
+PLACKET_ACTION_TEXT = ("整理衣襟",)
+SLEEVE_PUSH_TEXT = ("把袖子往上推",)
+CROUCH_ACTION_TEXT = ("蹲下",)
+WALK_ACTION_TEXT = ("边走边", "迈步出门", "拎着纸袋走出")
+LONG_GARMENT_TITLE_WORDS = ("大衣", "长款", "中长款", "连衣裙", "半身裙", "长裙", "风衣", "长外套",
+                            "羽绒", "棉服", "棉衣")
+HALF_BODY_CAMERA_WORDS = ("半身",)
+ACTION_SAFE_FALLBACK_ZH = "撩起一缕头发"
+ACTION_SAFE_FALLBACK_EN = "tucks a strand of hair behind one ear"
+ACTION_SAFE_MAP = (
+    ("坐下整理衣襟", "sits down and adjusts the front placket",
+     "撩起一缕头发", "tucks a strand of hair behind one ear"),
+    ("把袖子往上推了推", "pushes her sleeves up",
+     "低头整理袖口", "looks down and straightens her cuffs"),
+    ("蹲下系鞋带", "crouches to tie a shoelace",
+     "回眸看镜头", "looks back over one shoulder"),
+)
+WALK_ACTION_EN = ("walks on while glancing back", "steps out for the day",
+                  "walks out with a paper bag", "looks down at her phone while walking")
+HALF_BODY_CAMERA_EN = ("low oblique half-body shot", "three-quarter half-body angle",
+                       "half-body eye-level shot", "eye-level front half-body shot",
+                       "from the knee up")
+WALK_CAMERA_SAFE_EN = "full-body eye-level shot"
+
+
+def sleeve_pushable(title: str) -> bool:
+    """「把袖子往上推了推」只给「袖长没写明 + 是外套类」的商品。
+
+    2026-12-23（1079385463186「韩式小猫印花长袖T恤」）：这条动作写的是 pushes her sleeves up，
+    长袖被推到手臂 → 出图看着就是短袖。所以：标题里能看出袖长（长袖/短袖/无袖/吊带/背心/
+    马甲）的一律不排；只有外套类（可以挽袖子那种）才留。
+    """
+    text = str(title or "")
+    if any(word in text for word in ("长袖", "短袖", "无袖", "吊带", "背心", "马甲", "抹胸")):
+        return False
+    return any(word in text for word in ("外套", "开衫", "大衣", "夹克", "风衣", "衬衫", "衬衣"))
+
+
+def is_long_garment(title: str) -> bool:
+    """长款商品（大衣/长裙/羽绒…）：蹲下会露腿、下摆拖地。"""
+    return any(word in str(title or "") for word in LONG_GARMENT_TITLE_WORDS)
+
+
+def action_blocked(action_zh: str, title: str) -> bool:
+    """这条动作配这个商品会把商品画错。"""
+    text = str(action_zh or "")
+    if any(word in text for word in PLACKET_ACTION_TEXT) and not has_placket(title):
+        return True
+    if any(word in text for word in SLEEVE_PUSH_TEXT) and not sleeve_pushable(title):
+        return True
+    if any(word in text for word in CROUCH_ACTION_TEXT) and is_long_garment(title):
+        return True
+    return False
+
+
+def sanitize_actions(text: str, title: str) -> str:
+    """老场景兜底：把会画错的动作（和「走路 + 半身机位」）按商品换掉。"""
+    out = str(text or "")
+    if not out:
+        return out
+    for zh, en, safe_zh, safe_en in ACTION_SAFE_MAP:
+        if not action_blocked(zh, title):
+            continue
+        out = out.replace(en, safe_en).replace(zh, safe_zh)
+    walking = any(phrase in out for phrase in WALK_ACTION_EN) or any(
+        word in out for word in WALK_ACTION_TEXT)
+    if walking:
+        for phrase in HALF_BODY_CAMERA_EN:
+            if phrase in out:
+                out = out.replace(phrase, WALK_CAMERA_SAFE_EN)
+    return out
 
 
 # ---------------------------------------------------------------- 门襟（2026-12-22）
@@ -1485,6 +1575,8 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
     bottom = is_bottom(title)
     placket = has_placket(title)
     motif = has_motif(title)
+    # 2026-12-23：会把这个商品画错的动作直接不排（套头款整理衣襟 / 非长袖推袖子 / 长款蹲下）
+    actions = [row for row in actions if not action_blocked(row[0], title)] or actions
     if motif and str(style) == "model":
         # 图案款（参考图只有正面）：地点里不要镜子——镜子里照样会露出看不到的后背
         locations = [row for row in locations
@@ -1559,6 +1651,13 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
                            if camera_fits(row[0], location[0])), camera)
             if not camera_fits(camera[0], location[0]):
                 camera = next((row for row in mid if camera_fits(row[0], location[0])), camera)
+        if any(word in action[0] for word in WALK_ACTION_TEXT) and any(
+                word in camera[0] for word in HALF_BODY_CAMERA_WORDS):
+            # 2026-12-23：走路动作不许配半身机位（1013983863482 出了「顺拐」）——
+            # 身体被裁一半还带步伐，模型就把手脚画到同一侧
+            camera = next((row for row in wide
+                           if not any(word in row[0] for word in HALF_BODY_CAMERA_WORDS)
+                           and camera_fits(row[0], location[0])), camera)
         location_indoor = _is_indoor(location[0])
         light_pool = [row for row in lights if _light_fits(row[0], location_indoor)
                       and light_fits_place(row[0], location[0])] or lights
