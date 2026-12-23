@@ -12821,7 +12821,7 @@ async function runFlywheelCateProbe(item, config, payload) {
   try {
     // label 可以是分类名（点那个勾选框），也可以写成 "button:导出数据"（点那个按钮）
     const label = String(payload.label || FLYWHEEL_CATEGORIES[0]);
-    const waitMs = Math.max(3000, Math.min(30000, Number(payload.wait_ms) || 9000));
+    const waitMs = Math.max(3000, Math.min(180000, Number(payload.wait_ms) || 9000));
     tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
     const loaded = await waitForTab(tab.id, 25000);
     if (!samePath(loaded.url, FLYWHEEL_SLOTS_PAGE)) {
