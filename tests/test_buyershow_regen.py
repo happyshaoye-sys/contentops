@@ -100,8 +100,9 @@ class ReplacementTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertIsNone(engine.enqueue_soutui_image(self.c, "bs", "101", 3, True)[0])
         self.assertEqual(buyershow.run_state(self.c, "bs")["posts"][2]["soutui_status"], "queued")
-        self.assertIsNone(engine.claim_rpa(self.c, shop_id="shop", lane="image"))
-        item = engine.claim_rpa(self.c, shop_id="shop", lane="image", exact_images=True)
+        # 2026-12-23 起搜推图文（soutui_image）并入「发布」通道（lane=video），与光合串行
+        self.assertIsNone(engine.claim_rpa(self.c, shop_id="shop", lane="video"))
+        item = engine.claim_rpa(self.c, shop_id="shop", lane="video", exact_images=True)
         self.assertEqual(item["rpa_id"], queue_id)
         payload = item["payload"]
         self.assertEqual(payload["image_numbers"], [1, 3, 5, 6])

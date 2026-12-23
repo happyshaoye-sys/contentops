@@ -227,19 +227,31 @@ def has_export_prefix(file_name):
     return any(prefix in name for prefix, _tag in _EXPORT_TAG_PREFIX)
 
 
-def merge_material_exports(items):
+def merge_material_exports(items, *, skipped=None):
     """把同一天的四张导出表合并成一份分类快照（2026-12-23 运营的口径）。
 
     高价值 290 ⊃ 重点 74；优选 47；全量 5000。合并规则：
       · 标签按文件名前缀打（全量那张不打）；
       · 同一个商品在几张表里出现 → 标签取并集；
       · 坑位必须一致（不一致就先别排，报出来核对）；
-      · 商品以并集为准（全量那张把全店都带进来）。
+      · 商品以并集为准（全量那张把全店都带进来）；
+      · 某张表**一个商品都没有**（例如当天没有「超级新品」）→ 跳过这张，不算错。
+        2026-12-23 实测：4 KB 的超级新品表只有表头，原来这里直接抛错，
+        整轮导出在落库阶段 500，任务卡在「执行中」——空表不能拖垮其它 4 张。
+
+    skipped 传 list 时，把被跳过的表（文件名 + 原因）追加进去。
     """
     merged = {}
     for text, name in items:
         tag = _export_tag(name)
-        converted = convert_material_export(text, file_name=name)
+        try:
+            converted = convert_material_export(text, file_name=name)
+        except ValueError as error:
+            reason = str(error)
+            if skipped is None or "没读到商品" not in reason:
+                raise
+            skipped.append(f"{name}：{reason}")
+            continue
         for line in converted.splitlines()[1:]:
             cells = line.split(",")
             if len(cells) < 6 or not cells[0].strip():
@@ -257,7 +269,8 @@ def merge_material_exports(items):
                     f"商品 {product_id} 的坑位在不同导出表里对不上（{entry['free']} / {free}）："
                     "先把几张表按同一个时间点重新导出再排")
     if not merged:
-        raise ValueError("导出表里没读到商品")
+        raise ValueError("导出表里没读到商品" +
+                         (f"（跳过的表：{'；'.join(skipped)}）" if skipped else ""))
     lines = [CATEGORY_HEADER]
     for product_id, entry in merged.items():
         flags = ["1" if tag in entry["tags"] else "0" for tag in MATERIAL_CATEGORIES]

@@ -493,17 +493,27 @@ def merge_export_dir(shop, day, *, write=True):
         sources.append(path.name)
     if not items:
         return {}
-    merged = (flywheel_inputs.merge_material_exports(items) if len(items) > 1
+    skipped = []
+    merged = (flywheel_inputs.merge_material_exports(items, skipped=skipped) if len(items) > 1
               else flywheel_inputs.convert_material_export(items[0][0], file_name=items[0][1]))
     rows = len(flywheel_inputs.read_categories(merged, include_all=True))
     slots = len(flywheel_inputs.read_slots(merged, allow_same_slots=True))
     if not rows:
         return {}
+    target = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
+    # 「全量」那张（文件名前缀 全量 → 标签是空串）是快照的底座：只有它带全店商品和坑位。
+    # 缺它就只有几百个带标签的商品 —— 2026-12-23 实测过 4/5 张表到达的情况，
+    # 这时候绝不能把当天已经有的快照（5001 行）覆盖成 300 行。
+    complete = "" in latest
+    kept_existing = False
     if write:
-        target = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(merged, encoding="utf-8")
-    return {"sources": sources, "rows": rows, "slots": slots, "text": merged}
+        if complete or not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(merged, encoding="utf-8")
+        else:
+            kept_existing = True
+    return {"sources": sources, "rows": rows, "slots": slots, "text": merged, "skipped": skipped,
+            "complete": complete, "kept_existing": kept_existing}
 
 
 def _export_batch(files):

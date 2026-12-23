@@ -3901,12 +3901,23 @@ function editorLinked() {
 }
 
 /** 关掉上一次执行遗留的光合编辑器/首页标签页（每个动作都新开页，不清理会越堆越多）。
- *  关闭前先拆 beforeunload，避免弹「离开此网站？」。 */
+ *  关闭前先拆 beforeunload，避免弹「离开此网站？」。
+ *
+ *  2026-12-23：**跳过别的通道正在驱动的标签页**。这个函数被 image 通道的采集商品
+ *  （runCollectProduct）调用，而光合发布（content_publish）同时在 video 通道跑时
+ *  它自己的标签页正是 creator.guanghe.taobao.com —— 一关就把正在发布的那一篇打死。
+ *  判断办法：正在被驱动的页面一定 attach 了调试通道（chrome.debugger.getTargets）。 */
 async function closeStaleEditorTabs() {
   const tabs = await chrome.tabs.query({}).catch(() => []);
+  const busy = new Set();
+  const targets = await chrome.debugger.getTargets().catch(() => []);
+  for (const target of targets || []) {
+    if (target && target.attached && target.tabId) busy.add(target.tabId);
+  }
   for (const tab of tabs) {
     const url = String(tab.url || "");
     if (!/creator\.guanghe\.taobao\.com|huodong\.taobao\.com/.test(url)) continue;
+    if (busy.has(tab.id)) continue;
     await clearBeforeUnload(tab.id);
     await withDeadline(chrome.tabs.remove(tab.id), 6000, "关闭旧标签页");
   }

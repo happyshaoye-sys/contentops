@@ -33,9 +33,15 @@ MAIN_VIDEO_AUTO_REVIEW_RETRY = False
 # 两条通道可以并行，同一条通道内串行（同一商品的视频同时改会互相冲掉）。
 # 「视频发布」各坑位通道：不同坑位可以并行（2026-12-12），但同一商品必须互斥
 # （同一商品的两个坑位同时开页会互相干扰，主图视频位的 save 是全量覆盖）。
+# 2026-12-23 用户拍板：**发布类动作一律串行** —— 搜推图文（soutui_image）也并进这条通道。
+# 原因：两条通道真并行时，两边都会 chrome.windows.update(focused)+tabs.update(active)+
+# Page.bringToFront 抢前台，被挤到后台的那个页面会被 Chrome 冻结，而两边都靠 CDP
+# 坐标点击（Input.dispatchMouseEvent）→ 点空、卡步；另外 closeStaleEditorTabs()
+# 会把 creator.guanghe|huodong 的标签页直接关掉。历史上（全量 975 条完成记录）
+# 两条通道同分钟撞车 0 次，串行不会掉产能。
 LANE_ACTIONS = {
     "main": ("attach_basic_video", "reference_material", "itemvideo_sync"),
-    "soutui": ("soutui_video",),
+    "soutui": ("soutui_video", "soutui_image"),
     "guanghe": ("content_publish",),
 }
 VIDEO_LANE_ACTIONS = tuple(action for group in LANE_ACTIONS.values() for action in group)
@@ -2137,34 +2143,60 @@ def _download(url, timeout=60):
 
 
 def finish_flywheel_export(connection, row, result, *, download=None):
-    """收导出回执：把每张表的 fileUrl 下载下来，按前缀存盘，再合并成当天 categories.csv。"""
+    """收导出回执：把每张表的 fileUrl 下载下来，按前缀存盘，再合并成当天 categories.csv。
+
+    2026-12-23 实测教训：合并阶段抛异常会让 /api/rpa/<id>/result 直接 500、事务回滚，
+    文件已经落盘但任务永远停在「执行中」。所以这里一律兜住异常 —— 任务必须有终态，
+    而且要把「哪张表为什么没进来」写进回执，运营才不会对着一个卡住的队列发呆。
+    """
     payload = json.loads(row["payload"] or "{}")
     facts = result.get("facts") or {}
     ok = result.get("state") == "ok"
     detail = str(result.get("message") or "")
+    day = str(payload.get("day") or "")
     if str(row.get("status") or "") == "cancelled":
         detail = "导出任务已取消，回执不再落盘"
     elif ok:
-        exports = [item for item in (facts.get("exports") or []) if item.get("fileUrl")]
+        exports = [item for item in (facts.get("exports") or []) if isinstance(item, dict)]
         fetch = download or _download
-        saved, failed = [], []
+        saved, failed, missing = [], [], []
         for item in exports:
             prefix = str(item.get("prefix") or "全量")
+            if not item.get("fileUrl"):
+                missing.append(f"{prefix}（{str(item.get('why') or '没拿到下载链接')[:40]}）")
+                continue
             try:
                 saved.append(flywheel.save_export_file(
-                    row["shop_id"], str(payload.get("day") or ""), prefix,
+                    row["shop_id"], day, prefix,
                     item.get("fileName") or f"{prefix}.xlsx", fetch(item["fileUrl"])))
             except Exception as error:  # noqa: BLE001 - 单张失败不拖累其它
                 failed.append(f"{prefix}：{str(error)[:60]}")
-        merged = flywheel.merge_export_dir(row["shop_id"], str(payload.get("day") or ""))
-        if merged:
-            detail = (f"导出 {len(saved)} 张表（{'+'.join(merged['sources'])}）→ "
-                      f"读到 {merged['rows']} 个商品、{merged['slots']} 个坑位")
+        try:
+            merged = flywheel.merge_export_dir(row["shop_id"], day)
+        except Exception as error:  # noqa: BLE001 - 合并失败也要给终态
+            merged = {}
+            failed.append(f"合并：{str(error)[:80]}")
+        notes = []
+        if merged.get("skipped"):
+            notes.append("跳过空表 " + "；".join(
+                str(item).split(".xlsx")[0][:12] for item in merged["skipped"]))
+        if missing:
+            notes.append("没拿到文件 " + "；".join(missing))
+        if failed:
+            notes.append("失败 " + "；".join(failed))
+        tail = ("｜" + "｜".join(notes)) if notes else ""
+        if merged and merged.get("kept_existing"):
+            # 缺「全量」那张：不覆盖当天已有快照，让运营重导一次
+            ok = False
+            detail = (f"只导到 {len(saved)} 张表（缺「全量」），合并只有 {merged['rows']} 个商品；"
+                      f"当天快照保留原样，请重新导出{tail}")
+        elif merged:
+            detail = (f"导出 {len(saved)} 张表 → 读到 {merged['rows']} 个商品、"
+                      f"{merged['slots']} 个坑位{tail}")
             ok = True
         else:
             ok = False
-            detail = (f"导出表下载了 {len(saved)} 张，但合并不出商品" +
-                      (f"；失败 {len(failed)} 张：{'；'.join(failed)}" if failed else ""))
+            detail = (f"导出表下载了 {len(saved)} 张，但合并不出商品{tail}")
     receipt = {"state": "ok" if ok else "failed", "message": detail}
     connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
                        ("done" if ok else "failed", json.dumps(receipt, ensure_ascii=False),

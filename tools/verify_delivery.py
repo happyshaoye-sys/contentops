@@ -277,6 +277,17 @@ def main() -> int:
         ("web/js/views/textFlywheel.js", 'data-act="fw-export"', "图文飞轮：页面导出数据按钮"),
         ("web/js/views/textFlywheel.js", "旧方式：逐个商品拉取分类和坑位",
          "图文飞轮：旧拉取面板降级为折叠的「旧方式」"),
+        # 2026-12-23 实测：4/5 张表到达，合并时「超级新品」空表抛错 → 回执 500、事务回滚、
+        # 任务永远停在「执行中」。空表跳过 + 回执必须给终态 + 缺全量不覆盖当天快照。
+        ("contentops/flywheel_inputs.py", "skipped=None", "导出：空表跳过，不拖垮整轮合并"),
+        ("contentops/engine.py", "kept_existing",
+         "导出：缺「全量」那张时不覆盖当天已有快照"),
+        ("contentops/engine.py", "跳过空表", "导出回执写明跳过的空表和没拿到的表"),
+        # 2026-12-23 用户拍板：发布类动作一律串行（搜推图文并入 lane=video）
+        ("contentops/engine.py", '"soutui": ("soutui_video", "soutui_image")',
+         "发布通道：搜推图文与光合发布串行"),
+        ("product-page-extension/background.js", "chrome.debugger.getTargets()",
+         "扩展：不关掉别的通道正在驱动的标签页"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

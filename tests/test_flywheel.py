@@ -716,6 +716,104 @@ class FlywheelTests(unittest.TestCase):
         self.assertTrue(any(name.startswith("高价值-") for name in saved))
         self.assertTrue(any(name.startswith("全量-") for name in saved))
 
+    def test_empty_export_table_is_skipped_and_receipt_stays_terminal(self):
+        """2026-12-23 实测：当天没有「超级新品」时那张导出表只有表头、0 个商品。
+        原来这里一个 ValueError 就让 /api/rpa/<id>/result 返回 500、事务回滚 ——
+        4 张表已经落盘，任务却永远停在「执行中」。空表必须跳过、回执必须给出终态。"""
+        rpa_id = engine.enqueue_flywheel_export(self.c, SHOP, self.day, shop_name="测试店",
+                                                platform_shop_id="183654511")
+        row = dict(self.c.execute("SELECT * FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone())
+        head = "商品id,商品名称,商品类目,商品素材坑位,素材id\n"
+
+        def body(rows):
+            return (head + "".join(f"{pid},品{pid},女装,{slot},{pid}1\n"
+                                   for pid, slot in rows)).encode()
+
+        files = {
+            "https://x/高价值.xlsx": body([("100001", "0/9")]),
+            "https://x/超级新品.xlsx": head.encode(),      # 只有表头：0 个商品
+            "https://x/全量.xlsx": body([("100001", "0/9"), ("100005", "4/9")]),
+        }
+        facts = {"exports": [
+            {"prefix": "高价值", "fileName": "高价值.xlsx", "fileUrl": "https://x/高价值.xlsx"},
+            {"prefix": "超级新品", "fileName": "超级新品.xlsx", "fileUrl": "https://x/超级新品.xlsx"},
+            {"prefix": "全量", "fileName": "全量.xlsx", "fileUrl": "https://x/全量.xlsx"},
+            {"prefix": "优选", "why": "接口超时"},        # 没拿到 fileUrl
+        ]}
+        ok, detail = engine.finish_flywheel_export(self.c, row, {"state": "ok", "facts": facts},
+                                                   download=lambda url: files[url])
+        self.assertTrue(ok, detail)
+        self.assertIn("跳过空表", detail)
+        self.assertIn("没拿到文件 优选", detail)
+        self.assertEqual(self.c.execute("SELECT status FROM rpa_queue WHERE rpa_id=?",
+                                        (rpa_id,)).fetchone()["status"], "done")
+        text = flywheel_inputs.categories_path(db.DATA / "flywheel", SHOP, self.day)\
+            .read_text(encoding="utf-8")
+        self.assertEqual(flywheel_inputs.read_categories(text, include_all=True),
+                         {"100001": ["搜推高价值"], "100005": []})
+
+    def test_partial_export_does_not_shrink_existing_snapshot(self):
+        """缺「全量」那张时合并出来的只有几百个商品 —— 不能覆盖当天已有的全店快照。"""
+        flywheel.write_categories(SHOP, self.day, [
+            {"product_id": f"2000{i:02d}", "used_slots": 0, "max_slots": 9, "tags": []}
+            for i in range(20)])
+        path = flywheel_inputs.categories_path(db.DATA / "flywheel", SHOP, self.day)
+        before = path.read_text(encoding="utf-8")
+        rpa_id = engine.enqueue_flywheel_export(self.c, SHOP, self.day, shop_name="测试店",
+                                                platform_shop_id="183654511")
+        row = dict(self.c.execute("SELECT * FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone())
+        body = ("商品id,商品名称,商品类目,商品素材坑位,素材id\n"
+                "100001,品,女装,0/9,1000011\n").encode()
+        facts = {"exports": [{"prefix": "高价值", "fileName": "高价值.xlsx",
+                              "fileUrl": "https://x/a.xlsx"}]}
+        ok, detail = engine.finish_flywheel_export(self.c, row, {"state": "ok", "facts": facts},
+                                                   download=lambda url: body)
+        self.assertFalse(ok)
+        self.assertIn("缺「全量」", detail)
+        self.assertEqual(path.read_text(encoding="utf-8"), before)      # 快照原样保留
+        self.assertEqual(self.c.execute("SELECT status FROM rpa_queue WHERE rpa_id=?",
+                                        (rpa_id,)).fetchone()["status"], "failed")
+
+    def test_export_receipt_is_terminal_even_when_merge_blows_up(self):
+        """合并阶段抛任何异常也不能让回执 500：任务必须有终态，原因要写在回执里。"""
+        rpa_id = engine.enqueue_flywheel_export(self.c, SHOP, self.day, shop_name="测试店",
+                                                platform_shop_id="183654511")
+        row = dict(self.c.execute("SELECT * FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone())
+        body = ("商品id,商品名称,商品类目,商品素材坑位,素材id\n"
+                "100001,品,女装,0/9,1000011\n").encode()
+        facts = {"exports": [{"prefix": "高价值", "fileName": "高价值.xlsx",
+                              "fileUrl": "https://x/a.xlsx"}]}
+        with patch.object(flywheel, "merge_export_dir", side_effect=ValueError("合并炸了")):
+            ok, detail = engine.finish_flywheel_export(self.c, row,
+                                                       {"state": "ok", "facts": facts},
+                                                       download=lambda url: body)
+        self.assertFalse(ok)
+        self.assertIn("合并炸了", detail)
+        saved = self.c.execute("SELECT status, result FROM rpa_queue WHERE rpa_id=?",
+                               (rpa_id,)).fetchone()
+        self.assertEqual(saved["status"], "failed")
+        self.assertIn("合并炸了", json.loads(saved["result"])["message"])
+
+    def test_publish_actions_share_one_lane(self):
+        """2026-12-23 用户拍板：发布类动作一律串行。
+        搜推图文（soutui_image）并入 lane=video，和光合发布（content_publish）同一条通道，
+        生图通道（lane=image）再也领不到发布类任务 —— 避免两条通道抢前台、互相关页。"""
+        self.assertIn("soutui_image", engine.LANE_ACTIONS["soutui"])
+        self.assertIn("soutui_image", engine.VIDEO_LANE_ACTIONS)
+        self.assertIn("content_publish", engine.VIDEO_LANE_ACTIONS)
+        stamp = db.now()
+        for rpa_id, action in (("a", "soutui_image"), ("b", "content_publish"),
+                               ("c", "collect_product")):
+            self.c.execute("INSERT INTO rpa_queue VALUES (?, '', ?, ?, '{}', 'queued',"
+                           " NULL, '', '{}', ?, ?)", (rpa_id, SHOP, action, stamp, stamp))
+        first = engine.claim_rpa(self.c, shop_id=SHOP, lane="image", exact_images=True)
+        self.assertEqual(first["action"], "collect_product")      # 生图通道只领到采集
+        self.assertIsNone(engine.claim_rpa(self.c, shop_id=SHOP, lane="image", exact_images=True))
+        second = engine.claim_rpa(self.c, shop_id=SHOP, lane="video", exact_images=True)
+        self.assertEqual(second["action"], "soutui_image")
+        third = engine.claim_rpa(self.c, shop_id=SHOP, lane="video", exact_images=True)
+        self.assertEqual(third["action"], "content_publish")
+
     def test_auto_intake_asks_for_export_not_item_list(self):
         """自动排期没有当天快照时，派的是「导出数据」（download.task.*），不是会被限流的列表接口。"""
         rpa_id = engine.enqueue_flywheel_export(self.c, SHOP, self.day, shop_name="测试店",
