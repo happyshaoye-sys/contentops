@@ -836,6 +836,12 @@ async function runItem(item) {
     await runFlywheelCategories(item, config, payload);
     return;
   }
+  if (item.action === "flywheel_export") {
+    // 2026-12-23：素材中心「导出数据」——按分类条件调 download.task.create / status，
+    // 拿到 fileUrl 回传中台下载（不碰会被限流的 item.list）
+    await runFlywheelExport(item, config, payload);
+    return;
+  }
   if (item.action === "flywheel_cate_probe") {
     // 诊断：开素材管理页，勾上一个分类，把页面自己发的请求抓下来（看分类筛选参数长什么样）
     await runFlywheelCateProbe(item, config, payload);
@@ -12809,6 +12815,119 @@ async function runFlywheelCategories(item, config, payload) {
   } finally {
     if (tab?.id) await chrome.tabs.remove(tab.id).catch(() => {});
   }
+}
+
+/** 图文飞轮 · 素材中心「导出数据」（2026-12-23 attach 抓包实测的两个 mtop 接口）：
+ *   ① mtop.taobao.guangguang.creator.download.task.create
+ *        data = {scene:"search_rcmd_material_data",
+ *                params:"{pageNo:1,pageSize:10,condition:'<分类条件>',statWindow:'1d'}",
+ *                source:"qn_material_center"} → model.taskId
+ *   ② mtop.taobao.guangguang.creator.download.task.status  data = {taskId, source}
+ *        status 0（排队）→ 1（生成中）→ 完成时直接给 fileName + fileUrl
+ *        （fileUrl 是约 2 分钟过期的签名 OSS 链接，中台拿到立刻下载）
+ * 导出**不碰** mtop.taobao.feeds.material.item.list，所以不会触发「亲，访问太频繁」。
+ * 全量那张表最大（1.4 MB）生成得最慢，单独给更长的等待。
+ */
+async function runFlywheelExport(item, config, payload) {
+  let tab;
+  try {
+    const exports = Array.isArray(payload.exports) && payload.exports.length
+      ? payload.exports
+      : [{prefix: "高价值", condition: '{"highValue":1}'},
+         {prefix: "优选", condition: '{"shopRecommend":1}'},
+         {prefix: "重点", condition: '{"tags":["highValueNeedSa"]}'},
+         {prefix: "超级新品", condition: '{"super":1}'},
+         {prefix: "全量", condition: "{}"}];
+    tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
+    const loaded = await waitForTab(tab.id, 25000);
+    if (!samePath(loaded.url, FLYWHEEL_SLOTS_PAGE)) {
+      throw new Error("没有进入素材管理列表，请检查执行端所在浏览器的千牛登录");
+    }
+    const [entry] = await chrome.scripting.executeScript({
+      target: {tabId: tab.id}, world: "MAIN",
+      args: [exports, 2500, 300000],
+      func: flywheelExportPage,
+    });
+    const result = (entry && entry.result) || {};
+    if (result.error) throw new Error(result.error);
+    const done = (result.exports || []).filter((one) => one.fileUrl);
+    await report(config, item.rpa_id, {
+      state: done.length ? "ok" : "failed",
+      message: `导出完成 ${done.length}/${(result.exports || []).length} 张表`
+        + (result.error ? `（${String(result.error).slice(0, 80)}）` : ""),
+      facts: {exports: result.exports || [], shop: result.shop || ""},
+    });
+  } catch (error) {
+    await report(config, item.rpa_id, {
+      state: "failed", message: `素材中心导出失败：${String(error.message || error).slice(0, 200)}`,
+    });
+  } finally {
+    if (tab?.id) await chrome.tabs.remove(tab.id).catch(() => {});
+  }
+}
+
+/** 注入页面：逐个条件 create → 轮询 status 到拿到 fileUrl → 回传列表。 */
+function flywheelExportPage(exports, pollMs, totalMs) {
+  return new Promise((resolve) => {
+    const lib = (window.lib && window.lib.mtop) || window.mtop;
+    if (!lib || typeof lib.request !== "function") {
+      resolve({error: "页面里没有 lib.mtop（素材中心还没加载完或被登出）", exports: []});
+      return;
+    }
+    const shopOf = () => ((document.querySelector('[class^="shopName--"],[class*="shopName--"]') || {}).innerText || "").trim();
+    const call = (api, data, timeout) => new Promise((done) => {
+      const timer = setTimeout(() => done({ok: false, why: "接口超时"}), timeout + 5000);
+      lib.request({api, v: "1.0", data, type: "GET", dataType: "json", timeout})
+        .then((res) => {
+          clearTimeout(timer);
+          const model = (res && res.data && (res.data.model || res.data)) || null;
+          done(model ? {ok: true, model} : {ok: false, why: "没有返回 model"});
+        })
+        .catch((error) => {
+          clearTimeout(timer);
+          const ret = error && error.ret ? (Array.isArray(error.ret) ? error.ret.join("|") : String(error.ret)) : "";
+          done({ok: false, why: ret || String((error && (error.message || error)) || "无返回")});
+        });
+    });
+    const paused = (ms) => new Promise((done) => setTimeout(done, ms));
+    (async () => {
+      const out = [];
+      const deadline = Date.now() + totalMs;
+      for (const item of exports) {
+        const record = {prefix: item.prefix, condition: item.condition};
+        try {
+          const created = await call("mtop.taobao.guangguang.creator.download.task.create", {
+            scene: "search_rcmd_material_data",
+            params: JSON.stringify({pageNo: 1, pageSize: 10, condition: item.condition, statWindow: "1d"}),
+            source: "qn_material_center",
+          }, 20000);
+          if (!created.ok) { record.why = created.why; out.push(record); continue; }
+          record.taskId = created.model.taskId;
+          let finished = false;
+          while (Date.now() < deadline) {
+            await paused(pollMs);
+            const status = await call("mtop.taobao.guangguang.creator.download.task.status", {
+              taskId: record.taskId, source: "qn_material_center",
+            }, 20000);
+            if (!status.ok) { record.why = status.why; continue; }
+            const model = status.model || {};
+            record.status = model.status;
+            if (model.fileUrl) {
+              record.fileName = model.fileName || `${item.prefix}.xlsx`;
+              record.fileUrl = model.fileUrl;
+              finished = true;
+              break;
+            }
+          }
+          if (!finished) record.why = record.why || "等生成超时";
+        } catch (error) {
+          record.why = String((error && error.message) || error).slice(0, 100);
+        }
+        out.push(record);
+      }
+      resolve({exports: out, shop: shopOf()});
+    })();
+  });
 }
 
 /** 诊断：开素材管理页 → 挂上 mtop/XHR/fetch 的钩子 → 点一个分类勾选框 → 把页面自己发的

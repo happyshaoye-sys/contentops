@@ -674,6 +674,60 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual([item["product_id"] for item in plan["products"]], ["100001"])
         del original_now
 
+    def test_export_receipt_downloads_tables_and_merges_into_snapshot(self):
+        """2026-12-23：素材中心「导出数据」——扩展只回 fileUrl，中台下载落盘再合并成当天快照。"""
+        self.assertEqual([prefix for prefix, _ in flywheel.EXPORT_CONDITIONS],
+                         ["高价值", "优选", "重点", "超级新品", "全量"])
+        self.assertEqual(dict(flywheel.EXPORT_CONDITIONS)["重点"], '{"tags":["highValueNeedSa"]}')
+        self.assertEqual(dict(flywheel.EXPORT_CONDITIONS)["全量"], "{}")
+        rpa_id = engine.enqueue_flywheel_export(self.c, SHOP, self.day, shop_name="测试店",
+                                                platform_shop_id="183654511")
+        row = dict(self.c.execute("SELECT * FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone())
+        head = "商品id,商品名称,商品类目,商品素材坑位,素材id\n"
+
+        def body(rows):
+            return (head + "".join(f"{pid},品{pid},女装,{slot},{pid}1\n" for pid, slot in rows)).encode()
+
+        files = {
+            "https://x/高价值.xlsx": ("高价值.xlsx", body([("100001", "0/9"), ("100002", "9/9")])),
+            "https://x/重点.xlsx": ("重点.xlsx", body([("100001", "0/9"), ("100003", "3/9")])),
+            "https://x/全量.xlsx": ("全量.xlsx", body([("100001", "0/9"), ("100002", "9/9"),
+                                                     ("100003", "3/9"), ("100004", "5/9")])),
+        }
+        facts = {"exports": [
+            {"prefix": "高价值", "fileName": "高价值.xlsx", "fileUrl": "https://x/高价值.xlsx"},
+            {"prefix": "重点", "fileName": "重点.xlsx", "fileUrl": "https://x/重点.xlsx"},
+            {"prefix": "全量", "fileName": "全量.xlsx", "fileUrl": "https://x/全量.xlsx"},
+        ]}
+        ok, detail = engine.finish_flywheel_export(
+            self.c, row, {"state": "ok", "facts": facts},
+            download=lambda url: files[url][1])
+        self.assertTrue(ok, detail)
+        path = flywheel_inputs.categories_path(db.DATA / "flywheel", SHOP, self.day)
+        text = path.read_text(encoding="utf-8")
+        categories = flywheel_inputs.read_categories(text, include_all=True)
+        self.assertEqual(categories["100001"], ["搜推高价值", "重点待新增精选素材"])
+        self.assertEqual(categories["100003"], ["重点待新增精选素材"])
+        self.assertEqual(categories["100004"], [])
+        self.assertEqual(flywheel_inputs.read_slots(text, allow_same_slots=True),
+                         {"100001": 9, "100002": 0, "100003": 6, "100004": 4})
+        # 导出文件按分类前缀存到 export/ 目录
+        saved = sorted(item.name for item in flywheel.export_dir(SHOP, self.day).iterdir())
+        self.assertTrue(any(name.startswith("高价值-") for name in saved))
+        self.assertTrue(any(name.startswith("全量-") for name in saved))
+
+    def test_auto_intake_asks_for_export_not_item_list(self):
+        """自动排期没有当天快照时，派的是「导出数据」（download.task.*），不是会被限流的列表接口。"""
+        rpa_id = engine.enqueue_flywheel_export(self.c, SHOP, self.day, shop_name="测试店",
+                                                platform_shop_id="183654511")
+        action = self.c.execute("SELECT action FROM rpa_queue WHERE rpa_id=?",
+                                (rpa_id,)).fetchone()["action"]
+        self.assertEqual(action, "flywheel_export")
+        payload = json.loads(self.c.execute("SELECT payload FROM rpa_queue WHERE rpa_id=?",
+                                            (rpa_id,)).fetchone()["payload"])
+        self.assertEqual([item["prefix"] for item in payload["exports"]],
+                         ["高价值", "优选", "重点", "超级新品", "全量"])
+
     def test_material_export_csv_is_converted_into_a_snapshot(self):
         """2026-12-22：素材中心「导出数据」拿到的「高价值-搜推素材数据经营数据_….csv」不是中台格式，
         手工传到「商品分类 CSV（兜底）」原来直接报「缺少列：搜推高价值」。

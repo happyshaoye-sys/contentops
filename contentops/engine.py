@@ -2104,6 +2104,76 @@ def enqueue_flywheel_categories(connection, shop_id, day, *, shop_name, platform
     return rpa_id
 
 
+def enqueue_flywheel_export(connection, shop_id, day, *, shop_name, platform_shop_id, automatic=True):
+    """素材中心「导出数据」：扩展按 5 个分类条件各建一次导出任务，拿到 fileUrl 回传，中台下载落盘。
+
+    2026-12-23 抓包确认：走 download.task.create/status 两个接口，不碰会被限流的 item.list。
+    """
+    recent = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")
+    existing = connection.execute(
+        "SELECT rpa_id FROM rpa_queue WHERE shop_id=? AND action='flywheel_export'"
+        " AND json_extract(payload,'$.day')=? AND (status IN ('queued','claimed') OR (? AND updated_at>=?))"
+        " ORDER BY created_at DESC LIMIT 1", (shop_id, day, automatic, recent)).fetchone()
+    if existing:
+        return existing["rpa_id"]
+    rpa_id = uuid4().hex
+    payload = {"shop_id": shop_id, "day": day, "shop_name": shop_name,
+               "platform_shop_id": platform_shop_id,
+               "exports": [{"prefix": prefix, "condition": condition}
+                           for prefix, condition in flywheel.EXPORT_CONDITIONS]}
+    stamp = db.now()
+    connection.execute(
+        "INSERT INTO rpa_queue VALUES (?, '', ?, 'flywheel_export', ?, 'queued', NULL, '', '{}', ?, ?)",
+        (rpa_id, shop_id, json.dumps(payload, ensure_ascii=False), stamp, stamp))
+    return rpa_id
+
+
+def _download(url, timeout=60):
+    """下载导出文件（OSS 签名链接，约 2 分钟过期，必须在拿到后马上取）。"""
+    import urllib.request
+
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        return response.read()
+
+
+def finish_flywheel_export(connection, row, result, *, download=None):
+    """收导出回执：把每张表的 fileUrl 下载下来，按前缀存盘，再合并成当天 categories.csv。"""
+    payload = json.loads(row["payload"] or "{}")
+    facts = result.get("facts") or {}
+    ok = result.get("state") == "ok"
+    detail = str(result.get("message") or "")
+    if str(row.get("status") or "") == "cancelled":
+        detail = "导出任务已取消，回执不再落盘"
+    elif ok:
+        exports = [item for item in (facts.get("exports") or []) if item.get("fileUrl")]
+        fetch = download or _download
+        saved, failed = [], []
+        for item in exports:
+            prefix = str(item.get("prefix") or "全量")
+            try:
+                saved.append(flywheel.save_export_file(
+                    row["shop_id"], str(payload.get("day") or ""), prefix,
+                    item.get("fileName") or f"{prefix}.xlsx", fetch(item["fileUrl"])))
+            except Exception as error:  # noqa: BLE001 - 单张失败不拖累其它
+                failed.append(f"{prefix}：{str(error)[:60]}")
+        merged = flywheel.merge_export_dir(row["shop_id"], str(payload.get("day") or ""))
+        if merged:
+            detail = (f"导出 {len(saved)} 张表（{'+'.join(merged['sources'])}）→ "
+                      f"读到 {merged['rows']} 个商品、{merged['slots']} 个坑位")
+            ok = True
+        else:
+            ok = False
+            detail = (f"导出表下载了 {len(saved)} 张，但合并不出商品" +
+                      (f"；失败 {len(failed)} 张：{'；'.join(failed)}" if failed else ""))
+    receipt = {"state": "ok" if ok else "failed", "message": detail}
+    connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
+                       ("done" if ok else "failed", json.dumps(receipt, ensure_ascii=False),
+                        db.now(), row["rpa_id"]))
+    db.log(connection, row["shop_id"], "rpa", "图文飞轮 · 导出数据",
+           "成功" if ok else "失败", detail=detail[:300])
+    return ok, detail[:200]
+
+
 def finish_flywheel_categories(connection, row, result):
     payload = json.loads(row["payload"])
     facts = result.get("facts") or {}
@@ -2754,6 +2824,8 @@ def finish_rpa(connection, rpa_id, result):
         return finish_flywheel_slots(connection, dict(row), result)
     if row["action"] == "flywheel_categories":
         return finish_flywheel_categories(connection, dict(row), result)
+    if row["action"] == "flywheel_export":
+        return finish_flywheel_export(connection, dict(row), result)
     if row["action"] == "page_mtop":
         return finish_page_mtop(connection, dict(row), result)
     if row["action"] == "flywheel_cate_probe":

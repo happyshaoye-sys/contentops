@@ -219,6 +219,7 @@ export async function render(root, ctx) {
         <summary>在线拉取分类和坑位</summary>
         <div class="card-body grid">
           <div class="toolbar">
+            <button class="btn" type="button" data-act="fw-export">导出数据（推荐，不碰列表接口）</button>
             <button class="btn" type="button" data-act="fw-categories">拉素材分类</button>
             <span class="hint" data-fw-online-status role="status"></span>
           </div>
@@ -444,6 +445,28 @@ export async function render(root, ctx) {
         }
         draft.preview = preview;
         draft.selected.clear();
+      } else if (action === "fw-export") {
+        // 2026-12-23：素材中心「导出数据」（download.task.create/status 两个接口，5 张表），
+        // 不碰会被限流的列表接口；扩展只回 fileUrl，中台下载落盘并合并成当天快照
+        const result = await api.post("/api/flywheel/export", { shop, day: draft.day });
+        toast(result.message || "已排队导出", "ok");
+        draft.preview = null;
+        const end = Date.now() + 12 * 60 * 1000;
+        const taskUrl = `/api/flywheel/categories/${encodeURIComponent(result.rpa_id)}?shop=${encodeURIComponent(shop)}`;
+        while (section.isConnected && Date.now() < end) {
+          const task = await api.get(taskUrl);
+          if (task.status === "failed" || task.status === "cancelled") {
+            await refresh();
+            throw new Error(task.message || "素材中心导出未完成");
+          }
+          if (task.status === "done") {
+            toast(task.message, "ok");
+            await refresh();
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 4000));
+        }
+        if (section.isConnected) toast("导出仍在后台进行", "warn");
       } else if (action === "fw-categories") {
         // 把当前选的 GMV 截止日/范围带上：拉的是「这个窗口里 GMV 达标的商品」的标签和坑位
         // 省电模式（2026-12-22 被限流之后加的）：跳过四分类筛选，只要 36 个请求

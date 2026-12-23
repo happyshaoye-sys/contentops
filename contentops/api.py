@@ -1329,12 +1329,36 @@ def flywheel_categories():
                    products=len(product_ids), threshold=str(threshold) if threshold != "" else "")
 
 
+@bp.post("/api/flywheel/export")
+def flywheel_export():
+    """素材中心「导出数据」：扩展调 download.task.create/status（5 张表），中台下载落盘合并。
+
+    2026-12-23 抓包确认：这两个接口跟会被限流的 item.list 不是一回事。
+    """
+    payload = json_payload()
+    shop = payload.get("shop")
+    with db.connect() as connection:
+        try:
+            scope = flywheel.validate_shop(connection, shop)
+            day = flywheel.validate_day(payload.get("day") or flywheel.business_day())
+            if day != flywheel.business_day():
+                raise ValueError("素材中心只能导出当前业务日的分类快照")
+            rpa_id = engine.enqueue_flywheel_export(connection, shop, day, **scope)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    engine.wake()
+    return jsonify(ok=True, rpa_id=rpa_id,
+                   message="已排队导出素材中心 5 张表（高价值/优选/重点/超级新品/全量），"
+                           "每张约 1 分钟（全量最慢），完成后自动合并成当天分类快照")
+
+
 @bp.get("/api/flywheel/categories/<rpa_id>")
 def flywheel_categories_result(rpa_id):
     shop = request.args.get("shop")
     with db.connect() as connection:
         row = connection.execute("SELECT status,result FROM rpa_queue WHERE shop_id=? AND rpa_id=?"
-                                 " AND action='flywheel_categories'", (shop, rpa_id)).fetchone()
+                                 " AND action IN ('flywheel_categories','flywheel_export')",
+                                 (shop, rpa_id)).fetchone()
     if not row:
         return jsonify(error="找不到分类读取任务"), 404
     receipt = json.loads(row["result"])

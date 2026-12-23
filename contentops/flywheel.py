@@ -435,6 +435,77 @@ def local_export_files(folders=None, *, defaults=True):
     return [path for path, _ in sorted(seen.items(), key=lambda item: -item[1])]
 
 
+# ---------------------------------------------------------------- 素材中心「导出数据」（2026-12-23 attach 抓包实测）
+# 运营每天在素材中心一个一个点标签再点「导出数据」，四张表放 09-搜索坑位\<MMDD>\。
+# 抓包确认：导出走的是两个独立 mtop 接口（**不是**那个会被限流的 item.list）：
+#   ① mtop.taobao.guangguang.creator.download.task.create
+#        data = {scene:"search_rcmd_material_data",
+#                params:"{pageNo:1,pageSize:10,condition:'<分类条件>',statWindow:'1d'}",
+#                source:"qn_material_center"}  → model.taskId
+#   ② mtop.taobao.guangguang.creator.download.task.status  data = {taskId, source}
+#        status 0（排队）→ 1（生成中）→ 完成时没有 status，直接给 fileName + fileUrl
+#        （fileUrl 是带签名的 OSS 链接，约 2 分钟过期 → 必须马上下载）
+# 页面拿到 fileUrl 后自己 <a download> 点一下；文件名不带分类前缀 → 落盘时按前缀重命名。
+EXPORT_CONDITIONS = (
+    ("高价值", '{"highValue":1}'),
+    ("优选", '{"shopRecommend":1}'),
+    ("重点", '{"tags":["highValueNeedSa"]}'),
+    ("超级新品", '{"super":1}'),
+    ("全量", "{}"),          # 全量最大（1.4 MB），生成得最慢
+)
+
+
+def export_dir(shop, day):
+    """当天导出文件落盘目录：data/flywheel/<店铺>/<业务日>/export/"""
+    gmv_path, _ = flywheel_inputs.daily_paths(db.DATA / "flywheel", shop, validate_day(day))
+    return gmv_path.parent / "export"
+
+
+def save_export_file(shop, day, prefix, file_name, data):
+    """存一份导出表（按分类前缀重命名：高价值-搜推素材数据经营数据_….xlsx）。"""
+    name = str(file_name or "export.xlsx").replace("/", "_").replace("\\", "_")[:120]
+    target = export_dir(shop, day) / f"{prefix}-{name}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return target
+
+
+def merge_export_dir(shop, day, *, write=True):
+    """把当天 export 目录里的几张导出表合并成 categories.csv（标签按文件名前缀）。"""
+    folder = export_dir(shop, day)
+    if not folder.is_dir():
+        return {}
+    latest = {}
+    for path in sorted(folder.glob("*"), key=lambda item: item.stat().st_mtime, reverse=True):
+        if not path.is_file():
+            continue
+        tag = flywheel_inputs._export_tag(path.name)
+        if tag in latest:          # 同一分类只取最新的一份
+            continue
+        latest[tag] = path
+    items, sources = [], []
+    for tag, path in latest.items():
+        try:
+            text = flywheel_inputs.categories_text_from_bytes(path.read_bytes(), path.name)
+        except (OSError, ValueError):
+            continue
+        items.append((text, path.name))
+        sources.append(path.name)
+    if not items:
+        return {}
+    merged = (flywheel_inputs.merge_material_exports(items) if len(items) > 1
+              else flywheel_inputs.convert_material_export(items[0][0], file_name=items[0][1]))
+    rows = len(flywheel_inputs.read_categories(merged, include_all=True))
+    slots = len(flywheel_inputs.read_slots(merged, allow_same_slots=True))
+    if not rows:
+        return {}
+    if write:
+        target = flywheel_inputs.categories_path(db.DATA / "flywheel", shop, validate_day(day))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(merged, encoding="utf-8")
+    return {"sources": sources, "rows": rows, "slots": slots, "text": merged}
+
+
 def _export_batch(files):
     """同一次导出的几张表 = 同一个日期串（没有日期串就同一个目录）。"""
     if not files:
@@ -594,8 +665,10 @@ def intake():
                 if not path.exists():
                     from . import engine
 
-                    engine.enqueue_flywheel_categories(connection, shop, day, **scope)
-                    _source_errors[shop, day] = "等待扩展读取素材中心的商品分类"
+                    # 2026-12-23：先走「导出数据」两条接口（download.task.create/status），
+                    # 不碰会被限流的 item.list；导出回来合并成 categories.csv。
+                    engine.enqueue_flywheel_export(connection, shop, day, **scope)
+                    _source_errors[shop, day] = "等待扩展导出素材中心数据（5 张表）"
                     continue
                 text = path.read_text(encoding="utf-8-sig")
                 # 自动排期用「全量」商品池（含没打标签的），再按 GMV 从高到低取前 200 个
