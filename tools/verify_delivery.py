@@ -266,6 +266,17 @@ def main() -> int:
          "扩展：识别「访问太频繁」限流并立刻停手"),
         ("product-page-extension/background.js", "flywheelBlockedMessage",
          "扩展：限流时给出可读的停止原因"),
+        # 2026-12-23：素材中心「导出数据」走 download.task.create/status 两个接口，不碰会被限流的
+        # item.list。按钮放在「商品分类和坑位」的可见区（原来藏在折叠面板里，运营找不到）
+        ("contentops/flywheel.py", "EXPORT_CONDITIONS", "图文飞轮：导出 5 张表（高价值/优选/重点/新品/全量）"),
+        ("contentops/flywheel.py", "def merge_export_dir", "图文飞轮：导出表按分类前缀合并成当天快照"),
+        ("contentops/engine.py", "def enqueue_flywheel_export", "图文飞轮：导出任务入队"),
+        ("contentops/engine.py", "def finish_flywheel_export", "图文飞轮：导出回执下载落盘"),
+        ("contentops/api.py", '@bp.post("/api/flywheel/export")', "图文飞轮：导出数据接口"),
+        ("product-page-extension/background.js", "flywheelExportPage", "扩展：导出数据注入脚本"),
+        ("web/js/views/textFlywheel.js", 'data-act="fw-export"', "图文飞轮：页面导出数据按钮"),
+        ("web/js/views/textFlywheel.js", "旧方式：逐个商品拉取分类和坑位",
+         "图文飞轮：旧拉取面板降级为折叠的「旧方式」"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

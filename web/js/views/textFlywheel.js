@@ -184,8 +184,9 @@ export async function render(root, ctx) {
               ${fileField("商品分类和坑位（CSV 或 XLSX）", "categories", draft,
                 "优先上传素材中心导出的原始 XLSX。使用 CSV 时，商品 ID 须保留完整数字，快照表还需包含分类标签和空余坑位。")}
               <div class="toolbar">
+                <button class="btn btn-primary" type="button" data-act="fw-export">导出数据（推荐）</button>
                 <button class="btn" type="button" data-act="fw-slot-preview">核对坑位</button>
-                <small class="hint">按商品 ID 汇总空位，无需 GMV。</small>
+                <small class="hint">导出走素材中心的「导出数据」接口（5 张表，约 5 分钟），不碰会被限流的列表接口；完成后自动变成当天快照。</small>
               </div>
             </div>
             ${fileField("商品 GMV（CSV 或 Excel）", "gmv", draft,
@@ -216,10 +217,9 @@ export async function render(root, ctx) {
       <div data-fw-slot-summary hidden></div>
       <div data-fw-preview hidden></div>
       <details class="steps">
-        <summary>在线拉取分类和坑位</summary>
+        <summary>旧方式：逐个商品拉取分类和坑位</summary>
         <div class="card-body grid">
           <div class="toolbar">
-            <button class="btn" type="button" data-act="fw-export">导出数据（推荐，不碰列表接口）</button>
             <button class="btn" type="button" data-act="fw-categories">拉素材分类</button>
             <span class="hint" data-fw-online-status role="status"></span>
           </div>
@@ -274,6 +274,8 @@ export async function render(root, ctx) {
       : "拉取结果保存为当天快照";
     section.querySelector('[data-act="fw-preview"]').disabled = busy || !dated;
     section.querySelector('[data-act="fw-slot-preview"]').disabled = busy;
+    const exportButton = section.querySelector('[data-act="fw-export"]');
+    if (exportButton) exportButton.disabled = busy || draft.day !== status.day;
     const rows = selectedProducts();
     const startButton = previewHost.querySelector('[data-act="fw-start"]');
     if (startButton) {
