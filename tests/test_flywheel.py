@@ -596,8 +596,9 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual((groups["first"]["products"], groups["first"]["count"]), (2, 8))
         self.assertEqual((groups["second"]["products"], groups["second"]["count"]), (2, 6))
 
-    def test_auto_run_caps_at_300_products_sorted_by_gmv(self):
-        """2026-12-23 运营：图文飞轮自动运行时按 GMV 排序，每次最多 300 个商品。"""
+    def test_auto_run_caps_at_200_products_sorted_by_gmv(self):
+        """2026-12-23 运营：自动排期按 GMV 排序、每次最多 200 个商品（与手动一致）；
+        GMV 不等，用最近 7 天已入库的。"""
         categories, slots, rows = {}, {}, []
         for index in range(320):
             pid = f"{100000 + index}"
@@ -617,13 +618,61 @@ class FlywheelTests(unittest.TestCase):
         self.assertTrue(result)
         saved = json.loads(self.c.execute(
             "SELECT plan FROM flywheel_days WHERE shop_id=? AND day=?", (SHOP, self.day)).fetchone()["plan"])
-        self.assertEqual(flywheel.AUTO_MAX_PRODUCTS, 300)
-        self.assertEqual(len(saved["products"]), 300)
-        self.assertEqual(saved["deferred_products"], 20)
-        # 按 GMV 从高到低：100000（1000 元）在最前，100300 排在最后
+        self.assertEqual(flywheel.AUTO_MAX_PRODUCTS, 200)
+        self.assertEqual(len(saved["products"]), 200)
+        self.assertEqual(saved["deferred_products"], 120)
+        # 按 GMV 从高到低：100000（1000 元）在最前
         self.assertEqual(saved["products"][0]["product_id"], "100000")
-        self.assertEqual(saved["products"][-1]["product_id"], "100299")
         self.assertEqual([row["gmv"] for row in saved["products"][:3]], ["1000", "999", "998"])
+
+    def test_auto_schedule_waits_for_19_oclock_and_uses_rolling_seven_days(self):
+        """北京时间 19 点前不自动排期；到点后 GMV 不等 —— 用最近 7 天已入库的（有多少算多少）。"""
+        from contextlib import contextmanager
+        from datetime import datetime as _dt, timedelta as _td
+
+        self.assertEqual((flywheel.AUTO_RUN_HOUR, flywheel.AUTO_GMV_DAYS,
+                          flywheel.AUTO_MAX_PRODUCTS), (19, 7, 200))
+        day = flywheel.business_day()
+        two_days_ago = (date.fromisoformat(day) - _td(days=2)).isoformat()
+        flywheel.write_categories(SHOP, day, [
+            {"product_id": "100001", "used_slots": 0, "max_slots": 9, "tags": []}])
+        flywheel._store_gmv(self.c, SHOP, two_days_ago,
+                            [(two_days_ago, {"100001": Decimal("900")})])
+        flywheel.set_auto(self.c, SHOP, True)
+        self.c.commit()
+
+        @contextmanager
+        def fake_connect(*_args, **_kwargs):
+            yield self.c
+
+        original_now = flywheel.datetime
+
+        def make_now(moment):
+            class _Now(_dt):
+                @classmethod
+                def now(cls, tz=None):
+                    return moment.astimezone(tz) if tz else moment
+            return _Now
+
+        with patch.object(flywheel.db, "connect", fake_connect), \
+                patch.object(flywheel, "datetime", make_now(_dt(2026, 12, 23, 10, 0,
+                                                               tzinfo=flywheel.CHINA_TZ))):
+            flywheel._next_intake = 0.0
+            self.assertFalse(flywheel.intake())        # 19 点前：不排
+        self.assertIsNone(self.c.execute(
+            "SELECT 1 FROM flywheel_days WHERE shop_id=? AND day=?", (SHOP, day)).fetchone())
+
+        with patch.object(flywheel.db, "connect", fake_connect), \
+                patch.object(flywheel, "datetime", make_now(_dt(2026, 12, 23, 19, 30,
+                                                               tzinfo=flywheel.CHINA_TZ))):
+            flywheel._next_intake = 0.0
+            self.assertTrue(flywheel.intake())         # 到点：排
+        plan = json.loads(self.c.execute("SELECT plan FROM flywheel_days WHERE shop_id=? AND day=?",
+                                         (SHOP, day)).fetchone()["plan"])
+        self.assertEqual(plan["window"]["days"], 7)
+        self.assertEqual(plan["window"]["end"], two_days_ago)
+        self.assertEqual([item["product_id"] for item in plan["products"]], ["100001"])
+        del original_now
 
     def test_material_export_csv_is_converted_into_a_snapshot(self):
         """2026-12-22：素材中心「导出数据」拿到的「高价值-搜推素材数据经营数据_….csv」不是中台格式，

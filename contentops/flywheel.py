@@ -18,10 +18,11 @@ CHINA_TZ = timezone(timedelta(hours=8))
 PUBLISH_MODE = "flywheel_soutui"
 GMV_DAYS_LIMIT = 90
 SLOT_PROBE_MAX = 300
-# 2026-12-23 运营：「图文飞轮自动运行时按照 GMV 排序每次最多 300 个」。
-# 自动排期（intake → queue_day(automatic=True)）一次最多建 300 个商品的批次，
-# 排序沿用方案 A：先「搜推高价值 ∪ 重点待新增」、再全量，组内按 GMV 从高到低。
-AUTO_MAX_PRODUCTS = 300
+# 2026-12-23 运营：「图文飞轮自动运行时按照 GMV 排序每次最多 300 个」→ 随后改成「自动排期
+# 每次最多 200 个商品，与手动保持一致；GMV 不等，有多少是多少，用最近 7 天；执行时间北京时间 19 点」。
+AUTO_MAX_PRODUCTS = 200
+AUTO_RUN_HOUR = 19          # 北京时间 19 点之后才自动排期
+AUTO_GMV_DAYS = 7           # 自动排期用最近 7 天已入库的 GMV（有多少算多少，不等待）
 TAGGED_MIN_GMV = Decimal("500")
 SLOT_CHECK_MAX_AGE = timedelta(minutes=5)
 # 「拉素材分类」一次要打 45 个素材中心请求（2026-12-21 实测 40 秒），当天拉一次就够了。
@@ -560,12 +561,18 @@ def set_auto(connection, shop, auto):
 
 
 def intake():
-    """服务运行期间重复检查当天落地文件，一次业务日只提交一份计划。"""
+    """服务运行期间重复检查当天落地文件，一次业务日只提交一份计划。
+
+    2026-12-23 运营口径：**北京时间 19 点之后**才自动排期；最多 200 个商品（与手动一致）；
+    GMV 不等 —— 用最近 7 天已入库的（有多少算多少，最新一天作为窗口右端）。
+    """
     global _next_intake
     if time.monotonic() < _next_intake:
         return False
     _next_intake = time.monotonic() + 60
     day = business_day()
+    if datetime.now(CHINA_TZ).hour < AUTO_RUN_HOUR:
+        return False        # 还没到点（北京时间 19 点）
     with db.connect() as connection:
         shops = [row[0] for row in connection.execute(
             "SELECT p.shop_id FROM flywheel_policy p WHERE p.auto=1 AND NOT EXISTS ("
@@ -576,11 +583,13 @@ def intake():
             with db.connect() as connection:
                 scope = validate_shop(connection, shop)
                 root = db.DATA / "flywheel"
-                gmv_day = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
-                gmv_path, _ = flywheel_inputs.daily_paths(root, shop, gmv_day)
-                if not gmv_path.exists() and not _gmv_window(connection, shop, gmv_day, 1)[1]["covered_days"]:
-                    raise ValueError(f"等待 {gmv_day} 的商品 GMV")
-                gmv = flywheel_inputs.read_gmv_file(gmv_path, day=gmv_day, days=1, shop=shop, **scope) if gmv_path.exists() else []
+                # GMV 不等：用最近 7 天已入库的，右端取库里最新的一天（今天没有就用昨天/前天…）
+                latest = connection.execute(
+                    "SELECT MAX(day) FROM flywheel_gmv WHERE shop_id=? AND day<=?",
+                    (shop, day)).fetchone()[0]
+                if not latest:
+                    raise ValueError("还没有已入库的商品 GMV")
+                gmv_day = str(latest)
                 path = flywheel_inputs.categories_path(root, shop, day)
                 if not path.exists():
                     from . import engine
@@ -589,12 +598,13 @@ def intake():
                     _source_errors[shop, day] = "等待扩展读取素材中心的商品分类"
                     continue
                 text = path.read_text(encoding="utf-8-sig")
-                # 2026-12-23：自动排期用「全量」商品池（含没打标签的），再按 GMV 从高到低取前 300 个
+                # 自动排期用「全量」商品池（含没打标签的），再按 GMV 从高到低取前 200 个
                 categories = flywheel_inputs.read_categories(text, include_all=True)
                 slots = (flywheel_inputs.read_slots(text, day=day, shop=shop, allow_same_slots=True, **scope)
                          if categories else {})
-                moved = bool(queue_day(connection, shop, day, gmv, slots, automatic=True,
-                                       categories=categories, gmv_day=gmv_day)) or moved
+                moved = bool(queue_day(connection, shop, day, [], slots, automatic=True,
+                                       categories=categories, gmv_day=gmv_day,
+                                       gmv_days=AUTO_GMV_DAYS)) or moved
         except (ValueError, OSError) as error:
             _source_errors[shop, day] = str(error) if isinstance(error, ValueError) else "等待当天的 GMV 和坑位快照"
         else:
