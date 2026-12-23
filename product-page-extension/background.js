@@ -12837,7 +12837,7 @@ async function runFlywheelCateProbe(item, config, payload) {
       state: "ok",
       message: `抓到 ${result.requests?.length || 0} 条请求（点了「${label}」）`,
       facts: {label, requests: result.requests || [], clicked: Boolean(result.clicked),
-        shop: result.shop || "", note: result.note || ""},
+        clickedTag: result.clickedTag || "", shop: result.shop || "", note: result.note || ""},
     });
   } catch (error) {
     await report(config, item.rpa_id, {
@@ -12856,7 +12856,7 @@ function flywheelCateCapturePage(label, waitMs, readyMs) {
       const text = typeof value === "string" ? value : String(value == null ? "" : value);
       return text.length > limit ? `${text.slice(0, limit)}…` : text;
     };
-    const note = (entry) => { if (requests.length < 80) requests.push(entry); };
+    const note = (entry) => { if (requests.length < 120) requests.push(entry); };
     const summary = (res) => {
       const model = res && res.data && (res.data.model || res.data);
       if (!model || !Array.isArray(model.data)) return "";
@@ -12898,10 +12898,11 @@ function flywheelCateCapturePage(label, waitMs, readyMs) {
       try {
         const url = (this.__fwCate && this.__fwCate.url) || "";
         const text = `${url} ${String(body == null ? "" : body)}`;
-        if (/mtop|h5api|material/i.test(text)) {
-          note({via: "xhr", method: (this.__fwCate || {}).method || "", url: clip(url, 1200),
-            body: clip(body, 1200)});
-        }
+        // 2026-12-23：只抓 mtop/h5api/material 会漏掉「导出数据」——它的地址可能是
+        // /export/… 或别的域名，所以这里把**所有** XHR 都记下来（上限 120 条）
+        note({via: /mtop|h5api|material/i.test(text) ? "xhr" : "xhr-all",
+          method: (this.__fwCate || {}).method || "", url: clip(url, 1200),
+          body: clip(body, 400)});
       } catch (error) { /* ignore */ }
       return sendOriginal.call(this, body);
     };
@@ -12913,17 +12914,36 @@ function flywheelCateCapturePage(label, waitMs, readyMs) {
         try {
           const url = typeof input === "string" ? input : String((input && input.url) || "");
           const body = String((init && init.body) || "");
-          if (/mtop|h5api|material/i.test(`${url} ${body}`)) {
-            note({via: "fetch", url: clip(url, 1200), body: clip(body, 1200)});
-          }
+          note({via: /mtop|h5api|material/i.test(`${url} ${body}`) ? "fetch" : "fetch-all",
+            url: clip(url, 1200), body: clip(body, 400)});
         } catch (error) { /* ignore */ }
         return fetchOriginal.apply(this, arguments);
       };
     }
+    // 导出也可能是「页面自己造一个 Blob 再点 <a download>」：这两步也记下来
+    const createObjectURLOriginal = URL.createObjectURL;
+    if (typeof createObjectURLOriginal === "function") {
+      URL.createObjectURL = function (blob) {
+        try {
+          note({via: "blob", url: `createObjectURL ${(blob && blob.size) || 0} 字节`
+            + ` ${String((blob && blob.type) || "")}`});
+        } catch (error) { /* ignore */ }
+        return createObjectURLOriginal.apply(this, arguments);
+      };
+    }
+    const anchorClickOriginal = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      try {
+        note({via: "anchor", url: clip(`${this.getAttribute("href") || ""} download=${this.getAttribute("download") || ""}`, 600)});
+      } catch (error) { /* ignore */ }
+      return anchorClickOriginal.apply(this, arguments);
+    };
     const restore = () => {
       XMLHttpRequest.prototype.open = openOriginal;
       XMLHttpRequest.prototype.send = sendOriginal;
       if (typeof fetchOriginal === "function") window.fetch = fetchOriginal;
+      if (typeof createObjectURLOriginal === "function") URL.createObjectURL = createObjectURLOriginal;
+      HTMLAnchorElement.prototype.click = anchorClickOriginal;
       for (const undo of hooked) { try { undo(); } catch (error) { /* ignore */ } }
     };
     // 点谁：label 写 "button:导出数据" 就点那个按钮，否则点同名的分类勾选框
@@ -12931,9 +12951,15 @@ function flywheelCateCapturePage(label, waitMs, readyMs) {
     const text = asButton ? String(label).slice("button:".length).trim() : String(label || "");
     const findBox = () => {
       if (asButton) {
-        return [...document.querySelectorAll("button,a,span,div")]
-          .filter((node) => node.getClientRects().length)
-          .find((node) => (node.innerText || "").trim() === text);
+        const all = [...document.querySelectorAll("button,a,[role='button'],span,div")]
+          .filter((node) => node.getClientRects().length && (node.innerText || "").trim() === text);
+        if (!all.length) return null;
+        // 2026-12-23：原来取文档顺序里第一个（常常是最外层的 div，点了没反应）。
+        // 现在优先真按钮（button / role=button），否则取**最内层**那个。
+        const buttons = all.filter((node) => node.tagName === "BUTTON"
+          || node.getAttribute("role") === "button");
+        const pool = buttons.length ? buttons : all;
+        return pool[pool.length - 1];
       }
       return [...document.querySelectorAll('label,[role="checkbox"]')]
         .find((node) => node.getClientRects().length &&
@@ -12960,11 +12986,17 @@ function flywheelCateCapturePage(label, waitMs, readyMs) {
         resolve({requests, note: asButton ? `没等到「${text}」按钮` : "没等到素材列表或分类勾选框",
           shop: shopOf(), clicked: false}); return; }
       let clicked = false;
-      try { findBox().click(); clicked = true; } catch (error) { /* 下面统一报 */ }
+      let clickedTag = "";
+      try {
+        const target = findBox();
+        clickedTag = target ? `${target.tagName}${target.className ? "." + String(target.className).slice(0, 40) : ""}` : "";
+        target.click();
+        clicked = true;
+      } catch (error) { /* 下面统一报 */ }
       setTimeout(() => {
         restore();
         window.open = windowOpenOriginal;
-        resolve({requests, clicked, shop: shopOf(), note: ""});
+        resolve({requests, clicked, clickedTag, shop: shopOf(), note: ""});
       }, waitMs);
     });
   });

@@ -255,10 +255,10 @@ def main() -> int:
         ("contentops/flywheel.py", "blocked_minutes", "图文飞轮：快照状态带失败冷却"),
         ("web/js/views/textFlywheel.js", "data-fw-online-status", "图文飞轮：页面显示上次拉取失败原因"),
         ("web/js/views/textFlywheel.js", "blocked_minutes", "图文飞轮：失败冷却也在按钮倒计时里"),
-        ("product-page-extension/background.js", "function flywheelThrottleText",
+        ("product-page-extension/background.js", "FLYWHEEL_BLOCK_PATTERNS",
          "扩展：识别「访问太频繁」限流并立刻停手"),
-        ("product-page-extension/background.js", "flywheelThrottleShown",
-         "扩展：页面上弹了风控提示也算限流"),
+        ("product-page-extension/background.js", "flywheelBlockedMessage",
+         "扩展：限流时给出可读的停止原因"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path
