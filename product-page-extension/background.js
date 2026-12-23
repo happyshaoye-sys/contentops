@@ -12818,25 +12818,41 @@ async function runFlywheelCategories(item, config, payload) {
  *  只能让页面自己发一次、我们照着抄。只点一个勾选框，不会再打整表。 */
 async function runFlywheelCateProbe(item, config, payload) {
   let tab;
+  let created = false;
   try {
     // label 可以是分类名（点那个勾选框），也可以写成 "button:导出数据"（点那个按钮）
     const label = String(payload.label || FLYWHEEL_CATEGORIES[0]);
     const waitMs = Math.max(3000, Math.min(180000, Number(payload.wait_ms) || 9000));
-    tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
-    const loaded = await waitForTab(tab.id, 25000);
-    if (!samePath(loaded.url, FLYWHEEL_SLOTS_PAGE)) {
-      throw new Error("没有进入素材管理列表，请检查执行端所在浏览器的千牛登录");
+    // 2026-12-23：attach 模式 —— 不自己开页面，挂在运营已经打开的那个素材管理页上，
+    // 让运营自己点「导出数据」（导出要生成 1~2 分钟，还要点下载，得有人在页面上按）。
+    const attach = Boolean(payload.attach);
+    if (attach) {
+      const tabs = await chrome.tabs.query({});
+      tab = tabs.find((one) => one.url && samePath(one.url, FLYWHEEL_SLOTS_PAGE));
+      if (!tab) {
+        throw new Error("没找到已打开的素材管理列表页：先在这个浏览器里打开素材中心「搜推素材」列表页");
+      }
+      await chrome.tabs.update(tab.id, {active: true}).catch(() => {});
+    } else {
+      tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
+      created = true;
+      const loaded = await waitForTab(tab.id, 25000);
+      if (!samePath(loaded.url, FLYWHEEL_SLOTS_PAGE)) {
+        throw new Error("没有进入素材管理列表，请检查执行端所在浏览器的千牛登录");
+      }
     }
     const [entry] = await chrome.scripting.executeScript({
-      target: {tabId: tab.id}, world: "MAIN", args: [label, waitMs, 14000],
+      target: {tabId: tab.id}, world: "MAIN", args: [label, waitMs, 14000, !attach],
       func: flywheelCateCapturePage,
     });
     const result = (entry && entry.result) || {};
     if (result.error) throw new Error(result.error);
     await report(config, item.rpa_id, {
       state: "ok",
-      message: `抓到 ${result.requests?.length || 0} 条请求（点了「${label}」）`,
-      facts: {label, requests: result.requests || [], clicked: Boolean(result.clicked),
+      message: attach
+        ? `抓包 ${waitMs / 1000} 秒（挂在你打开的那个页面上，被抓到 ${result.requests?.length || 0} 条）`
+        : `抓到 ${result.requests?.length || 0} 条请求（点了「${label}」）`,
+      facts: {label, attach, requests: result.requests || [], clicked: Boolean(result.clicked),
         clickedTag: result.clickedTag || "", shop: result.shop || "", note: result.note || ""},
     });
   } catch (error) {
@@ -12844,12 +12860,12 @@ async function runFlywheelCateProbe(item, config, payload) {
       state: "failed", message: `分类筛选抓包失败：${String(error.message || error).slice(0, 200)}`,
     });
   } finally {
-    if (tab?.id) await chrome.tabs.remove(tab.id).catch(() => {});
+    if (created && tab?.id) await chrome.tabs.remove(tab.id).catch(() => {});
   }
 }
 
 /** 注入页面：挂钩子 → 点分类勾选框 → 等页面自己发请求 → 还钩子 → 回抓到的请求。 */
-function flywheelCateCapturePage(label, waitMs, readyMs) {
+function flywheelCateCapturePage(label, waitMs, readyMs, clickEnabled = true) {
   return new Promise((resolve) => {
     const requests = [];
     const clip = (value, limit) => {
@@ -12991,12 +13007,22 @@ function flywheelCateCapturePage(label, waitMs, readyMs) {
       try { note({via: "window.open", url: clip(String(url || ""), 1200)}); } catch (error) { /* ignore */ }
       return windowOpenOriginal.call(this, url, ...rest);
     };
-    waitFor(() => ((window.lib && window.lib.mtop) || window.mtop) && findBox(), (ready) => {
+    waitFor(() => ((window.lib && window.lib.mtop) || window.mtop) && (clickEnabled ? findBox() : true),
+      (ready) => {
       if (!ready) { restore(); window.open = windowOpenOriginal;
         resolve({requests, note: asButton ? `没等到「${text}」按钮` : "没等到素材列表或分类勾选框",
           shop: shopOf(), clicked: false}); return; }
       let clicked = false;
       let clickedTag = "";
+      if (!clickEnabled) {
+        // attach 模式：不点按钮，等运营自己点，抓他点出来的请求
+        setTimeout(() => {
+          restore();
+          window.open = windowOpenOriginal;
+          resolve({requests, clicked: false, shop: shopOf(), note: "attach 模式：没点按钮"});
+        }, waitMs);
+        return;
+      }
       try {
         const target = findBox();
         clickedTag = target ? `${target.tagName}${target.className ? "." + String(target.className).slice(0, 40) : ""}` : "";
