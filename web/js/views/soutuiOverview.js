@@ -46,7 +46,7 @@ export function createSoutuiOverview() {
     <div data-results></div>
     <div class="card-foot">
       坑位总需求取 D 列斜杠前的已发布篇数。四类报表独立统计，商品可能重叠。
-      推荐访问率为推荐访客数除以猜你喜欢曝光人数，搜索访问率为搜索访客数除以搜索曝光人数。
+      点击率按访问率口径展示。推荐访客数除以猜你喜欢曝光人数，搜索访客数除以搜索曝光人数。
     </div>`;
 
   const dateSelect = section.querySelector("[data-date]");
@@ -95,7 +95,10 @@ export function createSoutuiOverview() {
       dateLabel.textContent = report.date ? `集团店 · 报表日期 ${report.date}` : "集团店";
       paintReport();
     } catch (error) {
-      results.innerHTML = `<div class="empty-row" role="status">读取搜推报表失败 · ${esc(error.message)}</div>`;
+      const message = error.status === 405
+        ? "当前中台尚未加载搜推报表接口。请重启中台后再刷新报表。"
+        : `读取搜推报表失败 · ${error.message}`;
+      results.innerHTML = `<div class="empty-row" role="status">${esc(message)}</div>`;
     } finally {
       dateSelect.disabled = false;
       refreshButton.disabled = false;
