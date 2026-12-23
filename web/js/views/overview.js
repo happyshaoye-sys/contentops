@@ -4,6 +4,7 @@ import {
   CHANNEL, MODULE, POSITION, bars, esc, fmt, meter, sparkline, statusChip, table, trend,
 } from "../ui.js";
 import { openTask } from "./taskDetail.js";
+import { createSoutuiOverview } from "./soutuiOverview.js";
 
 let ctxRef = null;
 let lastSignature = "";
@@ -80,8 +81,14 @@ function paint(root, ctx, data) {
     "视频排队中": "video", "需人工": "attention",
   };
 
-  root.innerHTML = `
-    <div class="grid cols-4">
+  let kpiHost = root.querySelector("[data-overview-kpis]");
+  if (!kpiHost) {
+    root.innerHTML = '<div class="grid cols-4" data-overview-kpis></div><div class="overview-details"></div>';
+    kpiHost = root.querySelector("[data-overview-kpis]");
+    kpiHost.after(createSoutuiOverview());
+  }
+  const details = root.querySelector(".overview-details");
+  kpiHost.innerHTML = `
       <div class="card"><div class="kpi">
         <span class="kpi-label">今日成片产出</span>
         <div class="kpi-value">${fmt.n(kpi.produced_today)}<small>/ ${fmt.n(target)} 条</small></div>
@@ -104,8 +111,8 @@ function paint(root, ctx, data) {
         <div class="kpi-value">${fmt.pct(kpi.block_rate, 1)}</div>
         <div class="kpi-foot">今日预检 ${fmt.n(kpi.checks_today)} 条 · 需处理 ${fmt.n(kpi.attention)} 条</div>
       </div></div>
-    </div>
-
+  `;
+  details.innerHTML = `
     <div class="grid split">
       <section class="card">
         <div class="card-head">
@@ -220,21 +227,21 @@ function paint(root, ctx, data) {
     </div>
   `;
 
-  root.querySelectorAll("[data-goto]").forEach((button) => {
+  details.querySelectorAll("[data-goto]").forEach((button) => {
     button.addEventListener("click", () => {
       window.location.hash = `#${button.dataset.goto}`;
     });
   });
-  root.querySelectorAll("[data-queue]").forEach((button) => {
+  details.querySelectorAll("[data-queue]").forEach((button) => {
     button.addEventListener("click", () => {
       sessionStorage.setItem("contentops.taskPreset", button.dataset.queue || "{}");
       window.location.hash = "#tasks";
     });
   });
-  root.querySelectorAll("[data-task]").forEach((row) => {
+  details.querySelectorAll("[data-task]").forEach((row) => {
     row.addEventListener("click", () => openTask(row.dataset.task, { onChange: ctx.refreshShell }));
   });
-  const ack = root.querySelector('[data-act="ack-all"]');
+  const ack = details.querySelector('[data-act="ack-all"]');
   if (ack) {
     ack.addEventListener("click", async () => {
       await ws.ackAll();

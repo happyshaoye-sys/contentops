@@ -24,7 +24,8 @@ import workflow as flow
 
 from . import buyershow_client
 from . import (auth, bootstrap, buyershow, channels, const, copywriting, db, dedupe, engine, flywheel,
-               flywheel_inputs, media, specs, style_catalog, submissions, variants, video_flywheel, videos)
+               flywheel_inputs, media, soutui_reports, specs, style_catalog, submissions, variants,
+               video_flywheel, videos)
 
 LOGGER = logging.getLogger("contentops.api")
 bp = Blueprint("contentops", __name__)
@@ -585,6 +586,19 @@ def funnel_detail():
                        buckets=sorted(_FUNNEL_POST_SQL) + ["video", "video_main",
                                                            "video_soutui", "video_guanghe",
                                                            "video_backlog"]), 400
+
+
+@bp.get("/api/overview/soutui")
+def overview_soutui():
+    root = Path(os.environ.get("CONTENTOPS_SOUTUI_REPORT_DIR") or soutui_reports.REPORT_DIR)
+    try:
+        return jsonify(soutui_reports.overview(root, datetime.fromisoformat(flywheel.business_day()).date(),
+                                               request.args.get("date")))
+    except LookupError as exc:
+        return jsonify(error=str(exc)), 404
+    except OSError:
+        LOGGER.exception("无法访问搜推报表目录")
+        return jsonify(error="无法访问搜推报表目录，请检查本机数据路径和读取权限"), 503
 
 
 @bp.get("/api/overview")

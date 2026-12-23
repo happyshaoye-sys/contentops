@@ -56,6 +56,8 @@ export const api = {
 
 export const ws = {
   overview: () => api.get("/api/overview"),
+  soutuiOverview: (date = "") => api.get("/api/overview/soutui" +
+    (date ? `?date=${encodeURIComponent(date)}` : "")),
   tasks: (query = "") => api.get("/api/tasks" + query),
   task: (id) => api.get(`/api/tasks/${id}`),
   createTasks: (body) => api.post("/api/tasks", body),

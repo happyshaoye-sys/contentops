@@ -1,6 +1,7 @@
 Flask>=3.1,<4
 Pillow>=11,<13
 imageio-ffmpeg>=0.6,<1
+openpyxl>=3.1,<4
 pywin32>=308; platform_system == "Windows"
 # 人脸检测（涂鸦档出图后盖脸用，contentops/face_cover.py）。
 # 没装也能跑，但会退回纯 Pillow 的肤色启发式，可能连带涂到手/脖子，强烈建议装。
