@@ -12845,7 +12845,7 @@ async function runFlywheelExport(item, config, payload) {
     }
     const [entry] = await chrome.scripting.executeScript({
       target: {tabId: tab.id}, world: "MAIN",
-      args: [exports, 2500, 300000],
+      args: [exports, 2500, 600000],
       func: flywheelExportPage,
     });
     const result = (entry && entry.result) || {};
@@ -12903,8 +12903,10 @@ function flywheelExportPage(exports, pollMs, totalMs) {
           }, 20000);
           if (!created.ok) { record.why = created.why; out.push(record); continue; }
           record.taskId = created.model.taskId;
+          // 每张表各自算截止时间：全量那张要生成约 1 分钟，不能被前面的表把时间吃光
+          const waitUntil = Math.min(deadline, Date.now() + 180000);
           let finished = false;
-          while (Date.now() < deadline) {
+          while (Date.now() < waitUntil) {
             await paused(pollMs);
             const status = await call("mtop.taobao.guangguang.creator.download.task.status", {
               taskId: record.taskId, source: "qn_material_center",
