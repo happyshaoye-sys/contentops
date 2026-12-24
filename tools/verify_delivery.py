@@ -370,6 +370,13 @@ def main() -> int:
         # 2026-12-24：运营反馈「张嘴巴这个动作太诡异了」——打哈欠那条动作换成中性动作
         ("tests/test_no_yawn_action.py", "test_yawn_action_is_gone", "单测：动作池里没有打哈欠"),
         ("contentops/scene_planner.py", "抬眼看向镜头", "场景：打哈欠动作已换成抬眼看向镜头"),
+        # 2026-12-24：出租车里「靠着墙 + 白墙反光」→ 把人画到车外
+        ("contentops/scene_planner.py", '("靠着墙", "门框")',
+         "场景：封闭小空间（车厢/电梯…）不排「靠着墙 / 门框」动作"),
+        ("contentops/scene_planner.py", "even bounce light off a white wall",
+         "场景：老场景的白墙反光在车里换成车厢里成立的光"),
+        ("tests/test_vehicle_action_props.py", "test_batch_axes_never_pair_car_with_wall",
+         "单测：车厢不配「靠着墙 / 白墙」"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

@@ -1208,7 +1208,9 @@ SPARTAN_PLACE_WORDS = ("电梯", "车厢", "公交车", "出租车", "网约车"
                        "台阶", "更衣", "快递柜", "驿站", "候车", "站台")
 # 这些光源要求现场真有：空调、暖气、风扇、窗帘/窗台、落地灯、台灯、柜台射灯、柜下灯带
 SPARTAN_BANNED_LIGHT_WORDS = ("空调", "暖气", "风扇", "灯带", "落地灯", "台灯", "射灯", "柜台",
-                              "窗边", "窗外", "窗帘", "靠窗")
+                              "窗边", "窗外", "窗帘", "靠窗",
+                              # 2026-12-24：「出租车后排 + 白墙反射的均匀漫射光」→ 车里哪来的白墙
+                              "白墙")
 # 当季生活痕迹里同样属于「房间」的（电梯里不会有暖气/空调/风扇/窗帘/窗台）
 SPARTAN_BANNED_MARK_WORDS = ("暖气", "空调", "风扇", "窗帘", "窗台")
 # 动作里点名的家具/台面：现场没有就别排（原来只挡了「衣架」）
@@ -1279,6 +1281,11 @@ def action_place_ok(action_zh: str, location_zh: str) -> bool:
     """这条动作在这个地点成不成立（道具/家具规则；室内外与镜子另算）。"""
     text = str(action_zh or "")
     place = str(location_zh or "")
+    # 2026-12-24 运营发图：「在车内的坐到车外去了」—— 出租车后排 +「侧身靠着墙 leans against the wall」，
+    # 模型没墙可靠就让人坐到了车外。封闭小空间（车厢/电梯/楼道/楼梯/候车亭…）没有能靠的墙，
+    # 也没有门框可倚。原来 ACTION_BANNED_PLACE 里只挡了公园/广场这类露天场所。
+    if is_spartan_place(place) and any(word in text for word in ("靠着墙", "门框")):
+        return False
     for words, place_words in ACTION_NEEDS_PLACE:
         if any(word in text for word in words):
             return any(key in place for key in place_words)
@@ -1304,6 +1311,8 @@ PLACE_FIXTURE_LIGHT_REPLACE = (
     ("mixed desk-lamp and window light", "warm indoor tungsten light"),
     ("warm indoor heating lamp against a cold window", "warm indoor tungsten light"),
     ("warm indoor lamp against a grey-blue autumn sky", "warm indoor tungsten light"),
+    # 2026-12-24：出租车后排里的「even bounce light off a white wall」→ 车里没有白墙
+    ("even bounce light off a white wall", "cool white fluorescent indoor light"),
 )
 # 当季痕迹整句删掉（电梯/车厢里没有暖气、空调、风扇、窗帘、窗台上的绿植）
 PLACE_FIXTURE_MARK_REMOVE = (
@@ -1324,6 +1333,8 @@ PLACE_FIXTURE_LIGHT_ZH = {
     "台灯与窗光混合光": "室内暖黄灯光",
     "室内暖气暖黄灯映着窗外冷调": "室内暖黄灯光",
     "室内暖灯配窗外灰蓝天光": "室内暖黄灯光",
+    # 2026-12-24：出租车里「白墙反射的光」→ 换成车厢里成立的光
+    "白墙反射的均匀漫射光": "室内冷白日光灯",
 }
 PLACE_FIXTURE_MARK_ZH = (
     "室内暖气烘着的干燥暖意",
