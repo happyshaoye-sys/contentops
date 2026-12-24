@@ -324,14 +324,32 @@ def _product_title(connection, product_id, shop_id=""):
         return ""
 
 
-def _auto_copy(connection, product_id, shop_id, index=0):
+def _auto_copy(connection, product_id, shop_id, index=0, used_titles=None):
     """给本地导入的视频准备「标题 / 描述 / 话题」。
 
     两级兜底，和发图文同一套口径：
       1. 该商品有买家秀篇 → 直接复用它的文案（同一商品图文/视频说法一致）；
-      2. 没有就本地文案生成器（copy_writer）：按商品标题画像出 3 条，按序号轮换。
+      2. 没有就本地文案生成器（copy_writer）：按商品标题画像出几条，按序号轮换。
+
+    2026-12-24 用户反馈「光合标题重复率太高、内容也重复」：原来 index 恒等于 0
+    （视频飞轮每次只把 1 个文件交给 import_local），所以同一个商品的十几条视频
+    全都拿 variants[0] —— 10 条视频同一个「光合标题」、同一段正文。
+    现在 index 传「这个商品已有几条视频」，并且优先避开 used_titles 里用过的标题。
     """
     from . import copy_writer, scene_planner
+
+    used = {str(item) for item in (used_titles or ()) if str(item).strip()}
+
+    def pick(variants):
+        """从 index 位开始轮，先挑没被这个商品用过的标题；都被用过就按 index 取。"""
+        if not variants:
+            return {}
+        start = int(index or 0) % len(variants)
+        for item in list(variants[start:]) + list(variants[:start]):
+            title = str(item.get("title") or "")[:30]
+            if title and title not in used:
+                return item
+        return variants[start]
 
     rows = connection.execute(
         "SELECT copies FROM buyershow_items WHERE product_id=? AND COALESCE(copies,'') NOT IN ('','[]')"
@@ -342,15 +360,18 @@ def _auto_copy(connection, product_id, shop_id, index=0):
         except ValueError:
             copies = []
         if copies:
-            item = copies[int(index or 0) % len(copies)]
+            item = pick(copies)
             return {"title": str(item.get("title") or "")[:30],
                     "body": str(item.get("body") or "")[:1000],
                     "topics": [str(tag) for tag in (item.get("topics") or [])][:10],
                     "from": "买家秀文案"}
     title = _product_title(connection, product_id, shop_id)
     profile = scene_planner.profile_from_title(title or "")
-    variants = copy_writer.write(profile, [], 3, seed=f"video|{product_id}")
-    item = variants[int(index or 0) % len(variants)] if variants else {}
+    # 变体数量跟着「这个商品已经有几条视频」长：一条商品 12 个视频就出 12 条变体，
+    # 免得轮一圈又撞回用过的标题（原来只出 3 条，第 4 条视频开始就复读）
+    pool = max(6, min(24, int(index or 0) + 6))
+    variants = copy_writer.write(profile, [], pool, seed=f"video|{product_id}")
+    item = pick(variants)
     return {"title": str(item.get("title") or "素材展示")[:30],
             "body": str(item.get("body") or "商品素材展示")[:1000],
             "topics": [str(tag) for tag in (item.get("topics") or [])][:10],
@@ -385,7 +406,14 @@ def import_local(connection, items, shop_id="", default_title="", default_captio
         if not PRODUCT_ID.fullmatch(product_id):
             skipped.append({"path": str(path), "reason": "没有商品 ID（文件名解析不到，也没手填）"})
             continue
-        copy = _auto_copy(connection, product_id, shop, index)
+        # 2026-12-24：同一个商品的多条视频要轮着用不同文案（原来 index 恒为 0）
+        used_titles = {str(row["title"] or "") for row in connection.execute(
+            "SELECT title FROM video_assets WHERE product_id=? AND COALESCE(title,'')<>''",
+            (product_id,))}
+        ordinal = int(connection.execute(
+            "SELECT COUNT(*) FROM video_assets WHERE product_id=?", (product_id,)).fetchone()[0])
+        copy = _auto_copy(connection, product_id, shop, ordinal + index,
+                          used_titles=used_titles)
         title = str(item.get("title") or "").strip() or str(default_title or "").strip() or copy["title"]
         caption = (str(item.get("caption") or "").strip() or str(default_caption or "").strip()
                    or copy["body"])

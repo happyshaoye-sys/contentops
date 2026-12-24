@@ -326,6 +326,17 @@ def main() -> int:
          "单测：自动排期时刻可配置"),
         ("tests/test_flywheel.py", "test_preview_lists_products_already_scheduled_today",
          "单测：预览列出今天已排过的商品 ID"),
+        # 2026-12-24：通用词库里不许混带季节的条目（春日冬日正午…）+ 视频文案不能全用同一套
+        ("contentops/scene_planner.py", "SEASON_ONLY_MODIFIERS",
+         "场景：带季节的修饰词只在对应季节用"),
+        ("contentops/scene_planner.py", "只有冬天用得到",
+         "场景：冬日光从通用光线池挪进 winter 专属"),
+        ("contentops/videos.py", "used_titles",
+         "视频仓库：同商品多条视频轮换文案、避开已用标题"),
+        ("tests/test_season_pools.py", "test_spring_scenes_never_say_winter",
+         "单测：春季场景不出现冬日字样"),
+        ("tests/test_video_copy_rotation.py", "test_twelve_videos_get_twelve_titles",
+         "单测：同商品 12 条视频 12 个标题"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

@@ -842,6 +842,8 @@ LOCATION_MODIFIERS = (
     ("起风的下午", "on a breezy afternoon"),
     ("临近节日", "around the holidays"),
 )
+# 这几个修饰词自带季节，只有对应季节才允许用（2026-12-24）
+SEASON_ONLY_MODIFIERS = {"早春时节": "spring"}
 
 CAMERAS = (
     ("正面平视", "straight-on eye-level shot"),
@@ -917,10 +919,14 @@ LIGHTS = (
     ("阴天傍晚的灰蓝光", "grey-blue light on an overcast evening"),
     ("台灯与屏幕混合的柔光", "soft mixed light of a desk lamp and a screen"),
     ("楼道里明亮的冷白散光", "bright cool diffuse light in a corridor"),
-    ("冬日正午的低角度暖光", "low warm winter midday light"),
+    # 2026-12-24：原来这里有一条「冬日正午的低角度暖光」。它是**通用**光线池，任何季节都会抽到 →
+    # 春季款试排时出过「春日冬日正午的低角度暖光」这种病句（前缀春日 + 光线自带冬日）。
+    # 已挪进 SEASON_LIGHTS["winter"]：只有冬天用得到。
     ("雨前的灰白漫射光", "flat grey diffuse light before rain"),
     ("水面反射上来的白光", "white light reflected up from the water"),
     ("室内靠窗的柔和侧光", "soft side light from a window indoors"),
+    # 2026-12-24：补一条季节中性光，通用池维持 36 条（挪走的那条冬日光进了 winter）
+    ("临窗的午后散射光", "soft scattered afternoon light by the window"),
 )
 DETAIL_CLAUSES = (    ("细腻的纱线纹理与门襟细节", "the fine yarn texture and placket detail"),
     ("蓬松的绒感与领口走线", "the fluffy surface and collar stitching"),
@@ -1966,6 +1972,8 @@ SEASON_LIGHTS = {
         ("午后低角度暖光拉出长影", "low warm winter afternoon light with long shadows"),
         ("室内暖气暖黄灯映着窗外冷调", "warm indoor heating lamp against a cold window"),
         ("傍晚天色发蓝的冬日暮光", "blue-hour twilight on a winter evening"),
+        # 2026-12-24：从通用 LIGHTS 挪过来（原来春季款会抽到「春日冬日正午的…」）
+        ("冬日正午的低角度暖光", "low warm winter midday light"),
     ),
     "spring": (
         ("春日雨后湿润的柔光", "soft wet light after a spring shower"),
@@ -2054,7 +2062,11 @@ def _scene_model(rng: random.Random, profile: dict, index: int, prompt: str | No
         }
     if anchor["kind"] == "none":
         loc_zh, loc_en = LOCATIONS_MODEL[index % len(LOCATIONS_MODEL)]
-        mod_zh, mod_en = LOCATION_MODIFIERS[index % len(LOCATION_MODIFIERS)]
+        # 2026-12-24：带季节的修饰词（「早春时节」）只给对应季节用，别让冬装被写成早春
+        season_here = season_of(profile.get("title") or "")
+        mods = [one for one in LOCATION_MODIFIERS
+                if SEASON_ONLY_MODIFIERS.get(one[0], season_here) == season_here]
+        mod_zh, mod_en = (mods or list(LOCATION_MODIFIERS))[index % len(mods or LOCATION_MODIFIERS)]
         loc_zh, loc_en = f"{loc_zh}，{mod_zh}", f"{loc_en} {mod_en}"
     else:
         loc_zh, loc_en = anchor["zh"], anchor["en"]
