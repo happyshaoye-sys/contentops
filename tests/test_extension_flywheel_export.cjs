@@ -16,11 +16,11 @@ const block = source.slice(
 );
 
 const EXPORTS = [
-  {prefix: "高价值", condition: '{"highValue":1}'},
-  {prefix: "优选", condition: '{"shopRecommend":1}'},
-  {prefix: "重点", condition: '{"tags":["highValueNeedSa"]}'},
-  {prefix: "超级新品", condition: '{"super":1}'},
-  {prefix: "全量", condition: "{}"},
+  {prefix: "高价值", condition: '{"highValue":1}', statWindow: "1d"},
+  {prefix: "优选", condition: '{"shopRecommend":1}', statWindow: "1d"},
+  {prefix: "重点", condition: '{"tags":["highValueNeedSa"]}', statWindow: "1d"},
+  {prefix: "超级新品", condition: '{"super":1}', statWindow: "1d"},
+  {prefix: "全量", condition: "{}", statWindow: "30d"},
 ];
 
 function load(handler) {
@@ -47,8 +47,12 @@ const created = (value) => String(value && value.api !== undefined ? value.api :
 
 test("五张表一起建任务、轮着查：全量慢也轮得到它", async () => {
   const polls = {};
+  const params = [];
   const {fn, calls} = load((args) => {
-    if (created(args)) return {data: {model: {taskId: `t-${args.data.params}`}}};
+    if (created(args)) {
+      params.push(args.data.params);
+      return {data: {model: {taskId: `t-${args.data.params}`}}};
+    }
     const id = args.data.taskId;
     polls[id] = (polls[id] || 0) + 1;
     const slow = id.includes('"{}"');            // 全量：condition 是 "{}"
@@ -60,6 +64,11 @@ test("五张表一起建任务、轮着查：全量慢也轮得到它", async ()
   });
   const result = await fn(EXPORTS, 1, 8000);
   assert.equal(calls.slice(0, 5).filter(created).length, 5, "前 5 次调用应该全是 create");
+  // 统计窗口照页面发：四个分类 1d、全量 30d（实测定死 1d 会让全量任务卡在 status=1）
+  assert.equal(params.filter((one) => one.includes('"statWindow":"30d"')).length, 1);
+  assert.equal(params.filter((one) => one.includes('"statWindow":"1d"')).length, 4);
+  assert.ok(params.some((one) => one.includes('"condition":"{}"')
+    && one.includes('"statWindow":"30d"')));
   assert.equal(result.shop, "测试店");
   assert.equal(result.exports.filter((one) => one.fileUrl).length, 5);
   assert.deepEqual([...result.exports.map((one) => one.prefix)],

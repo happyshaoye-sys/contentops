@@ -217,11 +217,16 @@ def _target_info(row):
     if str(row["status"] or "") == "published":
         status = "published"
         message = message or "已发布（回采确认）"
+    # 2026-12-24 用户要看「发光合用的标题」：就是那条发布任务里实际带出去的标题
+    task_block = payload.get("task") if isinstance(payload.get("task"), dict) else {}
+    submitted_title = str(payload.get("title") or task_block.get("title") or "")[:60]
     return {
         "status": status, "rpa_id": row["rpa_id"], "message": message,
         "updated_at": row["updated_at"], "supported": TARGET_SUPPORTED.get(target, False),
         "label": TARGET_LABEL.get(target, ""), "can_publish": status in RETRYABLE_TARGETS,
         "next_review_at": next_review_at,
+        # 2026-12-24 用户要看「发光合用的标题」：那条发布任务里实际带出去的标题
+        "title": submitted_title,
         "resume_uploaded": resume_fresh and (
             status == "pending_attach" or (resume_uploaded and status in ("failed", "cancelled"))),
     }

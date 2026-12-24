@@ -12846,11 +12846,11 @@ async function runFlywheelExport(item, config, payload) {
   try {
     const exports = Array.isArray(payload.exports) && payload.exports.length
       ? payload.exports
-      : [{prefix: "高价值", condition: '{"highValue":1}'},
-         {prefix: "优选", condition: '{"shopRecommend":1}'},
-         {prefix: "重点", condition: '{"tags":["highValueNeedSa"]}'},
-         {prefix: "超级新品", condition: '{"super":1}'},
-         {prefix: "全量", condition: "{}"}];
+      : [{prefix: "高价值", condition: '{"highValue":1}', statWindow: "1d"},
+         {prefix: "优选", condition: '{"shopRecommend":1}', statWindow: "1d"},
+         {prefix: "重点", condition: '{"tags":["highValueNeedSa"]}', statWindow: "1d"},
+         {prefix: "超级新品", condition: '{"super":1}', statWindow: "1d"},
+         {prefix: "全量", condition: "{}", statWindow: "30d"}];
     tab = await chrome.tabs.create({url: FLYWHEEL_SLOTS_PAGE, active: false});
     const loaded = await waitForTab(tab.id, 25000);
     if (!samePath(loaded.url, FLYWHEEL_SLOTS_PAGE)) {
@@ -12915,9 +12915,12 @@ function flywheelExportPage(exports, pollMs, totalMs) {
         const record = {prefix: item.prefix, condition: item.condition, polls: 0, ready: false};
         records.push(record);
         try {
+          // statWindow 照页面原样发：四个分类标签是 1d，「全量」那张是 30d
+          // （2026-12-23 实测：全量一律发 1d 时任务一直卡在 status=1，两次导出都缺全量）
           const created = await call("mtop.taobao.guangguang.creator.download.task.create", {
             scene: "search_rcmd_material_data",
-            params: JSON.stringify({pageNo: 1, pageSize: 10, condition: item.condition, statWindow: "1d"}),
+            params: JSON.stringify({pageNo: 1, pageSize: 10, condition: item.condition,
+              statWindow: String(item.statWindow || "1d")}),
             source: "qn_material_center",
           }, 20000);
           if (created.ok) record.taskId = created.model.taskId;

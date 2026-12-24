@@ -463,12 +463,16 @@ def local_export_files(folders=None, *, defaults=True):
 #        status 0（排队）→ 1（生成中）→ 完成时没有 status，直接给 fileName + fileUrl
 #        （fileUrl 是带签名的 OSS 链接，约 2 分钟过期 → 必须马上下载）
 # 页面拿到 fileUrl 后自己 <a download> 点一下；文件名不带分类前缀 → 落盘时按前缀重命名。
+# 2026-12-23 补抓包：**「全部」那张的 statWindow 是 30d**（四个分类标签是 1d）。
+#   页面在「全部」标签下点导出 → condition:{} + statWindow:"30d"
+#   原来五张表一律写死 1d，全量那张任务的 status 一直卡在 1（生成中）直到超时 ——
+#   两次导出都缺全量、快照缺的就是它。现在照页面原样发。
 EXPORT_CONDITIONS = (
-    ("高价值", '{"highValue":1}'),
-    ("优选", '{"shopRecommend":1}'),
-    ("重点", '{"tags":["highValueNeedSa"]}'),
-    ("超级新品", '{"super":1}'),
-    ("全量", "{}"),          # 全量最大（1.4 MB），生成得最慢
+    ("高价值", '{"highValue":1}', "1d"),
+    ("优选", '{"shopRecommend":1}', "1d"),
+    ("重点", '{"tags":["highValueNeedSa"]}', "1d"),
+    ("超级新品", '{"super":1}', "1d"),
+    ("全量", "{}", "30d"),          # 全店 11289 个商品、1.4 MB，页面用的是 30 天窗口
 )
 
 
@@ -657,7 +661,7 @@ def export_status(connection, shop, day):
             stat = path.stat()
             files.append({"name": path.name, "bytes": stat.st_size,
                           "at": datetime.fromtimestamp(stat.st_mtime, CHINA_TZ).strftime("%H:%M:%S")})
-    prefixes = [prefix for prefix, _ in EXPORT_CONDITIONS]
+    prefixes = [prefix for prefix, _condition, _window in EXPORT_CONDITIONS]
     missing = [prefix for prefix in prefixes
                if not any(item["name"].startswith(prefix + "-") for item in files)]
     snapshot = category_snapshot(shop, day)

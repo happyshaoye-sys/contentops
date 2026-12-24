@@ -2125,8 +2125,8 @@ def enqueue_flywheel_export(connection, shop_id, day, *, shop_name, platform_sho
     rpa_id = uuid4().hex
     payload = {"shop_id": shop_id, "day": day, "shop_name": shop_name,
                "platform_shop_id": platform_shop_id,
-               "exports": [{"prefix": prefix, "condition": condition}
-                           for prefix, condition in flywheel.EXPORT_CONDITIONS]}
+               "exports": [{"prefix": prefix, "condition": condition, "statWindow": stat_window}
+                           for prefix, condition, stat_window in flywheel.EXPORT_CONDITIONS]}
     stamp = db.now()
     connection.execute(
         "INSERT INTO rpa_queue VALUES (?, '', ?, 'flywheel_export', ?, 'queued', NULL, '', '{}', ?, ?)",

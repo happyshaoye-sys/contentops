@@ -722,10 +722,14 @@ class FlywheelTests(unittest.TestCase):
 
     def test_export_receipt_downloads_tables_and_merges_into_snapshot(self):
         """2026-12-23：素材中心「导出数据」——扩展只回 fileUrl，中台下载落盘再合并成当天快照。"""
-        self.assertEqual([prefix for prefix, _ in flywheel.EXPORT_CONDITIONS],
+        self.assertEqual([prefix for prefix, _condition, _window in flywheel.EXPORT_CONDITIONS],
                          ["高价值", "优选", "重点", "超级新品", "全量"])
-        self.assertEqual(dict(flywheel.EXPORT_CONDITIONS)["重点"], '{"tags":["highValueNeedSa"]}')
-        self.assertEqual(dict(flywheel.EXPORT_CONDITIONS)["全量"], "{}")
+        conditions = {prefix: (condition, window)
+                      for prefix, condition, window in flywheel.EXPORT_CONDITIONS}
+        self.assertEqual(conditions["重点"], ('{"tags":["highValueNeedSa"]}', "1d"))
+        # 抓包实证：「全量」那张页面发的是 30 天窗口（四个分类标签是 1d）
+        self.assertEqual(conditions["全量"], ("{}", "30d"))
+        self.assertEqual(conditions["高价值"], ('{"highValue":1}', "1d"))
         rpa_id = engine.enqueue_flywheel_export(self.c, SHOP, self.day, shop_name="测试店",
                                                 platform_shop_id="183654511")
         row = dict(self.c.execute("SELECT * FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone())
@@ -898,6 +902,10 @@ class FlywheelTests(unittest.TestCase):
                                             (rpa_id,)).fetchone()["payload"])
         self.assertEqual([item["prefix"] for item in payload["exports"]],
                          ["高价值", "优选", "重点", "超级新品", "全量"])
+        # 每张表带自己的统计窗口：全量是 30d（页面原样），其余 1d
+        self.assertEqual([(item["prefix"], item["statWindow"]) for item in payload["exports"]],
+                         [("高价值", "1d"), ("优选", "1d"), ("重点", "1d"),
+                          ("超级新品", "1d"), ("全量", "30d")])
 
     def test_material_export_csv_is_converted_into_a_snapshot(self):
         """2026-12-22：素材中心「导出数据」拿到的「高价值-搜推素材数据经营数据_….csv」不是中台格式，

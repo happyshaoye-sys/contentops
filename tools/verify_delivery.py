@@ -310,6 +310,12 @@ def main() -> int:
         ("server.py", "slow.log", "慢请求记账（超过 0.8 秒的接口写 data/slow.log）"),
         ("tests/test_flywheel.py", "test_manual_plans_can_repeat_in_one_day",
          "单测：人工一天可排多批，自动排期仍一天一次"),
+        # 2026-12-24 抓包实证：「全量」那张页面发的是 30d，定死 1d 会一直卡在生成中
+        ("contentops/flywheel.py", '"全量", "{}", "30d"',
+         "导出：全量用 30 天窗口（照页面原样发）"),
+        ("contentops/engine.py", '"statWindow": stat_window', "导出：每张表带自己的统计窗口"),
+        ("web/js/views/videos.js", "光合标题：", "视频仓库：商品/篇列显示发光合的标题"),
+        ("contentops/videos.py", "submitted_title", "视频仓库：回传发布任务里的光合标题"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

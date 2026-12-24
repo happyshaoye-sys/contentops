@@ -108,8 +108,13 @@ export async function render(root, ctx) {
           render: (row) => {
             const source = SOURCE_LABEL[row.source] || row.source || "即梦";
             const detail = row.run_id ? `第 ${fmt.n(row.idx)} 篇 · ${source}` : source;
+            // 2026-12-24 用户要求：把「发光合用的标题」也显示在这一列
+            // 优先显示那条发布任务里实际带出去的标题；还没发过就用视频仓库里存的标题
+            const gh = (row.targets || {}).guanghe || {};
+            const title = gh.title || row.title || "";
             return `<span class="mono">${esc(row.product_id || "—")}</span>
-              <div class="hint">${esc(detail)}${!PRODUCT_ID.test(row.product_id || "") ? " · 缺少有效商品 ID" : ""}</div>`;
+              <div class="hint">${esc(detail)}${!PRODUCT_ID.test(row.product_id || "") ? " · 缺少有效商品 ID" : ""}</div>
+              ${title ? `<div class="hint" title="${esc(title)}">光合标题：${esc(title)}</div>` : ""}`;
           },
         },
         ...targets.map((target) => ({
