@@ -135,6 +135,8 @@ export const ws = {
   videosPublish: (body) => api.post("/api/videos/publish", body),
   // 按商品标题重写「文案和商品不符」被拦下的视频文案（2026-12-24）
   videosRewriteCopy: (body) => api.post("/api/videos/rewrite-copy", body),
+  // 待核对（填充完成但发布未确认）的坑位：运营核实没发出去后，退回可重试
+  videosResetTarget: (body) => api.post("/api/videos/targets/reset", body),
   videosSyncGuanghe: (body) => api.post("/api/videos/sync-guanghe", body || {}),
   videosSyncGuangheState: (rpaId, videoIds) => api.get(`/api/videos/sync-guanghe/state?rpa_id=${encodeURIComponent(rpaId)}&video_ids=${encodeURIComponent((videoIds || []).join(","))}`),
   // 把本地一批视频登记进视频仓库（product_id 由前端从文件名解析后传入）

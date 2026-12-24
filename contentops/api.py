@@ -1943,6 +1943,27 @@ def videos_publish():
     return jsonify(ok=True, **result)
 
 
+@bp.post("/api/videos/targets/reset")
+def videos_reset_target():
+    """运营核实「这条其实没发出去」后，把坑位退回可重试（2026-12-24）。
+
+    待核对（review）状态不在可重试名单里，页面上勾选框是灰的 —— 这个接口就是那个出口。
+    body = {video_id, target, note?}
+    """
+    from . import videos as videos_module
+    payload = json_payload()
+    with db.connect() as connection:
+        try:
+            result = videos_module.reset_target(
+                connection, str(payload.get("video_id") or ""),
+                str(payload.get("target") or ""), note=str(payload.get("note") or ""))
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    engine.wake()
+    return jsonify(ok=True, message="已退回可发布状态，重新勾选后点「一键发布勾选的坑位」",
+                   **result)
+
+
 @bp.post("/api/videos/rewrite-copy")
 def videos_rewrite_copy():
     """视频仓库：按商品标题重写「文案和商品不符」被拦下的文案。

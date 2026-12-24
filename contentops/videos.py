@@ -600,6 +600,39 @@ def guanghe_sync_enqueue(connection, shop_id="", video_ids=None):
     return {"rpa_id": rpa_id, "works": len(ids), "videos": len(items)}
 
 
+def reset_target(connection, video_id, target, *, note=""):
+    """运营核实「这条其实没发出去」后，把坑位退回可重试（2026-12-24）。
+
+    为什么要有这个动作：状态是「待核对」（review = 页面填充完成、但发布没点成/没确认）时，
+    自动重发可能造成重复发布，所以 RETRYABLE_TARGETS 里**没有** review，勾选框是禁用的；
+    但一直卡着，运营也没法重试。运营去看一眼光合作品列表，确认确实没有这条，就点这里退回。
+
+    退回时把 rpa_id 一起清掉：`_target_info` 是按执行回执重算状态的，不清就还是「待核对」。
+    """
+    from . import const
+
+    ensure_tables(connection)
+    target = str(target or "")
+    if target not in TARGETS:
+        raise ValueError("未知坑位")
+    row = connection.execute(TARGET_ROWS + " WHERE t.video_id=? AND t.target=?",
+                             (str(video_id), target)).fetchone()
+    if row is None:
+        raise ValueError("找不到这个坑位记录")
+    info = _target_info(row)
+    if info["status"] == "published":
+        raise ValueError("这个坑位已确认发布，不能退回重试")
+    asset = connection.execute("SELECT product_id, shop_id FROM video_assets WHERE video_id=?",
+                               (str(video_id),)).fetchone()
+    set_target(connection, str(video_id), target, "idle", rpa_id="",
+               message=str(note or "运营已核实未发布，可重新发布")[:300])
+    db.log(connection, str((asset["shop_id"] if asset else "") or const.DEFAULT_SHOP),
+           "local", "视频仓库 · 退回待核对坑位", "成功",
+           detail=f"{video_id} / {TARGET_LABEL.get(target, target)}｜原状态：{info['status']}")
+    return {"video_id": str(video_id), "target": target, "status": "idle",
+            "previous": info["status"]}
+
+
 def guanghe_sync_state(connection, rpa_id, video_ids=None):
     """查回采任务状态；完成时把结果写回 video_targets。返回进度字典。"""
     row = connection.execute(

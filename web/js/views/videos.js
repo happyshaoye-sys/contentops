@@ -142,7 +142,10 @@ export async function render(root, ctx) {
                 data-target="${esc(target.key)}" ${why ? "disabled" : ""} />
               ${statusChip(state.status)}
             </label>${state.message ? `<div class="hint" title="${esc(state.message)}">${esc(String(state.message).slice(0, 64))}</div>` : ""}
-            ${state.status === "waiting_review" && state.next_review_at ? `<div class="hint">下次检查 ${esc(fmt.time(state.next_review_at))}</div>` : ""}`;
+            ${state.status === "waiting_review" && state.next_review_at ? `<div class="hint">下次检查 ${esc(fmt.time(state.next_review_at))}</div>` : ""}
+            ${state.status === "review" ? `<button class="btn btn-sm" type="button" data-act="vs-reset-target"
+              data-id="${esc(row.video_id)}" data-target="${esc(target.key)}"
+              title="去平台确认这条确实没发出去之后点这里，坑位会退回可发布状态">核实没发出去 → 退回重试</button>` : ""}`;
           },
         })),
         {
@@ -172,6 +175,25 @@ export async function render(root, ctx) {
     }
     if (view.busy) {
       toast("上一步还在处理，等它回执后再点", "warn");
+      return;
+    }
+    if (action === "vs-reset-target") {
+      // 2026-12-24：待核对（填充完成但发布未确认）的坑位勾选框是灰的，这里是人工退出口
+      const videoId = data.id || "";
+      const target = data.target || "";
+      const ok = await confirmAction(
+        "确认这一条在平台上确实没有发出去吗？\n\n"
+        + "点「退回重试」后，这个坑位会退回未发布，可以重新勾选再点「一键发布勾选的坑位」。\n"
+        + "如果其实已经发布成功，请不要退回（会重复发一条），先去「回采光合状态」。",
+        { okText: "核实没发出去，退回重试", danger: true });
+      if (!ok) return;
+      try {
+        const result = await ws.videosResetTarget({ video_id: videoId, target });
+        toast(result.message || "已退回可发布状态", "ok");
+      } catch (error) {
+        toast(error.message || "退回失败", "err");
+      }
+      await render(root, ctx);
       return;
     }
     if (action === "vs-rewrite-copy") {

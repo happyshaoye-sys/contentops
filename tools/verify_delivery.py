@@ -354,6 +354,14 @@ def main() -> int:
          "文案：近 30 天同店句子级避重"),
         ("tests/test_copy_variety.py", "test_avoid_lines_keeps_another_product_out",
          "单测：同材质两商品句子不撞"),
+        # 2026-12-24：视频仓库「待核对」（填充完成但发布未确认）要有人工退出口
+        ("contentops/videos.py", "def reset_target", "视频仓库：待核对坑位可退回重试"),
+        ("contentops/api.py", '/api/videos/targets/reset', "接口：退回待核对坑位"),
+        ("web/js/views/videos.js", "vs-reset-target",
+         "页面：待核对坑位「核实没发出去 → 退回重试」按钮"),
+        ("web/js/api.js", "videosResetTarget", "前端接口：videosResetTarget"),
+        ("tests/test_video_reset_target.py", "test_review_target_is_not_publishable_until_reset",
+         "单测：待核对不可发布、退回后可发布"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path
