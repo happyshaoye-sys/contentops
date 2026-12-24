@@ -867,6 +867,30 @@ def recent_copy_keys(connection, shop_id, product_id, *, days=COPY_DEDUPE_DAYS,
     return keys
 
 
+def recent_batch_lines(connection, shop_id, *, days=COPY_DEDUPE_DAYS, cap=800):
+    """同店近 N 天已经写出去过的**句子**（跨商品，2026-12-24）。
+
+    撞句体检：本地文案 40 个商品 × 6 篇里，28% 的句子被多个商品共用（一句最多 10 个商品用）。
+    整篇指纹判重（recent_copy_keys）只管同商品，句子级完全没管。
+    这里把最近的句子攒成一个集合交给 copy_writer.write(avoid_lines=...)，让同期的商品别撞同一句。
+    """
+    try:
+        rows = connection.execute(
+            "SELECT p.body FROM buyershow_posts p JOIN buyershow_runs r ON r.run_id=p.run_id"
+            " WHERE r.shop_id=? AND r.created_at>=datetime('now', ?)"
+            " AND COALESCE(p.body,'')<>'' ORDER BY p.created_at DESC LIMIT ?",
+            (str(shop_id or ""), f"-{int(days)} days", int(cap))).fetchall()
+    except sqlite3.OperationalError:
+        return set()
+    lines = set()
+    for row in rows:
+        for line in str(row["body"] or "").splitlines():
+            line = line.strip()
+            if line:
+                lines.add(line)
+    return lines
+
+
 def _plan_copy(connection, origin, token, run, item_row):
     """返回 None 表示仍在等待上游，请调度器继续推进其他商品。
 
@@ -934,7 +958,26 @@ def _plan_copy(connection, origin, token, run, item_row):
             scenes = json.loads(item_row["scenes"] or "[]")
         except (TypeError, ValueError):
             scenes = []
-        add_unique(copy_writer.write(profile, scenes, count * 4, seed=f"{run_id}|{product_id}"),
+        # 2026-12-24：本地稿也要避开「本批次其它商品」和「同店近 30 天」已经写过的句子
+        # （撞句体检：40 个商品 × 6 篇里 28% 的句子被多个商品共用）
+        avoid_lines = recent_batch_lines(connection, shop_id)
+        avoid_titles = set()
+        try:
+            for row in connection.execute(
+                    "SELECT body FROM buyershow_posts WHERE run_id=? AND COALESCE(body,'')<>''",
+                    (run_id,)):
+                avoid_lines.update(line.strip() for line in str(row["body"] or "").splitlines()
+                                   if line.strip())
+            for row in connection.execute(
+                    "SELECT p.title FROM buyershow_posts p JOIN buyershow_runs r USING(run_id)"
+                    " WHERE r.shop_id=? AND p.product_id=? AND p.run_id<>?"
+                    " AND r.created_at>=datetime('now', ?) AND COALESCE(p.title,'')<>''",
+                    (shop_id, str(product_id), run_id, f"-{int(COPY_DEDUPE_DAYS)} days")):
+                avoid_titles.add(str(row["title"] or ""))
+        except sqlite3.OperationalError:
+            pass
+        add_unique(copy_writer.write(profile, scenes, count * 4, seed=f"{run_id}|{product_id}",
+                                     avoid_lines=avoid_lines, avoid_titles=avoid_titles),
                    "local")
         if not fallback and len(variants) < count:
             fallback = "candidates_short"

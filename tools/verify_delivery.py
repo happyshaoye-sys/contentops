@@ -346,6 +346,14 @@ def main() -> int:
         ("web/js/api.js", "videosRewriteCopy", "前端接口：videosRewriteCopy"),
         ("tests/test_video_rewrite_blocked.py", "test_blocked_copy_is_listed_and_rewritten",
          "单测：被拦文案可重写并退回可选"),
+        # 2026-12-24：本地文案撞句优化（池子扩容 + 引导/收尾两级组合 + 跨商品句子级避重）
+        ("contentops/copy_writer.py", "MATERIAL_TAILS", "文案：面料句 × 收尾池两级组合"),
+        ("contentops/copy_writer.py", "DETAIL_LEADS", "文案：细节/卖点句引导语池"),
+        ("contentops/copy_writer.py", "def _expand", "文案：主句 × 引导/收尾 展开成候选"),
+        ("contentops/buyershow.py", "def recent_batch_lines",
+         "文案：近 30 天同店句子级避重"),
+        ("tests/test_copy_variety.py", "test_avoid_lines_keeps_another_product_out",
+         "单测：同材质两商品句子不撞"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

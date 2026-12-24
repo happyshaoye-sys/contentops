@@ -51,6 +51,50 @@ MATERIAL_LINES = (
     "{material}带点弹性，抬手弯腰也不勒，",
     "摸起来是那种细软的{material}，不粗糙，",
     "{material}纱线挺稳，揉一把也不怎么皱，",
+    # 2026-12-24 扩容（10 → 22）：40 个真实商品 × 6 篇的撞句体检里，
+    # 这一句池是最大的瓶颈（「针织不太起球…」被 10 个商品共用）。
+    "{material}上手的垂感挺顺，不会硬邦邦的，",
+    "{material}的近看纹理很匀，没有跳纱，",
+    "{material}摸着不毛躁，敏感肌也敢贴身穿，",
+    "近看{material}的颗粒感挺细腻，不显廉价，",
+    "{material}的光泽是哑光那种，不反光，",
+    "{material}这个手感很难得，介于厚实和轻盈之间，",
+    "实物比图片还看得出{material}的质感，",
+    "{material}凑近看没有杂色，颜色很干净，",
+    "{material}的厚度均匀，没有一块厚一块薄，",
+    "{material}摸一把就知道是认真挑的料子，",
+    "穿两天再摸{material}，也没起毛球，",
+    "{material}贴皮肤不闷，坐一天也不难受，",
+)
+
+# 2026-12-24：把「引导语 × 主句」再乘一层 —— 句子数从 22 直接到 22×10。
+# 只在主句读得通的位置加（面料句结尾多是逗号，可接后半句；细节/卖点句加前置引导）。
+MATERIAL_TAILS = (
+    "", "", "",                     # 一部分不加，保留原来的短句节奏
+    "这点比想象中加分。",
+    "摸过就记住了。",
+    "贴身穿的感受很直接。",
+    "这个细节我给满分。",
+    "不是那种廉价的质感。",
+    "同事上手也问了链接。",
+    "穿出门被夸过两次。",
+    "自己在家翻来覆去看了好几遍。",
+)
+DETAIL_LEADS = (
+    "", "", "",
+    "再细看：",
+    "有个细节想单独说：",
+    "容易忽略的一点是",
+    "必须夸一句，",
+    "近看才发现，",
+)
+POINT_LEADS = (
+    "", "", "",
+    "最喜欢的一点：",
+    "专门说下",
+    "记忆点就在",
+    "值得单独讲的是",
+    "别人先注意到的就是",
 )
 
 # ------------------------------------------------ 第一句（材质/手感）按品类族写
@@ -241,6 +285,9 @@ def material_family(profile: dict, material: str) -> str:
 
 def material_line(rng: random.Random, profile: dict, material: str, avoid=()) -> str:
     family = material_family(profile, material)
+    # 2026-12-24：其它面料族的池子只有 6~9 条（羽绒/棉/毛呢/垂感…），同族商品一多就撞句，
+    # 也吃同一套收尾池（只有逗号结尾的半句才会被接，见 _expand）
+    tails = MATERIAL_TAILS
     if family == "knit":
         material = material or "针织"   # 针织族本来就是针织，沿用原来的句子
         # 2026-12-20：以前普通针织只放开前 3 句，一个商品写 8 篇就撞 6 次 —— 现在整池都能用
@@ -248,7 +295,7 @@ def material_line(rng: random.Random, profile: dict, material: str, avoid=()) ->
     else:
         with_name, without_name = FAMILY_LINES[family]
         bank = with_name if material else without_name
-    return _avoid_pick(rng, bank, avoid, material=material)
+    return _avoid_pick(rng, bank, avoid, tails=tails, material=material)
 # ------------------------------------------------ 卖点词：从商品标题里原样取，放进标题和第二句
 # (标题里的写法, 文案里的叫法)；越靠前越优先，标题最多放 2 个
 SELLING_POINTS = (
@@ -308,6 +355,17 @@ POINT_LINES = (
     "{point}这块细节，路人看了也会问链接。",
     "{point}做得很克制，配素色也不单调。",
     "{point}近看才发现的用心，远看也不花哨。",
+    # 2026-12-24 扩容（10 → 20）：撞句体检里 POINT 池只有 10 条，同卖点商品互相撞
+    "{point}这一点做得挺聪明，不费力的好看。",
+    "{point}是那种越看越有意思的处理。",
+    "买之前就冲着{point}，到手没失望。",
+    "{point}这块处理得很顺，不是硬加的。",
+    "{point}配这件刚好，多一分就过了。",
+    "翻到{point}那里，才觉得这钱花得值。",
+    "{point}是这件的灵魂，别处都没它出彩。",
+    "{point}这种细节，一般只在贵一点的款上有。",
+    "别家同款很少做{point}这一处。",
+    "{point}让整件看着不止这个价。",
 )
 POINT_COLLAR_LINES = (
     "{collar}加上{point}，这一处的层次就出来了。",
@@ -318,6 +376,13 @@ POINT_COLLAR_LINES = (
     "{collar}和{point}的比例刚好，不会看着太满。",
     "先看到{point}，再看{collar}，两处都不抢戏。",
     "{collar}配{point}，日常穿也不腻。",
+    # 2026-12-24 扩容（8 → 14）
+    "{collar}显脸小，{point}又加了记忆点。",
+    "{collar}是干净线条，{point}补了层次感。",
+    "两处都是重点：{collar}和{point}，但都不抢戏。",
+    "{point}让{collar}这块更有看头。",
+    "{collar}的弧线配上{point}，一点不单调。",
+    "近看{collar}，远看{point}，怎么看都不腻。",
 )
 PLAIN_DETAIL_LINES = (
     "走线细密平整，凑近看也经得起看。",
@@ -448,14 +513,15 @@ def detail_line(rng: random.Random, profile: dict, collar: str, has_collar: bool
     if points:
         point = points[0]
         if has_collar and rng.random() < 0.5:
-            return _avoid_pick(rng, POINT_COLLAR_LINES, avoid, collar=collar, point=point)
-        return _avoid_pick(rng, POINT_LINES, avoid, point=point)
+            return _avoid_pick(rng, POINT_COLLAR_LINES, avoid, leads=POINT_LEADS,
+                               collar=collar, point=point)
+        return _avoid_pick(rng, POINT_LINES, avoid, leads=POINT_LEADS, point=point)
     if detail not in GENERIC_DETAILS:
         bank = DETAIL_LINES if has_collar else DETAIL_LINES_NO_COLLAR
-        return _avoid_pick(rng, bank, avoid, collar=collar, detail=detail)
+        return _avoid_pick(rng, bank, avoid, leads=DETAIL_LEADS, collar=collar, detail=detail)
     if has_collar:
-        return _avoid_pick(rng, PLAIN_COLLAR_LINES, avoid, collar=collar)
-    return _avoid_pick(rng, PLAIN_DETAIL_LINES, avoid)
+        return _avoid_pick(rng, PLAIN_COLLAR_LINES, avoid, leads=DETAIL_LEADS, collar=collar)
+    return _avoid_pick(rng, PLAIN_DETAIL_LINES, avoid, leads=DETAIL_LEADS)
 
 
 DETAIL_LINES = (
@@ -471,6 +537,17 @@ DETAIL_LINES = (
     "{collar}贴合颈线，{detail}也不扎眼。",
     "喜欢{collar}的处理，配{detail}很耐看。",
     "{collar}不松垮，{detail}收得也利落。",
+    # 2026-12-24 扩容（12 → 22）
+    "{collar}的开口大小刚好，配{detail}很自然。",
+    "{collar}和{detail}都是按样衣做的，没走形。",
+    "{detail}这块做得仔细，{collar}也不含糊。",
+    "先看{collar}，再看{detail}，两处都齐整。",
+    "{collar}没有多余的褶，{detail}也不乱。",
+    "{collar}这一圈收得干净，{detail}也对得上。",
+    "{detail}和{collar}搭在一起，整件更完整。",
+    "{collar}边缘很平整，{detail}没偷工。",
+    "实物看{collar}和{detail}，比图上还清楚。",
+    "{collar}这块弧度舒服，配{detail}正好。",
 )
 # 标题/画像里没抓到他领型时的兜底句（别硬塞「小常规」这类怪词）
 DETAIL_LINES_NO_COLLAR = (
@@ -486,6 +563,15 @@ DETAIL_LINES_NO_COLLAR = (
     "{detail}做得整齐，翻过来看也舒服。",
     "细节是{detail}，近看才发现的用心。",
     "{detail}收得干净，没有多余线头。",
+    # 2026-12-24 扩容（12 → 20）
+    "{detail}的走线均匀，没有跳针的地方。",
+    "{detail}这块不偷工，摸得到做工。",
+    "{detail}收尾很利落，看着就规整。",
+    "细看{detail}，比图上还清楚。",
+    "{detail}是这件的加分项，不显眼但扎实。",
+    "{detail}的位置摆得很正，不歪不偏。",
+    "{detail}做得比同价位讲究。",
+    "从{detail}能看出这牌子做衣服的态度。",
 )
 FIT_LINES = (
     "{fit}，微胖也能穿，{effect}。",
@@ -504,10 +590,25 @@ FIT_LINES = (
     "{fit}，内搭一件也不挤，{effect}。",
     "{fit}，袖口和下摆都不堆料，{effect}。",
     "{fit}，抬手时肩线也不跟着跑，{effect}。",
+    # 2026-12-24 扩容（14 → 24）
+    "{fit}，坐着办公一下午也不紧绷，{effect}。",
+    "{fit}的宽度刚好，不当外套也不憋，{effect}。",
+    "肩背这块做得平，{fit}更顺，{effect}。",
+    "{fit}，上身不压肩也不显胖，{effect}。",
+    "{fit}留了一点活动量，蹲下也不顶，{effect}。",
+    "从侧面看{fit}特别顺，{effect}。",
+    "{fit}，配修身内搭也不显臃肿，{effect}。",
+    "腰那一圈不堆，{fit}看着更清爽，{effect}。",
+    "{fit}，下摆长度刚好卡在胯上，{effect}。",
+    "{fit}，肩线不宽不窄，{effect}。",
 )
 EFFECTS = ("显瘦一圈", "比例看着更挺", "侧面很利落", "下摆不鼓包", "腰线出来了",
            "视觉上瘦半码", "遮住小肚腩",
-           "轮廓更干净", "肩线不塌", "走路带风", "显得人更精神", "整体更立体")
+           "轮廓更干净", "肩线不塌", "走路带风", "显得人更精神", "整体更立体",
+           # 2026-12-24 扩容（12 → 22）：版型句 = FIT × EFFECT，效果词越多组合越多
+           "看着比实际瘦", "身材比例被拉长", "整个人利落了", "胯部不显宽",
+           "颈肩线更清爽", "上身有松弛感", "不堆料也不塌", "显得干净利索",
+           "背部线条顺", "小腹不明显")
 SCENE_LINES = (
     "配{lower}就是{style}那味，通勤约会都能穿。",
     "搭{lower}再踩双短靴，{style}直接到位✨",
@@ -521,6 +622,17 @@ SCENE_LINES = (
     "配{lower}上了地铁，随手一拍就{style}。",
     "搭{lower}去见朋友，{style}这点被夸了。",
     "配{lower}出门，{style}这块没踩雷。",
+    # 2026-12-24 扩容（12 → 22）
+    "配{lower}去上班，{style}也不显得刻意。",
+    "周末配{lower}逛个街，{style}很自然。",
+    "搭{lower}加双帆布鞋，{style}更日常。",
+    "{lower}换成深色，{style}更沉稳。",
+    "配{lower}喝杯热咖啡，{style}也在线。",
+    "搭{lower}去看展，{style}这两字被夸了。",
+    "上身配{lower}，{style}一点都不费劲。",
+    "配{lower}坐一天办公室，{style}还在。",
+    "随便搭条{lower}，{style}就出来了。",
+    "配{lower}拍张照，{style}不用滤镜。",
 )
 # 春夏款不踩短靴；条数、顺序与 SCENE_LINES 对齐，随机序列不变
 SUMMER_SCENE_LINES = (
@@ -536,6 +648,17 @@ SUMMER_SCENE_LINES = (
     "配{lower}上了地铁，随手一拍就{style}。",
     "搭{lower}去见朋友，{style}这点被夸了。",
     "配{lower}出门，{style}这块没踩雷。",
+    # 2026-12-24 扩容（12 → 22）
+    "配{lower}去上班，{style}也不显得刻意。",
+    "周末配{lower}逛个街，{style}很自然。",
+    "搭{lower}加双帆布鞋，{style}更日常。",
+    "{lower}换成浅色，{style}更清爽。",
+    "配{lower}喝杯冰美式，{style}也在线。",
+    "搭{lower}去看展，{style}这两字被夸了。",
+    "上身配{lower}，{style}一点都不费劲。",
+    "配{lower}坐一天办公室，{style}还在。",
+    "随便搭条{lower}，{style}就出来了。",
+    "配{lower}拍张照，{style}不用滤镜。",
 )
 LOWERS = ("深色半身裙", "阔腿牛仔裤", "直筒西裤", "百褶裙", "黑色打底裤", "亚麻长裤",
           "浅色直筒牛仔裤", "米色阔腿裤", "黑色半裙", "灰色半裙", "杏色直筒裤")
@@ -594,16 +717,42 @@ def _template_used(template: str, avoid: Iterable[str]) -> bool:
     return any(fragment in line for fragment in fragments for line in avoid)
 
 
-def _avoid_pick(rng: random.Random, bank: Iterable[str], avoid, **fields) -> str:
+def _expand(bank: Iterable[str], fields: dict, *, leads=(), where="before", tails=()) -> list[str]:
+    """把「主句 × 引导语/收尾」展开成候选整句（2026-12-24）。
+
+    撞句体检（tools/_copy_pool_audit.py）显示：40 个真实商品 × 6 篇 = 960 句里，
+    28% 的句子被多个商品共用 —— 因为单个池子只有 10~14 条模板，同材质商品必然挤在一起。
+    把句子写成两级：池子（主句）× 引导/收尾池 → 说法数一下子上一个数量级。
+    """
+    out = []
+    lead_pool = list(leads) or [""]
+    tail_pool = list(tails) or [""]
+    for line in bank:
+        text = line.format(**fields)
+        for lead in lead_pool:
+            piece = f"{lead}{text}" if where == "before" else f"{text}{lead}"
+            for tail in tail_pool:
+                # 收尾只能接在「逗号结尾」的半句后面（「…贴身穿不扎，」+「这点很加分。」）
+                if tail and not piece.rstrip().endswith(("，", ",", "：", ":")):
+                    continue
+                out.append(f"{piece}{tail}")
+    return out
+
+
+def _avoid_pick(rng: random.Random, bank: Iterable[str], avoid, *, leads=(), where="before",
+                tails=(), **fields) -> str:
     """从池子里挑一句还没被用过的（全都撞过了才随机挑），拼好字段再返回。
 
     2026-12-19：只重写几篇时，别的篇（已发布）用过的句子要避开——原来只有
     版型句和场景句走「避开」，面料句和细节句纯随机，8 篇同一个商品必然撞句。
+    2026-12-24：bank 可以是「主句池」，leads/tails 再乘一层（见 _expand）。
     """
     avoid = {str(line) for line in (avoid or ()) if str(line).strip()}
-    bank = list(bank)
-    options = [line for line in bank if line.format(**fields) not in avoid] or bank
-    return _pick(rng, options).format(**fields)
+    rendered = _expand(bank, fields, leads=leads, where=where, tails=tails)
+    if not rendered:
+        return ""
+    options = [text for text in rendered if text not in avoid] or rendered
+    return _pick(rng, options)
 
 
 WARM_WORDS = ("羽绒", "鸭绒", "鹅绒", "棉服", "棉衣", "毛呢", "呢子", "加绒", "加厚", "保暖", "冬")
@@ -676,6 +825,14 @@ def write(profile: dict, scenes: Iterable[dict] = (), count: int = 3, seed: str 
     used_lines: set[str] = {str(line) for line in (avoid_lines or ()) if str(line).strip()}
     used_templates: set[str] = set()
 
+    template_blocked: dict[str, bool] = {}
+
+    def _blocked(template):
+        """这句式写出来过吗（结果缓存：avoid 可能有上千行，别每个候选都扫一遍）。"""
+        if template not in template_blocked:
+            template_blocked[template] = _template_used(template, used_lines)
+        return template_blocked[template]
+
     def pick_line(bank, rng):
         """从池子里挑一条还没用过的句式（都用过了再随机）。
 
@@ -683,7 +840,7 @@ def write(profile: dict, scenes: Iterable[dict] = (), count: int = 3, seed: str 
         8 篇同一个商品，「一上身就是…的轮廓，不堆料…」这种句子撞了很显眼。
         """
         fresh = [line for line in bank if line not in used_templates]
-        options = [line for line in fresh if not _template_used(line, used_lines)] or fresh or list(bank)
+        options = [line for line in fresh if not _blocked(line)] or fresh or list(bank)
         chosen = rng.choice(options)
         used_templates.add(chosen)
         return chosen
