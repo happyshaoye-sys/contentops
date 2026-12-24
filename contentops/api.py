@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -671,14 +672,18 @@ def overview():
         for offset in range(6, -1, -1):
             start = day_starts(offset)
             end = day_starts(offset - 1) if offset else db.now()
+            # 2026-12-23：_buyershow_today 一天要算两次（produced / published 各调一次），
+            # 7 天就是 14 次、约 0.7 秒 —— 页面每 7 秒轮询一次 /api/overview，
+            # 这就是「图文飞轮加载慢」里最大的那块。一天只调一次。
+            bs_day = _buyershow_today(connection, start, end)
             history.append({
                 "date": start[:10],
                 "produced": connection.execute(
                     "SELECT COUNT(*) FROM assets WHERE asset_type='成片' AND created_at>=? AND created_at<?",
-                    (start, end)).fetchone()[0] + _buyershow_today(connection, start, end)["produced"],
+                    (start, end)).fetchone()[0] + bs_day["produced"],
                 "published": connection.execute(
                     "SELECT COUNT(*) FROM publishes WHERE status IN ('submitted','published') AND created_at>=? AND created_at<?",
-                    (start, end)).fetchone()[0] + _buyershow_today(connection, start, end)["published"],
+                    (start, end)).fetchone()[0] + bs_day["published"],
                 "blocked": connection.execute(
                     "SELECT COUNT(*) FROM checks WHERE check_result='block' AND created_at>=? AND created_at<?",
                     (start, end)).fetchone()[0],
@@ -1145,18 +1150,26 @@ def content_attach_video():
     return jsonify(ok=True, rpa_id=rpa_id, message=message)
 
 
+_SETTLE_AT = {}
+
+
 @bp.get("/api/flywheel")
 def flywheel_status():
     shop = request.args.get("shop")
     with db.connect() as connection:
         try:
             flywheel.validate_shop(connection, shop)
-            # 执行记录的状态也跟着最新帖子状态重算（12-19 那批 93/93 发完了还挂在「需核对」）
-            try:
-                if flywheel.settle(connection):
-                    connection.commit()
-            except (ValueError, KeyError, TypeError):
-                pass
+            # 执行记录的状态也跟着最新帖子状态重算（12-19 那批 93/93 发完了还挂在「需核对」）。
+            # 每次打开页面都重算一遍是浪费：同一个店铺 60 秒内只算一次
+            #（2026-12-23 用户反馈「图文飞轮加载时间有些长」）。
+            last = _SETTLE_AT.get(shop, 0.0)
+            if time.monotonic() - last > 60:
+                try:
+                    if flywheel.settle(connection):
+                        connection.commit()
+                except (ValueError, KeyError, TypeError):
+                    pass
+                _SETTLE_AT[shop] = time.monotonic()
             return jsonify(flywheel.status(connection, shop))
         except ValueError as error:
             return jsonify(error=str(error)), 400

@@ -73,7 +73,8 @@ class FlywheelTests(unittest.TestCase):
         plan = flywheel.make_plan(self.c, SHOP, self.day, self.gmv([("100001", 900, self.day)]), {"100001": 30})
         self.assertEqual(plan["products"][0]["count"], buyershow.MAX_COUNT)
         queued = {"day": self.day, "total": 2, "products": [{"product_id": "100001", "count": 2}]}
-        self.c.execute("INSERT INTO flywheel_days VALUES (?,?,?,?,?,?,?,?)",
+        self.c.execute("INSERT INTO flywheel_days (shop_id,day,seq,plan,run_id,phase,detail,"
+                       "created_at,updated_at) VALUES (?,?,1,?,?,?,?,?,?)",
                        (SHOP, self.day, json.dumps(queued), None, "queued", "", db.now(), db.now()))
         plan = flywheel.make_plan(self.c, SHOP, self.day, self.gmv([("100001", 900, self.day)]), {"100001": 3})
         self.assertEqual((plan["products"][0]["available"], plan["products"][0]["reserved"],
@@ -212,8 +213,8 @@ class FlywheelTests(unittest.TestCase):
         """执行记录的状态要跟着帖子状态走：全发完就该「已完成」，失败才留「需核对」。"""
         stamp = db.now()
         self.c.execute(
-            "INSERT INTO flywheel_days (shop_id,day,plan,phase,detail,run_id,created_at,updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO flywheel_days (shop_id,day,seq,plan,phase,detail,run_id,created_at,updated_at)"
+            " VALUES (?,?,1,?,?,?,?,?,?)",
             (SHOP, self.day, json.dumps({"total": 3, "products": []}), "attention",
              "搜推提交成功回执 1/3 篇，其余篇见生图中心", f"run-{self.day}", stamp, stamp))
         for idx, status in ((1, "published"), (2, "published"), (3, "queued")):
@@ -332,7 +333,8 @@ class FlywheelTests(unittest.TestCase):
     def test_generation_waits_for_fresh_check_then_reduces_to_verified_slots(self):
         plan = {"products": [{"product_id": "100001", "count": 5}, {"product_id": "100002", "count": 3}],
                 "total": 8}
-        self.c.execute("INSERT INTO flywheel_days VALUES (?,?,?,?,?,?,?,?)",
+        self.c.execute("INSERT INTO flywheel_days (shop_id,day,seq,plan,run_id,phase,detail,"
+                       "created_at,updated_at) VALUES (?,?,1,?,?,?,?,?,?)",
                        (SHOP, self.day, json.dumps(plan), None, "queued", "", db.now(), db.now()))
         def row():
             return self.c.execute("SELECT * FROM flywheel_days").fetchone()
@@ -353,7 +355,8 @@ class FlywheelTests(unittest.TestCase):
 
     def test_verification_blocks_generation_and_shows_the_reason(self):
         plan = {"products": [{"product_id": "100001", "count": 1}], "total": 1}
-        self.c.execute("INSERT INTO flywheel_days VALUES (?,?,?,?,?,?,?,?)",
+        self.c.execute("INSERT INTO flywheel_days (shop_id,day,seq,plan,run_id,phase,detail,"
+                       "created_at,updated_at) VALUES (?,?,1,?,?,?,?,?,?)",
                        (SHOP, self.day, json.dumps(plan), None, "queued", "", db.now(), db.now()))
         def row():
             return self.c.execute("SELECT * FROM flywheel_days").fetchone()
@@ -654,17 +657,20 @@ class FlywheelTests(unittest.TestCase):
                     return moment.astimezone(tz) if tz else moment
             return _Now
 
+        # 2026-12-23：原来把「今天」写死成 2026-12-23，跨过北京时间零点后 business_day()
+        # 变成 12-24、而快照写在 12-23，测试就假失败。改成跟着 day 走。
+        base = date.fromisoformat(day)
         with patch.object(flywheel.db, "connect", fake_connect), \
-                patch.object(flywheel, "datetime", make_now(_dt(2026, 12, 23, 10, 0,
-                                                               tzinfo=flywheel.CHINA_TZ))):
+                patch.object(flywheel, "datetime", make_now(_dt(base.year, base.month, base.day,
+                                                               10, 0, tzinfo=flywheel.CHINA_TZ))):
             flywheel._next_intake = 0.0
             self.assertFalse(flywheel.intake())        # 19 点前：不排
         self.assertIsNone(self.c.execute(
             "SELECT 1 FROM flywheel_days WHERE shop_id=? AND day=?", (SHOP, day)).fetchone())
 
         with patch.object(flywheel.db, "connect", fake_connect), \
-                patch.object(flywheel, "datetime", make_now(_dt(2026, 12, 23, 19, 30,
-                                                               tzinfo=flywheel.CHINA_TZ))):
+                patch.object(flywheel, "datetime", make_now(_dt(base.year, base.month, base.day,
+                                                               19, 30, tzinfo=flywheel.CHINA_TZ))):
             flywheel._next_intake = 0.0
             self.assertTrue(flywheel.intake())         # 到点：排
         plan = json.loads(self.c.execute("SELECT plan FROM flywheel_days WHERE shop_id=? AND day=?",
@@ -673,6 +679,46 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual(plan["window"]["end"], two_days_ago)
         self.assertEqual([item["product_id"] for item in plan["products"]], ["100001"])
         del original_now
+
+    def test_manual_plans_can_repeat_in_one_day(self):
+        """2026-12-23 用户要求：**人工不限制每天一次**，可以反复排（自动排期仍然每天一次）。
+
+        一天多批靠 flywheel_days.seq 区分；连点两下「启动」不能排出两份一样的；
+        第二批要把第一批已占的坑位算进去。
+        """
+        slots = {"100001": 3, "100002": 3}
+        gmv = self.gmv([("100001", 900, self.day), ("100002", 800, self.day)])
+        plan = flywheel.make_plan(self.c, SHOP, self.day, gmv, slots)
+        self.c.commit()          # make_plan 里会写 GMV，先把事务交掉（queue_day 要 BEGIN IMMEDIATE）
+        first = flywheel.queue_day(self.c, SHOP, self.day, gmv, slots,
+                                   expected_plan=plan["plan_id"], selected_product_ids=["100001"])
+        self.assertEqual((first["seq"], first["planned"]), (1, 3))
+        self.c.commit()          # queue_day 用的是 BEGIN IMMEDIATE，测完自己收事务
+        # 连点：同一个 plan_id 再提交一次 → 返回同一批，不再插一行
+        again = flywheel.queue_day(self.c, SHOP, self.day, gmv, slots,
+                                   expected_plan=plan["plan_id"], selected_product_ids=["100001"])
+        self.c.commit()
+        self.assertEqual(again["seq"], 1)
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM flywheel_days").fetchone()[0], 1)
+        # 再预览一次：第一批占掉的 3 个坑位要扣掉，剩下的排第 2 批
+        later = flywheel.make_plan(self.c, SHOP, self.day, gmv, slots)
+        self.c.commit()
+        self.assertEqual({row["product_id"]: row["count"] for row in later["products"]},
+                         {"100002": 3})
+        second = flywheel.queue_day(self.c, SHOP, self.day, gmv, slots,
+                                    expected_plan=later["plan_id"], selected_product_ids=["100002"])
+        self.c.commit()
+        self.assertEqual((second["seq"], second["planned"]), (2, 3))
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM flywheel_days").fetchone()[0], 2)
+        # 自动排期仍然每天只排一次：已经有批次就直接返回最新那批
+        auto = flywheel.queue_day(self.c, SHOP, self.day, gmv, slots, automatic=True)
+        self.c.commit()
+        self.assertEqual(auto["seq"], 2)
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM flywheel_days").fetchone()[0], 2)
+        # 执行记录里按「日 + 批次」倒序给出来
+        runs = flywheel.status(self.c, SHOP)["runs"]
+        self.assertEqual([(row["day"], row["seq"]) for row in runs[:2]],
+                         [(self.day, 2), (self.day, 1)])
 
     def test_export_receipt_downloads_tables_and_merges_into_snapshot(self):
         """2026-12-23：素材中心「导出数据」——扩展只回 fileUrl，中台下载落盘再合并成当天快照。"""

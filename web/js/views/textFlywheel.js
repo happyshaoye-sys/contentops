@@ -131,6 +131,8 @@ function paintStatus(section, status) {
       </div>
       ${table([
         { label: "业务日期", key: "day" },
+        // 2026-12-23：同一天可以排多批，得能一眼分清是第几批
+        { label: "批次", render: (row) => `第 ${row.seq || 1} 批` },
         { label: "生图批次", key: "run_id" },
         { label: "状态", render: (row) => phaseChip(row.phase) },
         { label: "计划套数", key: "planned", align: "right" },
@@ -285,7 +287,8 @@ export async function render(root, ctx) {
   }
 
   function syncControls() {
-    const startedToday = status.runs?.some((run) => run.day === status.day);
+    // 2026-12-23 用户拍板：不限制每天只排一次，人工可以反复排（自动排期仍每天一次）
+    const runsToday = (status.runs || []).filter((run) => run.day === status.day);
     const dated = draft.day && draft.gmvDay && draft.gmvDay <= draft.day;
     // 当天快照刚拉过就别再点：一次 45 个素材中心请求，连点会被平台限流
     const snapshot = status.categories || {};
@@ -312,8 +315,9 @@ export async function render(root, ctx) {
     const rows = selectedProducts();
     const startButton = previewHost.querySelector('[data-act="fw-start"]');
     if (startButton) {
-      startButton.textContent = startedToday ? "今天已启动排期" : "启动今天的排期";
-      startButton.disabled = busy || startedToday || draft.day !== status.day
+      startButton.textContent = runsToday.length
+        ? `再排一批（今天已排 ${runsToday.length} 批）` : "启动今天的排期";
+      startButton.disabled = busy || draft.day !== status.day
         || !draft.preview?.supports_selection || !rows.length;
     }
     section.querySelectorAll('input, select, [data-act="fw-policy"], [data-act="fw-refresh"]')
@@ -543,7 +547,12 @@ export async function render(root, ctx) {
       } else if (action === "fw-start") {
         const rows = selectedProducts();
         const total = rows.reduce((sum, row) => sum + row.count, 0);
-        const accepted = await confirmAction(`启动 ${draft.day} 的排期？已勾选 ${fmt.n(rows.length)} 个商品，计划生成 ${fmt.n(total)} 套，出图后将排队提交搜推。`, { okText: "启动排期" });
+        const made = (status.runs || []).filter((run) => run.day === status.day).length;
+        const accepted = await confirmAction(
+          `启动 ${draft.day} 的第 ${made + 1} 批排期？已勾选 ${fmt.n(rows.length)} 个商品，`
+          + `计划生成 ${fmt.n(total)} 套，出图后将排队提交搜推。`
+          + (made ? "（同一天可以排多批，已提交的篇和已占的坑位会自动避开）" : ""),
+          { okText: "启动排期" });
         if (!accepted || !section.isConnected) return;
         await api.post("/api/flywheel/start", await payload({
           plan_id: draft.preview.plan_id, selected_product_ids: rows.map((row) => row.product_id),

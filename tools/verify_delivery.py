@@ -300,6 +300,16 @@ def main() -> int:
          "导出：超时回执写清轮询次数与最后状态"),
         ("tests/test_extension_flywheel_export.cjs", "轮着查",
          "单测：导出 5 张表并行建任务 + 超时诊断"),
+        # 2026-12-23 用户：不限制每天只排一次，人工可以反复排；顺便治「页面加载慢」
+        ("contentops/flywheel.py", '"seq": seq', "图文飞轮：同一业务日可以排多批"),
+        ("contentops/bootstrap.py", "_migrate_flywheel_day_seq",
+         "迁移：flywheel_days 主键加批次号（一天多批）"),
+        ("web/js/views/textFlywheel.js", "再排一批", "图文飞轮：页面允许同一天多次排期"),
+        ("web/js/views/textFlywheel.js", "第 ${row.seq || 1} 批", "图文飞轮：执行记录显示第几批"),
+        ("contentops/api.py", "_SETTLE_AT", "图文飞轮：打开页面 60 秒内不重复重算执行记录"),
+        ("server.py", "slow.log", "慢请求记账（超过 0.8 秒的接口写 data/slow.log）"),
+        ("tests/test_flywheel.py", "test_manual_plans_can_repeat_in_one_day",
+         "单测：人工一天可排多批，自动排期仍一天一次"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

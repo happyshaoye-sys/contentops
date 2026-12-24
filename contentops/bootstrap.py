@@ -125,12 +125,45 @@ def _add_missing_columns(connection, table, definitions):
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def _migrate_flywheel_day_seq(connection):
+    """flywheel_days 的主键从 (店铺, 业务日) 改成 (店铺, 业务日, 第几批)。
+
+    2026-12-23 用户要求：**不限制每天只排一次**，人工可以反复排（自动排期仍是每天一次）。
+    一天多批就得让同一 (店铺,日) 有多行；SQLite 改不了主键，只能整表重建。
+    """
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(flywheel_days)")}
+    if not columns or "seq" in columns:
+        return False
+    connection.executescript("""
+        CREATE TABLE flywheel_days_new (
+            shop_id TEXT NOT NULL REFERENCES shops(shop_id),
+            day TEXT NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 1,
+            plan TEXT NOT NULL,
+            run_id TEXT UNIQUE,
+            phase TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (shop_id, day, seq)
+        );
+        INSERT INTO flywheel_days_new (shop_id, day, seq, plan, run_id, phase, detail,
+                                       created_at, updated_at)
+            SELECT shop_id, day, 1, plan, run_id, phase, detail, created_at, updated_at
+            FROM flywheel_days;
+        DROP TABLE flywheel_days;
+        ALTER TABLE flywheel_days_new RENAME TO flywheel_days;
+    """)
+    return True
+
+
 def bootstrap():
     db.DATA.mkdir(parents=True, exist_ok=True)
     with db.connect() as connection:
         connection.executescript(db.SCHEMA)
         for table, definitions in ADDED_COLUMNS.items():
             _add_missing_columns(connection, table, definitions)
+        _migrate_flywheel_day_seq(connection)
         # 这些表是"用到才建"的：全新安装时如果没人先调它们，看板聚合会 500（no such table）
         from . import buyershow, videos
         buyershow.ensure_tables(connection)

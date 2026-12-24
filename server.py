@@ -12,11 +12,12 @@ import re
 import secrets
 import sys
 import threading
+import time
 import webbrowser
 from contextlib import contextmanager
 from datetime import timedelta
 
-from flask import Flask, jsonify, redirect, request, send_from_directory
+from flask import Flask, g, jsonify, redirect, request, send_from_directory
 from werkzeug.exceptions import HTTPException
 
 import workflow as flow
@@ -84,6 +85,7 @@ def create_app():
     @app.before_request
     def gate():
         """登录闸门：除了登录页/静态资源/扩展通道/本机脚本 key，其余一律要求已登录。"""
+        g._started_at = time.monotonic()
         path = request.path or "/"
         if request.method == "OPTIONS":
             return None
@@ -141,6 +143,19 @@ def create_app():
 
     @app.after_request
     def headers(response):
+        # 慢请求记账（2026-12-23 用户反馈「图文飞轮加载时间有些长」）：
+        # 光看推测没用，超过 0.8 秒的接口一律追加一行到 data/slow.log，
+        # 下次页面发卡直接看这个文件就知道是哪条接口慢。
+        try:
+            started = g.get("_started_at")
+            if started is not None:
+                spent = time.monotonic() - started
+                if spent > 0.8:
+                    path = request.full_path if request.query_string else request.path
+                    with (db.DATA / "slow.log").open("a", encoding="utf-8") as handle:
+                        handle.write(f"{db.now()}  {spent:6.2f}s  {request.method} {path}\n")
+        except OSError:
+            pass
         origin = request.headers.get("Origin") or ""
         response.headers["X-Content-Type-Options"] = "nosniff"
         if origin.startswith("chrome-extension://"):

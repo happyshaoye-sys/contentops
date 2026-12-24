@@ -144,7 +144,9 @@ def _reservations(connection, shop, day, *, exclude_day=None):
     for row in connection.execute(
             "SELECT plan FROM flywheel_days WHERE shop_id=? AND phase='queued' AND day<>?",
             (shop, exclude_day or "")):
-        reservations.update({item["product_id"]: item["count"] for item in json.loads(row[0])["products"]})
+        # 2026-12-23：同一天可以有多批（人工反复排），同一个商品在两批里都要算占位 → 累加
+        for item in json.loads(row[0])["products"]:
+            reservations[item["product_id"]] += item["count"]
     return reservations
 
 
@@ -316,13 +318,23 @@ def queue_day(connection, shop, day, gmv, slots, *, expected_plan=None, automati
     if day != business_day():
         raise ValueError("只可执行当前业务日的坑位快照")
     connection.execute("BEGIN IMMEDIATE")
-    existing = connection.execute("SELECT * FROM flywheel_days WHERE shop_id=? AND day=?", (shop, day)).fetchone()
-    if existing:
-        return _summary(connection, existing)
-    if automatic and not connection.execute(
-            "SELECT 1 FROM flywheel_policy WHERE shop_id=? AND auto=1", (shop,)).fetchone():
-        return None
-    # 2026-12-23：自动排期一次最多 300 个商品、按 GMV 从高到低取
+    existing = connection.execute(
+        "SELECT * FROM flywheel_days WHERE shop_id=? AND day=? ORDER BY seq DESC", (shop, day)).fetchall()
+    if automatic:
+        if existing:
+            return _summary(connection, existing[0])     # 自动排期仍然每天只排一次
+        if not connection.execute("SELECT 1 FROM flywheel_policy WHERE shop_id=? AND auto=1",
+                                  (shop,)).fetchone():
+            return None
+    # 2026-12-23 用户要求：**人工可以反复排**，所以同一天允许多批（seq 递增）。
+    # 但连点两下「启动」不能排两份一样的：预览出的 plan_id 一样就直接返回已有的那批。
+    if existing and expected_plan is not None:
+        try:
+            if json.loads(existing[0]["plan"]).get("plan_id") == expected_plan:
+                return _summary(connection, existing[0])
+        except (TypeError, ValueError, KeyError):
+            pass
+    # 2026-12-23：自动排期一次最多 200 个商品、按 GMV 从高到低取
     #（手动排期仍按 buyershow.MAX_PRODUCTS=200、方案 A 的优先级排序）
     plan = make_plan(connection, shop, day, gmv, slots, categories=categories, gmv_day=gmv_day,
                      gmv_days=gmv_days, max_products=AUTO_MAX_PRODUCTS if automatic else None,
@@ -342,18 +354,23 @@ def queue_day(connection, shop, day, gmv, slots, *, expected_plan=None, automati
     window = plan["window"]
     detail = ("等待生图中心建立批次" if plan["total"] else
               f"没有滚动 {window['days']} 日 GMV 超过 {window['min_gmv']} 元且搜推仍有空位的商品")
+    seq = (existing[0]["seq"] if existing else 0) + 1
+    plan["seq"] = seq
     stamp = db.now()
     connection.execute(
-        "INSERT INTO flywheel_days (shop_id,day,plan,phase,detail,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
-        (shop, day, json.dumps(plan), phase, detail, stamp, stamp))
-    return {"day": day, "run_id": None, "phase": phase, "planned": plan["total"], "published": 0, "detail": detail}
+        "INSERT INTO flywheel_days (shop_id,day,seq,plan,phase,detail,created_at,updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (shop, day, seq, json.dumps(plan, ensure_ascii=False), phase, detail, stamp, stamp))
+    return {"day": day, "seq": seq, "run_id": None, "phase": phase, "planned": plan["total"],
+            "published": 0, "detail": detail}
 
 
 def _summary(connection, row):
     status = Counter(item[0] for item in connection.execute(
         "SELECT soutui_status FROM buyershow_posts WHERE run_id=?", (row["run_id"],)))
     plan = json.loads(row["plan"])
-    return {"day": row["day"], "run_id": row["run_id"], "phase": row["phase"], "detail": row["detail"],
+    return {"day": row["day"], "seq": int(row["seq"] or 1), "run_id": row["run_id"],
+            "phase": row["phase"], "detail": row["detail"],
             "planned": plan["total"], "published": status["published"],
             "uncertain": status["uncertain"], "slot_full": status["slot_full"]}
 
@@ -657,7 +674,8 @@ def export_status(connection, shop, day):
 def status(connection, shop):
     day = business_day()
     policy = connection.execute("SELECT auto FROM flywheel_policy WHERE shop_id=?", (shop,)).fetchone()
-    runs = connection.execute("SELECT * FROM flywheel_days WHERE shop_id=? ORDER BY day DESC LIMIT 14", (shop,))
+    runs = connection.execute("SELECT * FROM flywheel_days WHERE shop_id=?"
+                              " ORDER BY day DESC, seq DESC LIMIT 20", (shop,))
     options = gmv_options(connection)
     totals, window = window_totals(connection, shop, day)
     recent = connection.execute("SELECT MAX(day) FROM flywheel_gmv WHERE shop_id=? AND day<=?",
@@ -738,7 +756,8 @@ def intake():
 
 def _update(connection, row, phase, detail, run_id=None):
     connection.execute("UPDATE flywheel_days SET phase=?, detail=?, run_id=COALESCE(?,run_id), updated_at=?"
-                       " WHERE shop_id=? AND day=?", (phase, detail, run_id, db.now(), row["shop_id"], row["day"]))
+                       " WHERE shop_id=? AND day=? AND seq=?",
+                       (phase, detail, run_id, db.now(), row["shop_id"], row["day"], int(row["seq"] or 1)))
 
 
 def _start_batch(connection, row):
@@ -770,8 +789,9 @@ def _start_batch(connection, row):
     if not check_id:
         plan["slot_check_id"] = engine.enqueue_flywheel_slots(
             connection, row["shop_id"], product_ids, row["day"], preflight=True)
-        connection.execute("UPDATE flywheel_days SET plan=? WHERE shop_id=? AND day=?",
-                           (json.dumps(plan, ensure_ascii=False), row["shop_id"], row["day"]))
+        connection.execute("UPDATE flywheel_days SET plan=? WHERE shop_id=? AND day=? AND seq=?",
+                           (json.dumps(plan, ensure_ascii=False), row["shop_id"], row["day"],
+                            int(row["seq"] or 1)))
         _update(connection, row, "queued", "等待扩展复查生图前的最新坑位")
         return True
 
@@ -810,8 +830,9 @@ def _start_batch(connection, row):
     plan["products"] = [{**item, "available": fresh[pid], "reserved": reservations[pid], "count": counts[pid]}
                         for item in plan["products"] if (pid := item["product_id"]) in counts]
     plan["total"] = sum(counts.values())
-    connection.execute("UPDATE flywheel_days SET plan=? WHERE shop_id=? AND day=?",
-                       (json.dumps(plan, ensure_ascii=False), row["shop_id"], row["day"]))
+    connection.execute("UPDATE flywheel_days SET plan=? WHERE shop_id=? AND day=? AND seq=?",
+                       (json.dumps(plan, ensure_ascii=False), row["shop_id"], row["day"],
+                        int(row["seq"] or 1)))
     _update(connection, row, "running", f"坑位复查后排入 {plan['total']} 套，等待出图和搜推回执", result["run_id"])
     return True
 
@@ -1037,11 +1058,12 @@ def settle(connection, *, days=ATTENTION_LOOKBACK_DAYS):
 def tick():
     moved = intake()
     with db.connect() as connection:
-        rows = connection.execute("SELECT * FROM flywheel_days WHERE phase IN ('queued','running') ORDER BY day,created_at").fetchall()
+        rows = connection.execute("SELECT * FROM flywheel_days WHERE phase IN ('queued','running')"
+                                  " ORDER BY day, seq, created_at").fetchall()
         for row in rows:
             connection.execute("BEGIN IMMEDIATE")
-            current = connection.execute("SELECT * FROM flywheel_days WHERE shop_id=? AND day=?",
-                                         (row["shop_id"], row["day"])).fetchone()
+            current = connection.execute("SELECT * FROM flywheel_days WHERE shop_id=? AND day=? AND seq=?",
+                                         (row["shop_id"], row["day"], row["seq"])).fetchone()
             if current["phase"] == "queued":
                 moved = _start_batch(connection, current) or moved
             elif current["phase"] == "running":

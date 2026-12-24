@@ -335,13 +335,14 @@ CREATE TABLE IF NOT EXISTS flywheel_policy (
 CREATE TABLE IF NOT EXISTS flywheel_days (
     shop_id TEXT NOT NULL REFERENCES shops(shop_id),
     day TEXT NOT NULL,
+    seq INTEGER NOT NULL DEFAULT 1,
     plan TEXT NOT NULL,
     run_id TEXT UNIQUE,
     phase TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (shop_id, day)
+    PRIMARY KEY (shop_id, day, seq)
 );
 CREATE TABLE IF NOT EXISTS flywheel_gmv (
     shop_id TEXT NOT NULL REFERENCES shops(shop_id),
