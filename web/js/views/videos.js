@@ -41,6 +41,14 @@ export async function render(root, ctx) {
     : [{ key: "main", label: "主图视频位", supported: true },
        { key: "soutui", label: "搜推素材位", supported: true },
        { key: "guanghe", label: "光合视频", supported: true }];
+  // 2026-12-24：被「文案和商品不符」拦下的那些条 —— 页面上要有一个按钮能按商品标题重写
+  const blockedCopy = videos.filter((row) => {
+    const guanghe = (row.targets || {}).guanghe || {};
+    const soutui = (row.targets || {}).soutui || {};
+    const hit = (state) => String(state.message || "").includes("文案");
+    return (guanghe.status === "failed" && hit(guanghe))
+      || (soutui.status === "failed" && hit(soutui));
+  });
 
   root.innerHTML = `
     <div class="card" id="vs-local-scanner"></div>
@@ -75,6 +83,8 @@ export async function render(root, ctx) {
         <button class="btn btn-sm" data-act="vs-check-target" data-target="main">主图视频位</button>
         <button class="btn btn-sm" data-act="vs-check-target" data-target="soutui">搜推素材位</button>
         <button class="btn btn-sm" data-act="vs-check-target" data-target="guanghe">光合视频</button>
+        ${blockedCopy.length ? `<button class="btn btn-sm" data-act="vs-rewrite-copy"
+          title="被「文案和商品不符」拦下的那几条，按商品标题重写文案">按商品标题重写被拦文案（${fmt.n(blockedCopy.length)}）</button>` : ""}
       </div>
       ${table([
         {
@@ -162,6 +172,23 @@ export async function render(root, ctx) {
     }
     if (view.busy) {
       toast("上一步还在处理，等它回执后再点", "warn");
+      return;
+    }
+    if (action === "vs-rewrite-copy") {
+      // 2026-12-24：被「文案和商品不符」拦下的那几条，按商品标题重写文案（重写完坑位退回可选）
+      view.busy = true;
+      try {
+        const result = await ws.videosRewriteCopy({
+          shop: (ctx.state && ctx.state.shop) || "",
+          paths: blockedCopy.map((row) => row.path),
+        });
+        toast(result.message || `已重写 ${fmt.n(result.count || 0)} 条文案`, "ok");
+      } catch (error) {
+        toast(error.message || "重写文案失败", "err");
+      } finally {
+        view.busy = false;
+      }
+      await render(root, ctx);
       return;
     }
     if (action === "vs-sync-guanghe") {

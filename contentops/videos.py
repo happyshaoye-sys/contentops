@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -636,3 +637,95 @@ def guanghe_sync_state(connection, rpa_id, video_ids=None):
     summary["status"] = "done"
     summary["message"] = "回采完成"
     return summary
+
+
+# --------------------------------------------------------------- 文案被拦后的重写
+def blocked_copy_paths(connection):
+    """被「文案和商品不符」拦下的视频路径（视频仓库页面的提示用的是这个口径）。"""
+    ensure_tables(connection)
+    out = set()
+    for row in connection.execute(
+            "SELECT a.path AS path FROM video_assets a JOIN video_targets t ON t.video_id=a.video_id"
+            " WHERE COALESCE(t.message,'') LIKE '%文案%'"):
+        if str(row["path"] or "").strip():
+            out.add(str(row["path"]))
+    try:
+        for row in connection.execute(
+                "SELECT path FROM video_flywheel_files WHERE COALESCE(reason,'') LIKE '%文案%'"):
+            if str(row["path"] or "").strip():
+                out.add(str(row["path"]))
+    except sqlite3.OperationalError:
+        pass
+    return out
+
+
+def rewrite_blocked_copy(connection, shop_id="", paths=None, limit=300):
+    """按商品标题重写「文案和商品不符」被拦下的视频文案。
+
+    2026-12-24 用户反馈：视频仓库那一列写着「可以点『按商品标题重写文案』修正」，
+    但按钮只在视频飞轮页（预览之后）才有 —— 这里补上视频仓库这条路的实现：
+      · 给了 paths 就按这些；没给就把还在被拦的那些全重写；
+      · 每条按「这个商品已经有几条视频」轮转 + 避开同商品已用过的标题（和导入时同一套）；
+      · 重写完把被拦的坑位退回 idle，运营可以重新勾选发布。
+    """
+    from . import const, copy_guard
+
+    ensure_tables(connection)
+    wanted = [str(item) for item in (paths or []) if str(item or "").strip()]
+    targets = wanted or sorted(blocked_copy_paths(connection))
+    shop_default = str(shop_id or const.DEFAULT_SHOP)
+    rewritten, skipped = [], []
+    for path in targets[:int(limit)]:
+        asset = connection.execute("SELECT * FROM video_assets WHERE path=?", (path,)).fetchone()
+        if asset is None:
+            skipped.append({"path": path, "reason": "视频不在仓库里"})
+            continue
+        product_id = str(asset["product_id"] or "")
+        shop = str(asset["shop_id"] or "") or shop_default
+        product_title = _product_title(connection, product_id, shop)
+        if not product_title:
+            skipped.append({"path": path, "reason": "商品没有标题，先用聚水潭/生意参谋补标题"})
+            continue
+        siblings = [str(row["video_id"]) for row in connection.execute(
+            "SELECT video_id FROM video_assets WHERE product_id=? ORDER BY created_at, video_id",
+            (product_id,))]
+        ordinal = siblings.index(str(asset["video_id"])) if str(asset["video_id"]) in siblings else 0
+        used = {str(row["title"] or "") for row in connection.execute(
+            "SELECT title FROM video_assets WHERE product_id=? AND video_id<>?"
+            " AND COALESCE(title,'')<>''", (product_id, asset["video_id"]))}
+        picked = None
+        for step in range(6):
+            candidate = _auto_copy(connection, product_id, shop, ordinal + step,
+                                   used_titles=used)
+            title = str(candidate.get("title") or "")
+            if not title:
+                continue
+            if copy_guard.problems(product_title, title, candidate.get("body") or "",
+                                   candidate.get("topics") or []):
+                used.add(title)
+                continue
+            picked = candidate
+            break
+        if picked is None:
+            skipped.append({"path": path, "reason": "重写后仍过不了文案检查"})
+            continue
+        connection.execute(
+            "UPDATE video_assets SET title=?, caption=?, topics=? WHERE video_id=?",
+            (picked["title"][:60], str(picked.get("body") or "")[:1000],
+             json.dumps(picked.get("topics") or [], ensure_ascii=False), asset["video_id"]))
+        connection.execute(
+            "UPDATE video_targets SET status='idle', message='', updated_at=?"
+            " WHERE video_id=? AND COALESCE(message,'') LIKE '%文案%'",
+            (db.now(), asset["video_id"]))
+        try:
+            connection.execute(
+                "UPDATE video_flywheel_files SET reason=?, updated_at=? WHERE path=?",
+                ("文案已按商品标题重写，重新发布即可", db.now(), path))
+        except sqlite3.OperationalError:
+            pass        # 飞轮表可能还没建（视频仓库单独用也能跑）
+        rewritten.append({"path": path, "video_id": asset["video_id"],
+                          "product_id": product_id, "title": picked["title"]})
+    if rewritten:
+        db.log(connection, shop_default, "local", "视频仓库 · 按商品标题重写文案", "完成",
+               detail=f"重写 {len(rewritten)} 条｜跳过 {len(skipped)} 条")
+    return {"rewritten": rewritten, "skipped": skipped, "count": len(rewritten)}

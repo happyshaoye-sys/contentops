@@ -1943,6 +1943,31 @@ def videos_publish():
     return jsonify(ok=True, **result)
 
 
+@bp.post("/api/videos/rewrite-copy")
+def videos_rewrite_copy():
+    """视频仓库：按商品标题重写「文案和商品不符」被拦下的文案。
+
+    2026-12-24 用户反馈：那一列提示「可以点『按商品标题重写文案』修正」，但按钮只有
+    视频飞轮页（预览之后）才有。这里补上视频仓库这条路的入口。
+    body = {shop?, paths?: [...]}；不给 paths 就把还在被拦的全重写。
+    """
+    from . import videos as videos_module
+    payload = json_payload()
+    paths = payload.get("paths")
+    with db.connect() as connection:
+        try:
+            result = videos_module.rewrite_blocked_copy(
+                connection, shop_id=str(payload.get("shop") or ""),
+                paths=paths if isinstance(paths, list) else None)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+    message = (f"已重写 {result['count']} 条文案，可以重新勾选发布"
+               if result["count"] else "没有需要重写的文案（或都被拦在别的原因上）")
+    if result["skipped"]:
+        message += f"；跳过 {len(result['skipped'])} 条（{result['skipped'][0]['reason']}）"
+    return jsonify(ok=True, message=message, **result)
+
+
 # --------------------------------------------------------------- 生图实验台（新「买家秀」）
 @bp.get("/api/image-lab/refs")
 def image_lab_refs():

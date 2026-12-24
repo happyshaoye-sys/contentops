@@ -337,6 +337,15 @@ def main() -> int:
          "单测：春季场景不出现冬日字样"),
         ("tests/test_video_copy_rotation.py", "test_twelve_videos_get_twelve_titles",
          "单测：同商品 12 条视频 12 个标题"),
+        # 2026-12-24：视频仓库里提示「点按钮重写文案」，但按钮只在视频飞轮页 —— 补上入口
+        ("contentops/videos.py", "def rewrite_blocked_copy",
+         "视频仓库：按商品标题重写被拦文案"),
+        ("contentops/api.py", '@bp.post("/api/videos/rewrite-copy")',
+         "接口：视频仓库重写被拦文案"),
+        ("web/js/views/videos.js", "vs-rewrite-copy", "页面：视频仓库加「按商品标题重写被拦文案」按钮"),
+        ("web/js/api.js", "videosRewriteCopy", "前端接口：videosRewriteCopy"),
+        ("tests/test_video_rewrite_blocked.py", "test_blocked_copy_is_listed_and_rewritten",
+         "单测：被拦文案可重写并退回可选"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path
