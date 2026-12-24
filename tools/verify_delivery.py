@@ -367,6 +367,9 @@ def main() -> int:
          "缺图重排：上传主图失败只记这一条，不带停流水线"),
         ("tests/test_recover_missing_upload.py", "test_upload_urlerror_is_contained",
          "单测：上传主图 URLError 被兜住"),
+        # 2026-12-24：运营反馈「张嘴巴这个动作太诡异了」——打哈欠那条动作换成中性动作
+        ("tests/test_no_yawn_action.py", "test_yawn_action_is_gone", "单测：动作池里没有打哈欠"),
+        ("contentops/scene_planner.py", "抬眼看向镜头", "场景：打哈欠动作已换成抬眼看向镜头"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

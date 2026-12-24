@@ -553,7 +553,9 @@ ACTIONS_MODEL = (
     ("坐在台阶上曲腿", "sits on the steps with her legs bent"),
     ("靠着门框回头看", "leans on the door frame and looks back"),
     ("边走边低头看手机", "looks down at her phone while walking"),
-    ("打着哈欠伸懒腰", "stretches with a small yawn"),
+    # 2026-12-24 运营反馈「张嘴巴这个动作太诡异了」（1009397636228 第 6 篇被画成张着嘴）。
+    # 原来的「打着哈欠伸懒腰 / stretches with a small yawn」会把嘴画得很大 —— 换成中性动作。
+    ("抬眼看向镜头", "lifts her eyes and looks at the camera"),
     ("蹲下看鞋", "crouches to look at her shoes"),
     ("举起手机对着光", "raises her phone toward the light"),
     ("用手挡了一下阳光", "shades her eyes with one hand"),
