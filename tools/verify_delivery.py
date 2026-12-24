@@ -362,6 +362,9 @@ def main() -> int:
         ("web/js/api.js", "videosResetTarget", "前端接口：videosResetTarget"),
         ("tests/test_video_reset_target.py", "test_review_target_is_not_publishable_until_reset",
          "单测：待核对不可发布、退回后可发布"),
+        # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
+        ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
+        ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

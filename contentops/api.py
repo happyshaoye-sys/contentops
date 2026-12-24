@@ -1156,13 +1156,16 @@ _SETTLE_AT = {}
 @bp.get("/api/flywheel")
 def flywheel_status():
     shop = request.args.get("shop")
+    t0 = time.monotonic()
     with db.connect() as connection:
+        connected = time.monotonic()
         try:
             flywheel.validate_shop(connection, shop)
             # 执行记录的状态也跟着最新帖子状态重算（12-19 那批 93/93 发完了还挂在「需核对」）。
             # 每次打开页面都重算一遍是浪费：同一个店铺 60 秒内只算一次
             #（2026-12-23 用户反馈「图文飞轮加载时间有些长」）。
             last = _SETTLE_AT.get(shop, 0.0)
+            settled = connected
             if time.monotonic() - last > 60:
                 try:
                     if flywheel.settle(connection):
@@ -1170,7 +1173,16 @@ def flywheel_status():
                 except (ValueError, KeyError, TypeError):
                     pass
                 _SETTLE_AT[shop] = time.monotonic()
-            return jsonify(flywheel.status(connection, shop))
+                settled = time.monotonic()
+            payload = flywheel.status(connection, shop)
+            done = time.monotonic()
+            # 2026-12-24：slow.log 抓到过一次 31.73 秒的 /api/flywheel，光看总耗时不知道卡在哪
+            # （连接等锁 / settle 写库 / status 组装）。慢的时候把这三段拆开记一笔。
+            if done - t0 > 1.0:
+                db.slow_note(
+                    f"  ↳ flywheel 分段：连接等待 {connected - t0:.2f}s｜settle {settled - connected:.2f}s"
+                    f"｜status 组装 {done - settled:.2f}s（店铺 {shop}）")
+            return jsonify(payload)
         except ValueError as error:
             return jsonify(error=str(error)), 400
 

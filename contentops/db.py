@@ -408,6 +408,21 @@ def all_settings(connection) -> dict:
     return values
 
 
+def slow_note(text):
+    """往 data/slow.log 追加一条排查信息（和 server.py 的慢请求记账同一个文件）。
+
+    2026-12-24：图文飞轮页面偶发 30 秒才出来（slow.log 抓到一次 31.73s），
+    光记总耗时看不出卡在哪 —— 慢请求里再补一段「连接等了多久 / settle 多久 / status 多久」。
+    """
+    try:
+        path = DATA / "slow.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{now()}  {text}\n")
+    except OSError:
+        pass
+
+
 def set_setting(connection, key, value):
     connection.execute(
         "INSERT INTO settings VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
