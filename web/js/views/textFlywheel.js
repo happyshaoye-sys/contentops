@@ -73,8 +73,11 @@ function skips(preview, eligible, full, missingSlots) {
     return `超门槛的 ${fmt.n(eligible)} 个商品都没有坑位数据。请换一份含「商品素材坑位」或「空余坑位」的表再预览。`;
   }
   if (full) {
+    // 坑位被「今天已经排过的批次」占掉也是这个现象，要把话说明白
+    const done = Number(preview.already_scheduled_count) || 0;
     return `超门槛的 ${fmt.n(eligible)} 个商品里，${fmt.n(full)} 个搜推坑位已满（空余 0），所以排不出期：`
-      + "等坑位空出来再排，或把 GMV 门槛调低换一批商品";
+      + (done ? `其中 ${fmt.n(done)} 个今天已经排过或已提交（下面有清单），明天再来或把 GMV 门槛调低换一批商品`
+        : "等坑位空出来再排，或把 GMV 门槛调低换一批商品");
   }
   return "没有符合条件的商品";
 }
@@ -93,6 +96,22 @@ function previewMarkup(preview, selected) {
     ? `<p>优先级：<strong>${esc(groups.first.label)} ${fmt.n(groups.first.products)} 个 / ${fmt.n(groups.first.count)} 套</strong>`
       + ` → ${esc(groups.second.label)} ${fmt.n(groups.second.products)} 个 / ${fmt.n(groups.second.count)} 套</p>`
     : "";
+  // 2026-12-24 用户问「自动任务排过的商品 ID，人工预览会不会有提示」：现在会，下面是摊开的清单
+  const done = preview.already_scheduled || [];
+  const doneCount = preview.already_scheduled_count ?? done.length;
+  const doneSets = done.reduce((sum, row) => sum + (row.planned || 0), 0);
+  const donePublished = done.reduce((sum, row) => sum + (row.published || 0), 0);
+  const doneBlock = doneCount ? `<details class="steps" data-fw-already>
+      <summary>今天已经排过 / 已提交过的商品 <strong>${fmt.n(doneCount)} 个</strong>
+        （已排 ${fmt.n(doneSets)} 套、已提交 ${fmt.n(donePublished)} 篇）—— 本次预览已自动避开</summary>
+      ${table([
+        { label: "商品 ID", key: "product_id" },
+        { label: "第几批", render: (row) => esc((row.batches || []).map((seq) => `第 ${seq} 批`).join("、") || "—") },
+        { label: "批次状态", render: (row) => phaseChip(row.phase) },
+        { label: "已排套数", key: "planned", align: "right" },
+        { label: "已提交篇数", key: "published", align: "right" },
+      ], done)}
+    </details>` : "";
   return `
     <div class="card">
       <div class="card-head"><div><h3>排期预览</h3>
@@ -102,6 +121,7 @@ function previewMarkup(preview, selected) {
         <p>商品池 ${fmt.n(win.pool || win.tagged_products || 0)} 个 · 匹配到 GMV ${fmt.n(win.matched_gmv || 0)} 个 · 查到坑位 ${fmt.n(matched)} 个${missingSlots ? ` · 缺坑位数据 ${fmt.n(missingSlots)} 个` : ""}${full ? ` · 坑位已满 ${fmt.n(full)} 个` : ""}${deferred ? ` · 超单批上限待后续 ${fmt.n(deferred)} 个` : ""}</p>
         ${products.length ? "" : `<p class="hint">${esc(skips(preview, eligible, full, missingSlots))}</p>`}
       </div></div>
+      ${doneBlock}
       ${products.length ? `<div class="card-body toolbar">
         <label class="check-field"><input type="checkbox" data-fw-pick-all> 全选候选商品</label>
         <span class="hint" data-fw-selection aria-live="polite"></span>
@@ -141,12 +161,24 @@ function paintStatus(section, status) {
       ], status.runs, { empty: "暂无执行记录" })}
     </div>`;
   const auto = status.policy?.auto;
+  // 2026-12-24 用户要求：自动排期的时刻让运营自己定（原来写死北京 19 点）
+  const autoHour = Number.isInteger(status.policy?.hour) ? status.policy.hour : 19;
+  const hourOptions = Array.from({length: 24}, (_, hour) =>
+    `<option value="${hour}"${hour === autoHour ? " selected" : ""}>${String(hour).padStart(2, "0")}:00</option>`)
+    .join("");
   section.querySelector("[data-fw-policy]").innerHTML = `
     <div class="toolbar">
-      ${chip(auto ? "pass" : "plain", auto ? "自动排期已开启" : "自动排期已关闭")}
+      ${chip(auto ? "pass" : "plain", auto ? `自动排期已开启 · 每天 ${String(autoHour).padStart(2, "0")}:00` : "自动排期已关闭")}
       <button class="btn btn-sm" type="button" data-act="fw-policy">
         ${auto ? "暂停自动排期" : "开启自动排期"}
       </button>
+      <label class="check-field">
+        <span class="check-text">每天
+          <select data-fw-auto-hour aria-label="自动排期时刻（北京时间）">${hourOptions}</select>
+          （北京时间）跑自动排期
+        </span>
+      </label>
+      <small class="hint">到点后自动导出素材中心 → 排当天这一批（最多 200 个商品）；当天已排过就不会再排。</small>
     </div>
     ${status.source?.error ? notice(esc(status.source.error), "warn") : ""}`;
 }
@@ -371,6 +403,17 @@ export async function render(root, ctx) {
       draft.gmvDay = input.value;
     } else if (input.matches("[data-fw-gmv-days]")) {
       draft.gmvDays = Number(input.value);
+    } else if (input.matches("[data-fw-auto-hour]")) {
+      // 2026-12-24：自动排期时刻，选完立刻存（不用再点保存）
+      const hour = Number(input.value);
+      try {
+        await api.post("/api/flywheel/policy", { shop, hour });
+        toast(`自动排期改成每天 ${String(hour).padStart(2, "0")}:00（北京时间）`, "ok");
+      } catch (error) {
+        toast(error.message || "保存自动排期时刻失败", "err");
+      }
+      await refresh();
+      return;
     } else if (input.matches("[data-fw-label]")) {
       // 全量 与 四个标签 互斥：勾全量就清掉标签，勾标签就取消全量
       const name = input.dataset.fwLabel;

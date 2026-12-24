@@ -720,6 +720,80 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual([(row["day"], row["seq"]) for row in runs[:2]],
                          [(self.day, 2), (self.day, 1)])
 
+    def test_auto_schedule_hour_is_configurable(self):
+        """2026-12-24 用户要求：自动排期时刻运营自己在页面上定，不再写死 19 点。"""
+        self.assertEqual(flywheel.auto_hour(self.c), 19)
+        with self.assertRaises(ValueError):
+            flywheel.set_auto_hour(self.c, 24)
+        with self.assertRaises(ValueError):
+            flywheel.set_auto_hour(self.c, "10")
+        self.assertEqual(flywheel.set_auto_hour(self.c, 10), {"hour": 10})
+        self.assertEqual(flywheel.auto_hour(self.c), 10)
+        self.assertEqual(flywheel.status(self.c, SHOP)["policy"]["hour"], 10)
+
+        from contextlib import contextmanager
+        from datetime import datetime as _dt, timedelta as _td
+
+        day = flywheel.business_day()
+        two_days_ago = (date.fromisoformat(day) - _td(days=2)).isoformat()
+        flywheel.write_categories(SHOP, day, [
+            {"product_id": "100001", "used_slots": 0, "max_slots": 9, "tags": []}])
+        flywheel._store_gmv(self.c, SHOP, two_days_ago,
+                            [(two_days_ago, {"100001": Decimal("900")})])
+        flywheel.set_auto(self.c, SHOP, True)
+        self.c.commit()
+
+        @contextmanager
+        def fake_connect(*_args, **_kwargs):
+            yield self.c
+
+        base = date.fromisoformat(day)
+
+        def make_now(moment):
+            class _Now(_dt):
+                @classmethod
+                def now(cls, tz=None):
+                    return moment.astimezone(tz) if tz else moment
+            return _Now
+
+        # 09:30 —— 比设的 10 点早：不排
+        with patch.object(flywheel.db, "connect", fake_connect), \
+                patch.object(flywheel, "datetime", make_now(_dt(base.year, base.month, base.day,
+                                                               9, 30, tzinfo=flywheel.CHINA_TZ))):
+            flywheel._next_intake = 0.0
+            self.assertFalse(flywheel.intake())
+        # 10:05 —— 到点：排（默认的 19 点已经不再管用）
+        with patch.object(flywheel.db, "connect", fake_connect), \
+                patch.object(flywheel, "datetime", make_now(_dt(base.year, base.month, base.day,
+                                                               10, 5, tzinfo=flywheel.CHINA_TZ))):
+            flywheel._next_intake = 0.0
+            self.assertTrue(flywheel.intake())
+        self.assertIsNotNone(self.c.execute(
+            "SELECT 1 FROM flywheel_days WHERE shop_id=? AND day=?", (SHOP, day)).fetchone())
+
+    def test_preview_lists_products_already_scheduled_today(self):
+        """2026-12-24 用户问：自动任务排过的商品 ID，人工预览时有没有提示。
+        原来没有（只是被静默扣掉坑位、不进候选）；现在预览会把这些 ID 摊出来。"""
+        slots = {"100001": 3, "100002": 3}
+        gmv = self.gmv([("100001", 900, self.day), ("100002", 800, self.day)])
+        plan = flywheel.make_plan(self.c, SHOP, self.day, gmv, slots)
+        self.c.commit()
+        self.assertEqual(plan["already_scheduled_count"], 0)
+        self.assertEqual(plan["already_scheduled"], [])
+
+        flywheel.queue_day(self.c, SHOP, self.day, gmv, slots,
+                           expected_plan=plan["plan_id"], selected_product_ids=["100001"])
+        self.c.commit()
+
+        later = flywheel.make_plan(self.c, SHOP, self.day, gmv, slots)
+        self.c.commit()
+        self.assertEqual(later["already_scheduled_count"], 1)
+        done = {row["product_id"]: row for row in later["already_scheduled"]}
+        self.assertEqual((done["100001"]["planned"], done["100001"]["batches"], done["100001"]["phase"]),
+                         (3, [1], "queued"))
+        # 已排过的商品不会再进候选，剩下的那个照排
+        self.assertEqual([row["product_id"] for row in later["products"]], ["100002"])
+
     def test_export_receipt_downloads_tables_and_merges_into_snapshot(self):
         """2026-12-23：素材中心「导出数据」——扩展只回 fileUrl，中台下载落盘再合并成当天快照。"""
         self.assertEqual([prefix for prefix, _condition, _window in flywheel.EXPORT_CONDITIONS],

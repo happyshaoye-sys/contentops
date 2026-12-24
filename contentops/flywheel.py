@@ -21,7 +21,8 @@ SLOT_PROBE_MAX = 300
 # 2026-12-23 运营：「图文飞轮自动运行时按照 GMV 排序每次最多 300 个」→ 随后改成「自动排期
 # 每次最多 200 个商品，与手动保持一致；GMV 不等，有多少是多少，用最近 7 天；执行时间北京时间 19 点」。
 AUTO_MAX_PRODUCTS = 200
-AUTO_RUN_HOUR = 19          # 北京时间 19 点之后才自动排期
+AUTO_RUN_HOUR = 19          # 默认北京时间 19 点之后才自动排期（运营可在页面上改）
+AUTO_HOUR_KEY = "flywheel_auto_hour"
 AUTO_GMV_DAYS = 7           # 自动排期用最近 7 天已入库的 GMV（有多少算多少，不等待）
 TAGGED_MIN_GMV = Decimal("500")
 SLOT_CHECK_MAX_AGE = timedelta(minutes=5)
@@ -242,6 +243,49 @@ def _candidate_totals(connection, shop, day, document, categories, gmv_day, gmv_
     return {pid: totals[pid] for pid in categories if pid in totals}, window, minimum
 
 
+def scheduled_today(connection, shop, day):
+    """今天已经排过 / 已提交过的商品（2026-12-24 用户要求：人工预览时要能看见这些 ID）。
+
+    两处来源：
+      · flywheel_days 当天所有批次（自动 + 人工）的 plan.products → 已排套数、第几批
+      · buyershow_posts 当天已提交搜推的篇（soutui_status='published' 且 soutui_at 落在当天）
+    预览时这些商品已经被 `_reservations` 扣过坑位，不再进候选；这里只是把它们摊开给运营看。
+    """
+    out = {}
+    for row in connection.execute(
+            "SELECT seq, phase, plan FROM flywheel_days WHERE shop_id=? AND day=? ORDER BY seq",
+            (shop, day)):
+        try:
+            items = json.loads(row["plan"]).get("products") or []
+        except (TypeError, ValueError, AttributeError):
+            items = []
+        for item in items:
+            product_id = str(item.get("product_id") or "")
+            if not product_id:
+                continue
+            entry = out.setdefault(product_id, {
+                "product_id": product_id, "planned": 0, "published": 0,
+                "batches": [], "phase": str(row["phase"] or "")})
+            entry["planned"] += int(item.get("count") or 0)
+            entry["phase"] = str(row["phase"] or "")
+            seq = int(row["seq"] or 1)
+            if seq not in entry["batches"]:
+                entry["batches"].append(seq)
+    start = datetime.fromisoformat(day).replace(tzinfo=CHINA_TZ).astimezone(timezone.utc).isoformat()
+    for row in connection.execute(
+            "SELECT p.product_id AS product_id, COUNT(*) AS n FROM buyershow_posts p"
+            " JOIN buyershow_runs r USING(run_id)"
+            " WHERE r.shop_id=? AND p.soutui_status='published' AND p.soutui_at>=?"
+            " GROUP BY p.product_id", (shop, start)):
+        product_id = str(row["product_id"] or "")
+        if not product_id:
+            continue
+        entry = out.setdefault(product_id, {
+            "product_id": product_id, "planned": 0, "published": 0, "batches": [], "phase": ""})
+        entry["published"] = int(row["n"] or 0)
+    return out
+
+
 def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_day=None, gmv_days=1,
               max_products=None, sort="priority"):
     """按所选日期范围汇总商品 GMV，再按空位计算套数。
@@ -307,6 +351,11 @@ def make_plan(connection, shop, day, document, slots, *, categories=None, gmv_da
                            "count": sum(row["count"] for row in selected if row["priority"] == 2)},
             },
             "deferred_products": len(products) - len(selected), "window": window}
+    # 2026-12-24 用户问「自动任务排过的商品 ID，人工预览会不会有提示」——原来不会：
+    # 它们只是被静默扣掉坑位、不进候选。现在把当天已经排过/已提交的摊开给页面看。
+    scheduled = scheduled_today(connection, shop, day)
+    plan["already_scheduled"] = [scheduled[key] for key in sorted(scheduled)][:400]
+    plan["already_scheduled_count"] = len(scheduled)
     if categories is not None:
         plan["supports_selection"] = True
     plan["plan_id"] = hashlib.sha256(json.dumps([shop, plan], sort_keys=True).encode()).hexdigest()
@@ -685,7 +734,7 @@ def status(connection, shop):
     recent = connection.execute("SELECT MAX(day) FROM flywheel_gmv WHERE shop_id=? AND day<=?",
                                 (shop, day)).fetchone()[0]
     return {"shop": shop, "day": day, "latest_gmv_day": recent,
-            "policy": {"auto": bool(policy and policy[0])},
+            "policy": {"auto": bool(policy and policy[0]), "hour": auto_hour(connection)},
             "runs": [_summary(connection, row) for row in runs],
             "options": {"min_gmv": _money_text(options["min_gmv"]), "gmv_days": options["days"]},
             "gmv": {**window, "products": len(totals),
@@ -693,6 +742,22 @@ def status(connection, shop):
             "categories": category_snapshot(shop, day),
             "export": export_status(connection, shop, day),
             "source": {"error": _source_errors.get((shop, day), "")}}
+
+
+def auto_hour(connection):
+    """自动排期的北京时间（0-23）。2026-12-24 用户要求：时间让运营自己在页面上定。"""
+    try:
+        hour = int(db.get_setting(connection, AUTO_HOUR_KEY, AUTO_RUN_HOUR))
+    except (TypeError, ValueError):
+        return AUTO_RUN_HOUR
+    return hour if 0 <= hour <= 23 else AUTO_RUN_HOUR
+
+
+def set_auto_hour(connection, hour):
+    if type(hour) is not int or not 0 <= hour <= 23:
+        raise ValueError("自动排期的时刻要选 0-23 点（北京时间）")
+    db.set_setting(connection, AUTO_HOUR_KEY, hour)
+    return {"hour": hour}
 
 
 def set_auto(connection, shop, auto):
@@ -707,7 +772,8 @@ def set_auto(connection, shop, auto):
 def intake():
     """服务运行期间重复检查当天落地文件，一次业务日只提交一份计划。
 
-    2026-12-23 运营口径：**北京时间 19 点之后**才自动排期；最多 200 个商品（与手动一致）；
+    2026-12-23 运营口径：**北京时间几点之后**才自动排期（默认 19 点，2026-12-24 起运营
+    可以在页面上自己改，存 settings.flywheel_auto_hour）；最多 200 个商品（与手动一致）；
     GMV 不等 —— 用最近 7 天已入库的（有多少算多少，最新一天作为窗口右端）。
     """
     global _next_intake
@@ -715,9 +781,10 @@ def intake():
         return False
     _next_intake = time.monotonic() + 60
     day = business_day()
-    if datetime.now(CHINA_TZ).hour < AUTO_RUN_HOUR:
-        return False        # 还没到点（北京时间 19 点）
+    now_hour = datetime.now(CHINA_TZ).hour
     with db.connect() as connection:
+        if now_hour < auto_hour(connection):
+            return False    # 还没到点（默认北京时间 19 点，页面上可改）
         shops = [row[0] for row in connection.execute(
             "SELECT p.shop_id FROM flywheel_policy p WHERE p.auto=1 AND NOT EXISTS ("
             "SELECT 1 FROM flywheel_days d WHERE d.shop_id=p.shop_id AND d.day=?)", (day,))]

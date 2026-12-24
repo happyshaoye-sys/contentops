@@ -316,6 +316,16 @@ def main() -> int:
         ("contentops/engine.py", '"statWindow": stat_window', "导出：每张表带自己的统计窗口"),
         ("web/js/views/videos.js", "光合标题：", "视频仓库：商品/篇列显示发光合的标题"),
         ("contentops/videos.py", "submitted_title", "视频仓库：回传发布任务里的光合标题"),
+        # 2026-12-24 用户：自动排期时刻要能在页面上定；自动排过的商品 ID 人工预览要能看见
+        ("contentops/flywheel.py", "def auto_hour", "自动排期时刻可配置（默认北京 19 点）"),
+        ("contentops/api.py", 'if "hour" in payload', "接口：保存自动排期时刻"),
+        ("web/js/views/textFlywheel.js", "data-fw-auto-hour", "页面：自动排期时刻下拉"),
+        ("contentops/flywheel.py", "def scheduled_today", "预览：列出今天已排过/已提交的商品"),
+        ("web/js/views/textFlywheel.js", "data-fw-already", "页面：预览里的「今天已排过」清单"),
+        ("tests/test_flywheel.py", "test_auto_schedule_hour_is_configurable",
+         "单测：自动排期时刻可配置"),
+        ("tests/test_flywheel.py", "test_preview_lists_products_already_scheduled_today",
+         "单测：预览列出今天已排过的商品 ID"),
     ]
     for path, marker, label in frontend_checks:
         target = ROOT / path

@@ -1462,7 +1462,14 @@ def flywheel_policy():
     with db.connect() as connection:
         try:
             flywheel.validate_shop(connection, shop)
-            result = flywheel.set_auto(connection, shop, payload.get("auto"))
+            result = {}
+            # 2026-12-24：自动排期的时刻让运营自己在页面上定（原来写死 19 点）
+            if "hour" in payload:
+                result.update(flywheel.set_auto_hour(connection, payload.get("hour")))
+            if "auto" in payload:
+                result.update(flywheel.set_auto(connection, shop, payload.get("auto")))
+            result.setdefault("policy", {"auto": bool(payload.get("auto")),
+                                         "hour": flywheel.auto_hour(connection)})
         except ValueError as error:
             return jsonify(error=str(error)), 400
     engine.wake()
