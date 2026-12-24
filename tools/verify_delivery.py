@@ -362,6 +362,11 @@ def main() -> int:
         ("web/js/api.js", "videosResetTarget", "前端接口：videosResetTarget"),
         ("tests/test_video_reset_target.py", "test_review_target_is_not_publishable_until_reset",
          "单测：待核对不可发布、退回后可发布"),
+        # 2026-12-24 17:2x：缺图重排上传主图抛 URLError → 穿出 tick → 买家秀流水线整条停摆
+        ("contentops/buyershow.py", "上传主图失败",
+         "缺图重排：上传主图失败只记这一条，不带停流水线"),
+        ("tests/test_recover_missing_upload.py", "test_upload_urlerror_is_contained",
+         "单测：上传主图 URLError 被兜住"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

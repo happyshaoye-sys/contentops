@@ -2368,6 +2368,8 @@ def tick(connection):
                     (run["run_id"],))]
         except sqlite3.OperationalError:
             pass
+        except Exception as error:  # noqa: BLE001 - 单步自愈出错不能拖停整条流水线
+            LOGGER.warning("买家秀缺图自愈异常（本轮跳过）：%s: %s", type(error).__name__, error)
         in_flight = [post for post in posts if post["status"] in ("submitted", "generating")]
         # 只有平台后端下单的篇才走 task 轮询；即梦由独立线程自己收尾
         pollable = [post for post in in_flight if post["status"] == "submitted"]
@@ -3208,7 +3210,19 @@ def retry_missing(connection, run_id, picks_products=None, *, idx=None):
                     missing.append(product_id)
                     continue
             if not key:
-                key = client.upload_image(origin, token, source)
+                try:
+                    key = client.upload_image(origin, token, source)
+                except (client.PlatformError, OSError, ValueError) as error:
+                    # 2026-12-24：上传主图时 urlopen 抛 URLError（WinError 10061 连接被拒），
+                    # 原来这里只接 PlatformError → 异常一路穿出 tick → 「买家秀流水线异常」，
+                    # 整条流水线每一轮都炸在同一张图上，生图全停。单张图失败只记这一条，
+                    # 不影响其它商品；这一条下一个 tick 还会自动重试。
+                    failed.append({"product_id": product_id,
+                                   "error": f"上传主图失败：{type(error).__name__} {str(error)[:100]}",
+                                   "source": str(source)[:200]})
+                    LOGGER.warning("重排缺图篇：上传主图失败 %s｜%s｜%s",
+                                   product_id, type(error).__name__, str(source)[:160])
+                    continue
                 connection.execute(
                     "UPDATE buyershow_items SET input_oss_key=?, error='', updated_at=?"
                     " WHERE run_id=? AND product_id=?", (key, _now(), run_id, product_id))
