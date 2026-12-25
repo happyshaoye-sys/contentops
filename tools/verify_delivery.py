@@ -377,6 +377,11 @@ def main() -> int:
          "场景：老场景的白墙反光在车里换成车厢里成立的光"),
         ("tests/test_vehicle_action_props.py", "test_batch_axes_never_pair_car_with_wall",
          "单测：车厢不配「靠着墙 / 白墙」"),
+        # 2026-12-25：1035236906287 第 6 篇「出租车后排 + 边走边回头」→ 人站在车里
+        ("contentops/scene_planner.py", "VEHICLE_BANNED_ACTION_WORDS",
+         "场景：车厢里不排「站着 / 走路 / 蹲下 / 伸懒腰」类动作"),
+        ("tests/test_vehicle_action_props.py", "test_walk_stand_actions_not_allowed_in_vehicles",
+         "单测：车内不配站立/走路动作"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

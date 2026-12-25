@@ -1252,7 +1252,22 @@ ACTION_EN_TEXT = {
     "转身望向窗外": "turns toward the window",
     "对着镜子转身": "turns in front of the mirror",
     "对镜整理衣摆": "checks the hem in a mirror",
+    # 2026-12-25：车厢里站起 / 走路 / 蹲下 / 伸懒腰 的动作（见 VEHICLE_BANNED_ACTION_WORDS）
+    "抱着手臂站着": "stands with her arms loosely folded",
+    "边走边回头": "walks on while glancing back",
+    "边走边低头看手机": "looks down at her phone while walking",
+    "迈步出门": "steps out for the day",
+    "拎着纸袋走出": "walks out with a paper bag",
+    "伸懒腰转身": "stretches and turns around",
+    "蹲下系鞋带": "crouches to tie a shoelace",
+    "蹲下看鞋": "crouches to look at her shoes",
 }
+# 2026-12-25 运营发图：「这套图你排查下提示词怎么回事，人在车内站立起来了」
+# （1035236906287 第 6 篇：出租车后排 +「边走边回头 walks on while glancing back」→ 人物站在出租车里）。
+# 车厢/网约车/公交/地铁这些位置只能坐着：站着、走路、蹲下、伸懒腰的动作一律不排。
+VEHICLE_BANNED_ACTION_WORDS = ("站着", "边走边", "迈步出门", "拎着纸袋走出", "蹲下", "伸懒腰")
+# 电梯里站着没问题，但走路 / 蹲下 / 伸懒腰同样不成立
+TIGHT_PLACE_BANNED_ACTION_WORDS = ("边走边", "迈步出门", "拎着纸袋走出", "蹲下", "伸懒腰")
 # 小空间里没有「拉开距离」和「趴地上」的余地（2026-12-22 审计：228 条轴里 65 条）
 SPARTAN_CAMERA_BANNED = ("长焦压缩背景", "贴地从下往上")
 
@@ -1285,6 +1300,12 @@ def action_place_ok(action_zh: str, location_zh: str) -> bool:
     # 模型没墙可靠就让人坐到了车外。封闭小空间（车厢/电梯/楼道/楼梯/候车亭…）没有能靠的墙，
     # 也没有门框可倚。原来 ACTION_BANNED_PLACE 里只挡了公园/广场这类露天场所。
     if is_spartan_place(place) and any(word in text for word in ("靠着墙", "门框")):
+        return False
+    # 2026-12-25：「人在车内站立起来了」—— 车厢/网约车只能坐着，站着/走路/蹲下/伸懒腰都不成立；
+    # 电梯里站着正常，但走路/蹲下/伸懒腰不行。
+    if any(word in place for word in VEHICLE_WORDS) and any(word in text for word in VEHICLE_BANNED_ACTION_WORDS):
+        return False
+    if "电梯" in place and any(word in text for word in TIGHT_PLACE_BANNED_ACTION_WORDS):
         return False
     for words, place_words in ACTION_NEEDS_PLACE:
         if any(word in text for word in words):
