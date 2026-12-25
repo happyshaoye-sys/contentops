@@ -397,6 +397,9 @@ def main() -> int:
         ("web/js/views/buyershow.js", "bs-soutui-delete", "页面：删除搜推帖按钮 + deleted 状态"),
         # 2026-12-25：/api 一刀切 no-store 把缩略图缓存冲掉 → 生图中心 3 分钟 3468 次图片请求把服务拖死
         ("server.py", "if not response.headers.get(\"Cache-Control\"):", "性能：保留图片接口自己的 Cache-Control（缩略图缓存）"),
+        # 2026-12-25：本地扫描默认 800 → 昨天 2937 张扫不全；素材中心请求 limit 5000 + 截断提示
+        ("web/js/views/materials.js", "limit: 5000", "本地扫描：素材中心请求最多 5000 个文件"),
+        ("web/js/views/materials.js", "local-truncated", "本地扫描：达到上限时提示"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

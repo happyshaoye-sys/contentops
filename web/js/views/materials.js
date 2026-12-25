@@ -194,6 +194,9 @@ function paint(root, ctx) {
           <span class="grow"></span>
           <span class="hint" id="local-summary">扫描结果 ${fmt.n(visibleLocalRows().length)}/${fmt.n(view.localFiles.length)} 个 ·
             已勾选 <span id="local-picked-label">${fmt.n(view.localPicked.size)}</span></span>
+          <span class="hint" id="local-truncated" style="color:#b45309">${view.localInfo && view.localInfo.truncated
+            ? `已达 ${fmt.n(view.localInfo.limit)} 个上限，只显示前 ${fmt.n(view.localInfo.limit)} 个；可按子文件夹分批扫描`
+            : ""}</span>
         </div>
         <div id="local-host">${localTable()}</div>
         <p class="hint mt-8">支持 jpg/jpeg/png/webp/gif/bmp 与 mp4/mov/webm/mkv/avi/m4v；
@@ -327,7 +330,8 @@ function paint(root, ctx) {
       const button = root.querySelector('[data-act="local-scan"]');
       if (button) { button.disabled = true; button.textContent = "扫描中…"; }
       try {
-        const result = await ws.materialsScan({ path: view.localPath, recursive });
+        // 2026-12-25：默认上限 800 张，昨天一批就有 2936 张 → 扫不全。后端最多支持 5000，这里直接要 5000。
+        const result = await ws.materialsScan({ path: view.localPath, recursive, limit: 5000 });
         view.localFiles = Array.isArray(result.files) ? result.files : [];
         view.localInfo = { folder: result.folder, truncated: result.truncated, limit: result.limit };
         toast(`扫描到 ${fmt.n(view.localFiles.length)} 个文件（图片 ${fmt.n(result.images)} · 视频 ${fmt.n(result.videos)}）`, "ok");
@@ -458,6 +462,12 @@ function refreshLocal(root) {
       .map(([code, label, count]) => `<button type="button" data-local-kind="${code}"
         class="${view.localKind === code ? "on" : ""}">${label}<span class="count">${fmt.n(count)}</span></button>`)
       .join("");
+  }
+  const truncated = root.querySelector("#local-truncated");
+  if (truncated) {
+    truncated.textContent = view.localInfo && view.localInfo.truncated
+      ? `已达 ${fmt.n(view.localInfo.limit)} 个上限，只显示前 ${fmt.n(view.localInfo.limit)} 个；可按子文件夹分批扫描`
+      : "";
   }
   const summary = root.querySelector("#local-summary");
   if (summary) {
