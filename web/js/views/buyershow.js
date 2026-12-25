@@ -525,8 +525,13 @@ function detailCard(detail) {
             <span class="chip ${row.soutui_status === "published" ? "pass"
               : (row.soutui_status === "failed" ? "err" : "warn")}">${
               {published: "已发布", queued: "发布中", failed: "失败", selfcheck: "自检",
-                slot_full: "坑位已满"}[row.soutui_status]
-              || esc(row.soutui_status)}</span></div>` : ""}
+                slot_full: "坑位已满", deleted: "已删除"}[row.soutui_status]
+              || esc(row.soutui_status)}</span>
+            ${row.soutui_status === "published" && row.soutui_content_id ? `<button class="hint"
+              data-act="bs-soutui-delete" data-id="${esc(row.run_id)}" data-pid="${esc(row.product_id)}"
+              data-idx="${fmt.n(row.idx)}" style="border:0;background:none;padding:0;cursor:pointer;color:#dc2626"
+              title="到搜推素材管理删掉这篇已发布的图文（素材ID ${esc(row.soutui_content_id)}）；删后可重新提交">删除搜推帖</button>` : ""}
+            ${row.soutui_content_id ? `<div class="hint">素材ID <span class="mono">${esc(row.soutui_content_id)}</span></div>` : ""}</div>` : ""}
           ${soutuiIssue(row).reason ? `<div class="bs-soutui-reason">${esc(soutuiIssue(row).reason)}</div>` : ""}
           ${row.auto_fix && row.auto_fix.state ? `<div class="hint" title="${esc((row.auto_fix.log || []).join("\n"))}"
             style="color:${row.auto_fix.state === "manual" ? "#dc2626" : (row.auto_fix.state === "done" ? "#16a34a" : "#b45309")}">
@@ -1315,6 +1320,21 @@ function bind(root, ctx, info = {}) {
         });
         view.busy = false;
         toast(result.message || "已排队", "ok");
+        await ctx.reload();
+        return;
+      }
+      if (action === "bs-soutui-delete") {
+        const ok = await confirmAction(
+          `到搜推素材管理里删掉这篇已发布的图文？商品 ${data.pid} 第 ${data.idx} 篇。` +
+          "平台那条会真的删掉（不可恢复），中台记为「已删除」，之后可以重新提交。",
+          { okText: "删除搜推帖", danger: true });
+        if (!ok) return;
+        view.busy = true;
+        const result = await ws.buyershowSoutuiDelete({
+          run_id: data.id, product_id: data.pid, idx: Number(data.idx),
+        });
+        view.busy = false;
+        toast(result.message || "已排队删除", "ok");
         await ctx.reload();
         return;
       }

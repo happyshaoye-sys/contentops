@@ -2372,6 +2372,26 @@ def buyershow_soutui_image():
                             else "已排队搜推图文发布（会点确认）"))
 
 
+@bp.post("/api/buyershow/soutui-delete")
+def buyershow_soutui_delete():
+    """删掉一篇已发布的搜推图文（只有新发布时记过 contentId 的篇能删）。"""
+    payload = json_payload()
+    run_id = str(payload.get("run_id") or "")
+    product_id = str(payload.get("product_id") or "")
+    try:
+        idx = int(payload.get("idx") or 0)
+    except (TypeError, ValueError):
+        idx = 0
+    if not run_id or not product_id or idx <= 0:
+        return jsonify(error="需要 run_id / product_id / idx。"), 400
+    with db.connect() as connection:
+        rpa_id, error = engine.enqueue_soutui_delete(connection, run_id, product_id, idx)
+    if not rpa_id:
+        return jsonify(error=error or "排队失败"), 400
+    engine.wake()
+    return jsonify(ok=True, rpa_id=rpa_id, message="已排队删除搜推帖（平台接口）")
+
+
 @bp.get("/api/buyershow/todo")
 def buyershow_todo():
     """待人工发布清单（图已在图片空间），供发布中心直接处理。"""

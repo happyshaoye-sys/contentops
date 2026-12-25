@@ -822,6 +822,10 @@ async function runItem(item) {
     await runSoutuiEditProbe(item, config, payload);
     return;
   }
+  if (item.action === "soutui_delete") {
+    await runSoutuiDelete(item, config, payload);
+    return;
+  }
   if (item.action === "soutui_video" || item.action === "soutui_image") {
     await runSoutuiVideo(item, config, payload);
     return;
@@ -5838,6 +5842,9 @@ async function runSoutuiVideo(item, config, payload) {
   const captureApi = Boolean(payload.capture_api);
   const apiTraces = [];
   const tracesById = new Map();
+  // 2026-12-25：发布成功要记下 contentId（以后删搜推帖/删图都要用）。
+  // 不开 capture_api（那套会改流程），只在请求里记住 requestId，提交成功后按 id 取响应体找 contentId。
+  const contentIds = new Map();
   let tabId = 0;
   let attached = false;
   let drawerFrameId = null;
@@ -5885,6 +5892,7 @@ async function runSoutuiVideo(item, config, payload) {
       calls.push({api, method: req.method || "GET", url: reqUrl.slice(0, 300),
         body: String(req.postData || "").slice(0, 300)});
     }
+    if (api) contentIds.set(params.requestId, api);
     // capture_api：整包存下来（mtop 的 sign/参数/body 全都要，才能脱离标签页重放）。
     // GET 请求没有 postData，但 data 在 URL 里，所以照样存整条 URL。
     if (captureApi && /spongebob|picturecenter|upload\.api|material/i.test(reqUrl)
@@ -8460,6 +8468,28 @@ async function runSoutuiVideo(item, config, payload) {
       record("提交", false, "confirm=false：只填不提交（自检）");
     }
 
+
+    // 2026-12-25：提交成功以后，从接口响应里拿 contentId（删搜推帖 / 删单图都要靠它）。
+    // 只翻最近 40 个 mtop 的响应体，找到一个 contentId 就停；拿不到也不影响发布结果。
+    let contentId = "";
+    if (submitted) {
+      await sleep(2500);
+      const recent = [...contentIds.entries()].slice(-40).reverse();
+      for (const [requestId, api] of recent) {
+        try {
+          const body = await chrome.debugger.sendCommand({tabId}, "Network.getResponseBody", {requestId});
+          const text = String((body && body.body) || "");
+          const found = text.match(/"contentId"\s*:\s*"?(\d{10,20})"?/);
+          if (found) {
+            contentId = found[1];
+            record("contentId", true, `${api} → contentId=${found[1]}`);
+            break;
+          }
+        } catch (error) { /* 响应体可能已经丢了 */ }
+      }
+      if (!contentId) record("contentId", false, "发布响应里没取到 contentId");
+    }
+
     // 坑位已满：不提交，但要把抽屉/弹层收干净——留着脏状态，下次刷新页面就会弹
     // 「重新加载此网站？」那种要人工点的框
     if (slotFull && !linked) {
@@ -8506,7 +8536,7 @@ async function runSoutuiVideo(item, config, payload) {
                 : ""))),
       facts: {steps, frames: frameList.map((row) => ({frameId: row.frameId,
         href: String(row.href || "").slice(0, 120)})), drawerFrameId, uploaded, linked,
-        submitted, quality, payload_title: title, calls: calls.slice(0, 60), traces, shot},
+        submitted, quality, payload_title: title, content_id: contentId, calls: calls.slice(0, 60), traces, shot},
     });
   } catch (error) {
     try {
@@ -9192,12 +9222,37 @@ async function runSoutuiRecord(item, config, payload) {
 }
 
 
+async function runSoutuiDelete(item, config, payload) {
+  /** 2026-12-25：删掉一篇已发布的搜推图文。
+   *  contentId 由中台传过来（新发布成功时从发布响应里记下的 soutui_content_id）；
+   *  接口来自运营手动点「删除」的抓包：
+   *    mtop.taobao.spongebob.item.material.delete {contentId: 830025828676728, contentType: "article"}
+   */
+  const steps = [];
+  const record = (name, ok, detail) => steps.push({name, ok: Boolean(ok), detail: String(detail || "").slice(0, 300)});
+  try {
+    const contentId = String(payload.content_id || "").trim();
+    if (!/^\d{10,20}$/.test(contentId)) throw new Error("没有 contentId（旧发布没记，不处理）");
+    const reply = await mtopCall("mtop.taobao.spongebob.item.material.delete",
+      {contentId: Number(contentId), contentType: "article"},
+      {version: "1.0", flags: false, ttid: "11320@taobao_WEB_9.9.99", syncCookie: true});
+    record("删除", Boolean(reply.ok),
+      `ret=${reply.ret || reply.why || "?"}｜${JSON.stringify(reply.data || {}).slice(0, 200)}`);
+    if (!reply.ok) throw new Error(`平台返回：${reply.ret || reply.why || "未知"}`);
+    await report(config, item.rpa_id, {state: "ok",
+      message: `搜推素材已删除：contentId=${contentId}`,
+      facts: {content_id: contentId, steps}});
+  } catch (error) {
+    await report(config, item.rpa_id, {state: "failed", error_type: "soutui_delete_error",
+      message: `删搜推帖失败：${String(error.message || error).slice(0, 200)}`, facts: {steps}});
+  }
+}
+
 async function runSoutuiEditProbe(item, config, payload) {
-  /** 2026-12-25：抓「⋮ → 编辑 → 删一张图 → 确认」的保存接口。
-   *
-   *  为什么不用 soutui_record：它也能用 CDP 抓（含 iframe），但 47 条里前 26 条就把 20KB 存储吃满了，
-   *  真正「确认」时发的保存请求在后面被截掉。这里只留「可能改素材」的 mtop 调用（去掉重复检测/加载噪声），
-   *  结果压成小的 JSON。attach 到运营已经打开的素材管理页，不刷新、不点东西。
+  /** 2026-12-25 v2：抓「⋮ → 编辑 → 删一张图 → 确认」的完整请求体 + 关键响应。
+   *  v1 把 postData 截在 2000 字：material.edit 的 request JSON 只看了开头 391 字（见到 items 就断了）。
+   *  这里对 material.edit 保留完整 postData（<=20000），并抓 item.list / material.get 的响应片段（<=2500）
+   *  用来回答「这条搜推内容对应中台哪一篇（contentId 怎么找）」。
    */
   const seconds = Math.max(30, Math.min(600, Number(payload.seconds) || 300));
   const calls = [];
@@ -9207,29 +9262,43 @@ async function runSoutuiEditProbe(item, config, payload) {
   };
   let tabId = 0;
   let attached = false;
-  // 这些是「加载编辑页」的噪声（重复检测、图片 AIGC 检测…），确认保存那一下不会靠它们
+  const byId = new Map();
   const NOISE = /duplicate\.get|aigc\.pic\.detect|getusersimple|getUserSimple|user\.userinfo|\.png|\.jpg|\.jpeg|\.webp|\.js$|\.css|\.woff|mmstat/i;
   const onEvent = (source, method, params) => {
-    if (source.tabId !== tabId || method !== "Network.requestWillBeSent") return;
-    const request = params.request || {};
-    const requestUrl = String(request.url || "");
-    if (!/h5api|mtop/i.test(requestUrl)) return;
-    let api = "";
-    let data = "";
-    try {
-      const u = new URL(requestUrl);
-      api = u.searchParams.get("api") || "";
-      data = u.searchParams.get("data") || "";
-    } catch (error) { api = ""; }
-    if (NOISE.test(api)) return;
-    if (calls.length < 60) {
-      calls.push({
-        api: api || requestUrl.slice(0, 160),
-        method: request.method || "GET",
-        data: String(data || "").slice(0, 2500),
-        postData: String(request.postData || "").slice(0, 2000),
-        at: new Date().toISOString(),
-      });
+    if (source.tabId !== tabId) return;
+    if (method === "Network.requestWillBeSent") {
+      const request = params.request || {};
+      const requestUrl = String(request.url || "");
+      if (!/h5api|mtop/i.test(requestUrl) || /\.js(\?|$)/.test(requestUrl)) return;
+      let api = "";
+      let data = "";
+      try {
+        const u = new URL(requestUrl);
+        api = u.searchParams.get("api") || "";
+        data = u.searchParams.get("data") || "";
+      } catch (error) { api = ""; }
+      if (NOISE.test(api)) return;
+      const full = /item\.material\.edit$/i.test(api);
+      if (calls.length < 50) {
+        const call = {
+          api: api || requestUrl.slice(0, 160),
+          method: request.method || "GET",
+          data: String(data || "").slice(0, full ? 20000 : 300),
+          postData: full ? String(request.postData || "").slice(0, 20000) : "",
+          at: new Date().toISOString(),
+        };
+        calls.push(call);
+        byId.set(params.requestId, call);
+      }
+      return;
+    }
+    if (method === "Network.loadingFinished") {
+      const call = byId.get(params.requestId);
+      if (call && /feeds\.material\.item\.list|item\.material\.get|item\.material\.edit/i.test(call.api)) {
+        chrome.debugger.sendCommand({tabId}, "Network.getResponseBody", {requestId: params.requestId})
+          .then((r) => { call.response = String((r && r.body) || "").slice(0, 2500); })
+          .catch(() => {});
+      }
     }
   };
   try {
@@ -9243,12 +9312,13 @@ async function runSoutuiEditProbe(item, config, payload) {
     attached = true;
     await chrome.debugger.sendCommand({tabId}, "Network.enable", {});
     chrome.debugger.onEvent.addListener(onEvent);
-    record("录制通道", true, `已 attach，开录 ${seconds} 秒（只留可能改素材的 mtop）`);
+    record("录制通道", true, `已 attach，开录 ${seconds} 秒（edit 留完整请求体，抓 list/get 响应片段）`);
     await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    await new Promise((resolve) => setTimeout(resolve, 1500));
     record("录制结束", calls.length > 0, `抓到 ${calls.length} 条（已去掉加载噪声）`);
     await report(config, item.rpa_id, {
       state: "ok",
-      message: `编辑流程抓包：${calls.length} 条`,
+      message: `编辑流程抓包 v2：${calls.length} 条`,
       facts: {steps, seconds, calls},
     });
   } catch (error) {

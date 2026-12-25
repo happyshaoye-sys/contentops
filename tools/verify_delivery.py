@@ -390,6 +390,11 @@ def main() -> int:
         # 2026-12-25：模特参考图 B 带促销大字/横幅没被认出来 → 生成图整套照搬促销信息
         ("contentops/generation_reference.py", "往上把同一块大字",
          "参考图B：宽行兜底 + 往上收，认出促销大字/横幅并裁掉"),
+        # 2026-12-25：中台直接删搜推帖（只对新发布：发布成功时记 contentId）
+        ("contentops/engine.py", "soutui_content_id", "搜推：新发布记 contentId（soutui_content_id）"),
+        ("contentops/engine.py", "def enqueue_soutui_delete", "搜推：删整篇排队"),
+        ("product-page-extension/background.js", "async function runSoutuiDelete", "扩展：soutui_delete 调 material.delete"),
+        ("web/js/views/buyershow.js", "bs-soutui-delete", "页面：删除搜推帖按钮 + deleted 状态"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

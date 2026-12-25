@@ -1807,6 +1807,42 @@ def enqueue_soutui_image(connection, run_id, product_id, idx, dry_run=False, pic
     return rpa_id, None
 
 
+def enqueue_soutui_delete(connection, run_id, product_id, idx):
+    """删掉一篇已发布的搜推图文（2026-12-25）。
+
+    只认「发布时记下的 soutui_content_id」——旧发布没记 contentId，不在这里处理。
+    调平台接口 mtop.taobao.spongebob.item.material.delete {contentId, contentType:"article"}。
+    """
+    identity = (run_id, str(product_id), int(idx))
+    post = connection.execute(
+        "SELECT * FROM buyershow_posts WHERE run_id=? AND product_id=? AND idx=?", identity).fetchone()
+    if post is None:
+        return None, "没有这一篇"
+    if str(post["soutui_status"] or "") != "published":
+        return None, "只有已发布的搜推篇才能删"
+    content_id = str(post["soutui_content_id"] or "").strip()
+    if not content_id.isdigit():
+        return None, "这篇没有 contentId（旧发布不处理），不能删"
+    pending = connection.execute(
+        "SELECT rpa_id FROM rpa_queue WHERE action='soutui_delete' AND status IN ('queued','claimed')"
+        " AND json_extract(payload,'$.run_id')=? AND json_extract(payload,'$.product_id')=?"
+        " AND json_extract(payload,'$.idx')=?",
+        (run_id, str(product_id), int(idx))).fetchone()
+    if pending:
+        return pending["rpa_id"], "这一篇已有删除任务在排队"
+    run = connection.execute("SELECT shop_id FROM buyershow_runs WHERE run_id=?", (run_id,)).fetchone()
+    shop_id = str(run["shop_id"]) if run is not None else ""
+    payload = {"shop_id": shop_id, "run_id": run_id, "product_id": str(product_id), "idx": int(idx),
+               "content_id": content_id}
+    rpa_id = uuid4().hex
+    connection.execute(
+        "INSERT INTO rpa_queue VALUES (?, '', ?, 'soutui_delete', ?, 'queued', NULL, '', '{}', ?, ?)",
+        (rpa_id, shop_id, json.dumps(payload, ensure_ascii=False), db.now(), db.now()))
+    db.log(connection, shop_id, "rpa", "搜推素材 · 删除", "排队",
+           detail=f"商品 {product_id}｜第 {idx} 篇｜contentId={content_id}")
+    return rpa_id, None
+
+
 def enqueue_soutui_video_post(connection, run_id, product_id, idx, dry_run=False):
     """买家秀的成片 → 搜推素材「发视频」：发布素材 ▾ → 发视频 → 抽屉上传 + 标题 + 描述 → 确认。
 
@@ -1955,6 +1991,13 @@ def finish_soutui_video(connection, row, result):
             (status, db.now(), db.now(), detail, ref["run_id"], str(ref.get("product_id") or ""),
              int(ref.get("idx") or 0)))
         auto_status = status
+        # 2026-12-25：发布回执里带了平台 contentId 就记下来（以后删搜推帖/删单图靠它）
+        content_id = str(((result or {}).get("facts") or {}).get("content_id") or "").strip()
+        if content_id.isdigit():
+            connection.execute(
+                "UPDATE buyershow_posts SET soutui_content_id=?"
+                " WHERE run_id=? AND product_id=? AND idx=?",
+                (content_id, ref["run_id"], str(ref.get("product_id") or ""), int(ref.get("idx") or 0)))
     label = ("搜推素材 · 发图文" if str(row.get("action") or "") == "soutui_image"
              else "搜推素材 · 坑位探测" if str(row.get("action") or "") == "soutui_slots"
              else "搜推素材 · 发视频")
@@ -1980,6 +2023,36 @@ def finish_soutui_video(connection, row, result):
            "成功" if state == "ok" else ("需人工核对" if state == "needs_review" else "失败"),
            detail=str((result or {}).get("message") or "")[:300])
     return state == "ok", str((result or {}).get("message") or "")[:200]
+
+
+def finish_soutui_delete(connection, row, result):
+    """删搜推帖的回执：成功 → soutui_status='deleted'（可再手动发；自动排期不会再发它）。"""
+    state = str((result or {}).get("state") or "failed")
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except ValueError:
+        payload = {}
+    message = str((result or {}).get("message") or "")
+    ok = state == "ok"
+    run_id = str(payload.get("run_id") or "")
+    product_id = str(payload.get("product_id") or "")
+    try:
+        idx = int(payload.get("idx") or 0)
+    except (TypeError, ValueError):
+        idx = 0
+    connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
+                       ("done" if ok else "failed",
+                        json.dumps(_trim_result(result), ensure_ascii=False)[:20000], db.now(),
+                        row["rpa_id"]))
+    if ok and run_id:
+        connection.execute(
+            "UPDATE buyershow_posts SET soutui_status='deleted', soutui_at=?, updated_at=?, soutui_detail=?"
+            " WHERE run_id=? AND product_id=? AND idx=?",
+            (db.now(), db.now(), json.dumps({"reason": message or "已从搜推删除"}, ensure_ascii=False),
+             run_id, product_id, idx))
+    db.log(connection, row["shop_id"], "rpa", "搜推素材 · 删除",
+           "成功" if ok else "失败", detail=message[:300])
+    return ok, message[:200]
 
 
 def enqueue_page_mtop(connection, shop_id, api, data=None, *, url="", version="1.0", kind="GET",
@@ -2871,6 +2944,8 @@ def finish_rpa(connection, rpa_id, result):
         db.log(connection, row["shop_id"], "rpa", "分类筛选抓包",
                "成功" if state == "ok" else "失败", detail=message[:300])
         return state == "ok", message[:200]
+    if row["action"] == "soutui_delete":
+        return finish_soutui_delete(connection, dict(row), result)
     if row["action"] in ("soutui_video", "soutui_image", "soutui_slots"):
         return finish_soutui_video(connection, dict(row), result)
     if row["action"] == "materials_cleanup":

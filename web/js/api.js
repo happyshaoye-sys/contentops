@@ -123,6 +123,7 @@ export const ws = {
   buyershowReview: (body) => api.post("/api/buyershow/review", body),
   buyershowGuanghe: (body) => api.post("/api/buyershow/guanghe", body),
   buyershowSoutuiImage: (body) => api.post("/api/buyershow/soutui-image", body),
+  buyershowSoutuiDelete: (body) => api.post("/api/buyershow/soutui-delete", body),
   buyershowSoutuiMerge: (body) => api.post("/api/buyershow/soutui-merge", body),
   buyershowRetry: (body) => api.post("/api/buyershow/retry", body),
   buyershowStop: (body) => api.post("/api/buyershow/stop", body),

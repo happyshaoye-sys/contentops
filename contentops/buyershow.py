@@ -146,7 +146,7 @@ def ensure_tables(connection):
     for name in ("space_keyword", "space_rpa", "space_state", "submitted_at", "archive_dir",
                  "video_key", "video_status", "video_prompt", "video_archive_dir",
                  "guanghe_work_id", "guanghe_work_status", "guanghe_checked_at",
-                 "soutui_status", "soutui_at", "soutui_detail", "regen_plan", "image_revision",
+                 "soutui_status", "soutui_at", "soutui_detail", "soutui_content_id", "regen_plan", "image_revision",
                  # 原样存下发出去的出图提示词：以后核对"这张图是哪句 prompt 出的"不用再猜代码
                  "image_prompt",
                  # 搜推自动处理（去掉劣质图重发 / 重出坏图后重发 / 失败重发）的进度，JSON
