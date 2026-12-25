@@ -818,6 +818,10 @@ async function runItem(item) {
     await runSoutuiRecord(item, config, payload);
     return;
   }
+  if (item.action === "soutui_edit_probe") {
+    await runSoutuiEditProbe(item, config, payload);
+    return;
+  }
   if (item.action === "soutui_video" || item.action === "soutui_image") {
     await runSoutuiVideo(item, config, payload);
     return;
@@ -9187,6 +9191,81 @@ async function runSoutuiRecord(item, config, payload) {
   }
 }
 
+
+async function runSoutuiEditProbe(item, config, payload) {
+  /** 2026-12-25：抓「⋮ → 编辑 → 删一张图 → 确认」的保存接口。
+   *
+   *  为什么不用 soutui_record：它也能用 CDP 抓（含 iframe），但 47 条里前 26 条就把 20KB 存储吃满了，
+   *  真正「确认」时发的保存请求在后面被截掉。这里只留「可能改素材」的 mtop 调用（去掉重复检测/加载噪声），
+   *  结果压成小的 JSON。attach 到运营已经打开的素材管理页，不刷新、不点东西。
+   */
+  const seconds = Math.max(30, Math.min(600, Number(payload.seconds) || 300));
+  const calls = [];
+  const steps = [];
+  const record = (name, ok, detail) => {
+    steps.push({name, ok: Boolean(ok), detail: String(detail || "").slice(0, 300)});
+  };
+  let tabId = 0;
+  let attached = false;
+  // 这些是「加载编辑页」的噪声（重复检测、图片 AIGC 检测…），确认保存那一下不会靠它们
+  const NOISE = /duplicate\.get|aigc\.pic\.detect|getusersimple|getUserSimple|user\.userinfo|\.png|\.jpg|\.jpeg|\.webp|\.js$|\.css|\.woff|mmstat/i;
+  const onEvent = (source, method, params) => {
+    if (source.tabId !== tabId || method !== "Network.requestWillBeSent") return;
+    const request = params.request || {};
+    const requestUrl = String(request.url || "");
+    if (!/h5api|mtop/i.test(requestUrl)) return;
+    let api = "";
+    let data = "";
+    try {
+      const u = new URL(requestUrl);
+      api = u.searchParams.get("api") || "";
+      data = u.searchParams.get("data") || "";
+    } catch (error) { api = ""; }
+    if (NOISE.test(api)) return;
+    if (calls.length < 60) {
+      calls.push({
+        api: api || requestUrl.slice(0, 160),
+        method: request.method || "GET",
+        data: String(data || "").slice(0, 2500),
+        postData: String(request.postData || "").slice(0, 2000),
+        at: new Date().toISOString(),
+      });
+    }
+  };
+  try {
+    const tabs = await chrome.tabs.query({});
+    const tab = tabs.find((one) => one.url && /myseller\.taobao\.com\/home\.htm\/material-center/.test(one.url));
+    if (!tab) throw new Error("没找到已打开的素材管理页：先打开 素材中心「搜推素材」列表");
+    tabId = tab.id;
+    await chrome.tabs.update(tabId, {active: true}).catch(() => {});
+    await chrome.windows.update(tab.windowId, {focused: true}).catch(() => {});
+    await chrome.debugger.attach({tabId}, "1.3");
+    attached = true;
+    await chrome.debugger.sendCommand({tabId}, "Network.enable", {});
+    chrome.debugger.onEvent.addListener(onEvent);
+    record("录制通道", true, `已 attach，开录 ${seconds} 秒（只留可能改素材的 mtop）`);
+    await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    record("录制结束", calls.length > 0, `抓到 ${calls.length} 条（已去掉加载噪声）`);
+    await report(config, item.rpa_id, {
+      state: "ok",
+      message: `编辑流程抓包：${calls.length} 条`,
+      facts: {steps, seconds, calls},
+    });
+  } catch (error) {
+    try {
+      await report(config, item.rpa_id, {
+        state: "failed", error_type: "soutui_edit_probe_error",
+        message: `编辑流程抓包失败：${String(error.message || error).slice(0, 200)}`,
+        facts: {steps, calls},
+      });
+    } catch (inner) { /* ignore */ }
+  } finally {
+    chrome.debugger.onEvent.removeListener(onEvent);
+    if (attached) {
+      try { await chrome.debugger.detach({tabId}); } catch (error) { /* 已断开 */ }
+    }
+  }
+}
 
 async function runSoutuiPublish(item, config, payload) {
   /** 搜推素材位发布（v2）：滚到列表 → 真鼠标点「发布素材」→ 抓包 → 塞视频 → 可选提交。 */
