@@ -362,10 +362,15 @@ def _auto_copy(connection, product_id, shop_id, index=0, used_titles=None):
             copies = []
         if copies:
             item = pick(copies)
-            return {"title": str(item.get("title") or "")[:30],
-                    "body": str(item.get("body") or "")[:1000],
-                    "topics": [str(tag) for tag in (item.get("topics") or [])][:10],
-                    "from": "买家秀文案"}
+            picked_title = str(item.get("title") or "")[:30]
+            # 2026-12-25 运营：「光合出片标题和内容同款怎么还是全都重复的」。
+            # 1108320202194 的买家秀 copies 只有 1 条 → pick() 每次都回调这一条（used 里已经有它），
+            # 22 条视频同一个标题同一段正文。买家秀文案用完/只有一条时改走本地生成器换一组新的。
+            if picked_title and picked_title not in used:
+                return {"title": picked_title,
+                        "body": str(item.get("body") or "")[:1000],
+                        "topics": [str(tag) for tag in (item.get("topics") or [])][:10],
+                        "from": "买家秀文案"}
     title = _product_title(connection, product_id, shop_id)
     profile = scene_planner.profile_from_title(title or "")
     # 变体数量跟着「这个商品已经有几条视频」长：一条商品 12 个视频就出 12 条变体，

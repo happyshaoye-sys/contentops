@@ -406,6 +406,9 @@ def main() -> int:
         # 2026-12-25：素材中心本地扫描图墙点开同页灯箱（← → 翻页，Esc 关闭），图注同出图结果
         ("web/js/views/materials.js", "function openLocalLightbox", "素材中心：本页灯箱 + 方向键翻页"),
         ("contentops/api.py", "size = max(64, min(1400", "本地缩略图支持 size（灯箱大图）"),
+        # 2026-12-25：买家秀 copies 只有 1 条 → _auto_copy 把同一句标题复用给了该商品 22 条视频
+        ("contentops/videos.py", "买家秀文案用完/只有一条时改走本地生成器", "视频文案：买家秀文案用完就换本地生成器，不再复读"),
+        ("tests/test_video_copy_rotation.py", "test_single_buyershow_copy_is_not_repeated_for_every_video", "单测：单条买家秀文案不再复读"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

@@ -4,6 +4,7 @@
 _auto_copy 永远取 variants[0] → 同一个商品的十几条视频同一标题、同一段正文。
 """
 
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -67,6 +68,22 @@ class VideoCopyRotationTest(unittest.TestCase):
             bodies.append(str(row["caption"] or ""))
         self.assertEqual(len(set(bodies)), 3)
         self.assertTrue(all(bodies))
+
+    def test_single_buyershow_copy_is_not_repeated_for_every_video(self):
+        """2026-12-25：1108320202194 的买家秀 copies 只有 1 条 → 22 条视频同一标题。
+
+        _auto_copy 原来只要 copies 非空就直接返它（pick 找不到没用过的就回退 variants[start]），
+        所以即使 index 在涨、used_titles 在涨，也永远复读同一条。买家秀文案用完就该换本地生成器。
+        """
+        copies = [{"title": "圆领短外套穿出清爽层次", "body": "买家秀正文", "topics": ["#日常穿搭"]}]
+        self.c.execute(
+            "INSERT INTO buyershow_items (run_id, product_id, copies, updated_at) VALUES (?,?,?,?)",
+            ("run-x", PRODUCT, json.dumps(copies, ensure_ascii=False), db.now()))
+        titles = [self._import(self._files(start, 1))[0] for start in range(4)]
+        self.assertEqual(len(set(titles)), 4, titles)
+        self.assertIn("圆领短外套穿出清爽层次", titles)
+        rows = list(self.c.execute("SELECT caption FROM video_assets WHERE product_id=? ORDER BY created_at", (PRODUCT,)))
+        self.assertEqual(len({str(r[0] or "") for r in rows}), 4)
 
 
 if __name__ == "__main__":
