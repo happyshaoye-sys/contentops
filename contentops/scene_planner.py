@@ -255,6 +255,13 @@ LOCATIONS_MODEL = (
     ("咖啡店磨砂玻璃门前", "in front of the frosted glass door of a cafe"),
     ("地铁车厢靠窗", "by the window in a subway car"),
     ("电梯厅走廊", "in an elevator lobby corridor"),
+    # 韩国明洞（2026-12-25 运营：昨天一批场景丰富度不错，加一些明洞的场景；先加 6 个）
+    ("明洞主街的化妆品店橱窗前", "in front of a cosmetics shop window on the Myeongdong main street, Seoul"),
+    ("明洞步行街的街头小吃摊旁", "beside a street food stall on the Myeongdong pedestrian street, Seoul"),
+    ("明洞的韩系服装买手店里", "inside a small Korean fashion boutique in Myeongdong, Seoul"),
+    ("明洞地下商街的通道里", "in the underground shopping arcade in Myeongdong, Seoul"),
+    ("明洞圣堂的红砖墙前", "by the red-brick wall of Myeongdong Cathedral, Seoul"),
+    ("明洞小巷里的咖啡店门口", "outside a small cafe in a Myeongdong back alley, Seoul"),
 )
 # ---------------------------------------------------------------- 视觉锚点（2026-12-23）
 # 运营：54 个地点名字在模型眼里是同一个背景 —— 因为场景句只有「类别词」，没有具体物件。
@@ -439,6 +446,26 @@ LOCATION_ANCHORS = {
               ("地毯和电视柜", "a rug and a TV cabinet")),
     "酒店房间落地窗前": (("落地窗和纱帘", "floor-to-ceiling windows and a sheer curtain"),
                 ("窗外的城市轮廓", "the city skyline outside")),
+    # ---- 韩国明洞（2026-12-25）：锚点用「地点识别符号」（韩文招牌/红棚小吃摊/亮橱窗/地铁牌/红砖墙），
+    # 不放银杏樱花这类季节物（一年四季都会抽到），也不写人群/排队（会招来多余的人挡商品）。
+    "明洞主街的化妆品店橱窗前": (
+        ("韩文促销立牌和明亮的玻璃橱窗", "a Korean promotional sign and a brightly lit cosmetic shop window"),
+        ("一排排化妆品陈列和挂着的韩文招牌", "rows of cosmetics on display and hanging Korean shop signs")),
+    "明洞步行街的街头小吃摊旁": (
+        ("红色棚顶的小吃摊和韩文价目牌", "a red-canopied street food stall and a Korean price board"),
+        ("冒着热气的鱼饼锅和韩文招牌", "a steaming pot of fish-cake skewers and a Korean sign")),
+    "明洞的韩系服装买手店里": (
+        ("一排当季新款衣架和木地板", "a rack of new-season clothes and a wooden floor"),
+        ("韩文价格牌和穿衣镜", "a Korean price tag and a fitting mirror")),
+    "明洞地下商街的通道里": (
+        ("两侧小店的灯箱招牌和瓷砖地面", "lit shop signs on both sides and a tiled floor"),
+        ("挂着韩文折扣牌的玻璃橱窗", "a glass storefront with a Korean sale sign")),
+    "明洞圣堂的红砖墙前": (
+        ("红砖墙和尖顶", "a red-brick wall and a pointed spire"),
+        ("石阶和黑色铁门", "stone steps and a black iron gate")),
+    "明洞小巷里的咖啡店门口": (
+        ("木门和写着韩文的黑板", "a wooden door and a chalkboard with Korean writing"),
+        ("玻璃窗里的暖黄灯光", "warm yellow light behind the glass window")),
 }
 
 # 视觉家族（2026-12-23）：同一个家族的地点，模型画出来是同一类背景。
@@ -452,15 +479,17 @@ LOCATION_FAMILIES = {
            "露台绿植旁", "天台栏杆边"),
     "店铺": ("沿街橱窗前", "面包店靠窗位", "咖啡店靠墙长桌", "咖啡店靠窗木桌",
            "咖啡店磨砂玻璃门前", "街边咖啡店门口", "便利店门口", "奶茶店店内座位",
-           "快餐店靠窗座位", "书店靠墙书架边", "书店的窄通道", "超市冷柜前", "菜市场门口"),
+           "快餐店靠窗座位", "书店靠墙书架边", "书店的窄通道", "超市冷柜前", "菜市场门口",
+           "明洞主街的化妆品店橱窗前", "明洞的韩系服装买手店里", "明洞小巷里的咖啡店门口"),
     "楼内通道": ("写字楼一层大堂", "美术馆的白墙走廊", "艺术展白色展厅", "校园长廊",
              "楼道台阶上", "楼道拐角处", "老居民楼楼道口", "电梯间里", "电梯厅走廊",
-             "公司工位旁", "办公室茶水间", "教学楼楼梯转角"),
+             "公司工位旁", "办公室茶水间", "教学楼楼梯转角", "明洞地下商街的通道里"),
     "街道户外": ("居民街区", "城市天桥护栏边", "阴天的天桥桥面上", "江边步道栏杆旁",
              "江边步道的台阶上", "斑马线旁等红灯", "小区广场石凳旁", "社区花园石板路",
              "公园长椅旁", "公园木栈道上", "小区门口石阶上", "小区楼下花坛边",
              "安静巷子里的砖墙", "老居民楼防盗门前", "老街区转角的邮筒旁",
-             "小巷尽头的水泥台阶", "屋顶停车区边的栏杆", "操场看台上", "校园林荫路"),
+             "小巷尽头的水泥台阶", "屋顶停车区边的栏杆", "操场看台上", "校园林荫路",
+             "明洞步行街的街头小吃摊旁", "明洞圣堂的红砖墙前"),
     "公共室内": ("图书馆书架前", "图书馆两排书架间的窄过道", "学校图书馆自习区", "自习室窗边桌",
              "教室后排靠窗", "健身房更衣区", "小区快递柜旁", "小区门口快递柜旁",
              "快递驿站门口", "停车场出口旁"),
@@ -1166,6 +1195,9 @@ OUTDOOR_LOCATIONS = {
     "天台栏杆边", "屋顶停车区边的栏杆", "校园林荫路", "操场看台上", "安静巷子里的砖墙",
     "老居民楼防盗门前", "地铁出入口玻璃雨棚下", "江边步道的台阶上", "公园木栈道上",
     "公交站候车亭里", "阴天的天桥桥面上", "老街区转角的邮筒旁", "小巷尽头的水泥台阶",
+    # 2026-12-25 韩国明洞（户外 4 个；买手店/地下商街是室内，不加）
+    "明洞主街的化妆品店橱窗前", "明洞步行街的街头小吃摊旁", "明洞圣堂的红砖墙前",
+    "明洞小巷里的咖啡店门口",
     # 静物款（户外/半户外）
     "公园木质长椅上", "阳台木架上", "露营折叠桌上", "庭院木矮凳上",
 }

@@ -28,7 +28,8 @@ OLD_LOOKS = ("手机随手拍，轻微噪点，不是棚拍", "胶片质感，�
 class SceneExpansionTest(unittest.TestCase):
     def test_pools_grew_and_nothing_was_removed(self):
         places = [row[0] for row in scene_planner.LOCATIONS_MODEL]
-        self.assertEqual(len(places), 88)
+        # 2026-12-25 韩国明洞 +6（88 → 94）；只增不减，所以用 >=
+        self.assertGreaterEqual(len(places), 88)
         for name in OLD_LOCATIONS:
             self.assertIn(name, places, f"老的 54 个地点不许删：{name}")
         self.assertGreaterEqual(len(scene_planner.LIGHTS), 36)

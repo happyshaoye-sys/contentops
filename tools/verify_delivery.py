@@ -382,6 +382,11 @@ def main() -> int:
          "场景：车厢里不排「站着 / 走路 / 蹲下 / 伸懒腰」类动作"),
         ("tests/test_vehicle_action_props.py", "test_walk_stand_actions_not_allowed_in_vehicles",
          "单测：车内不配站立/走路动作"),
+        # 2026-12-25：韩国明洞 +6 个地点（88 → 94），各带 2 个视觉锚点、挂进现有家族/户外清单
+        ("contentops/scene_planner.py", "明洞圣堂的红砖墙前",
+         "场景：韩国明洞 6 个地点（橱窗/小吃摊/买手店/地下商街/圣堂/咖啡店）"),
+        ("tests/test_myeongdong_scenes.py", "test_new_locations_in_pool",
+         "单测：明洞 6 个地点在池子里且带锚点/家族"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),
