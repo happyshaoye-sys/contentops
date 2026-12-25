@@ -395,6 +395,8 @@ def main() -> int:
         ("contentops/engine.py", "def enqueue_soutui_delete", "搜推：删整篇排队"),
         ("product-page-extension/background.js", "async function runSoutuiDelete", "扩展：soutui_delete 调 material.delete"),
         ("web/js/views/buyershow.js", "bs-soutui-delete", "页面：删除搜推帖按钮 + deleted 状态"),
+        # 2026-12-25：/api 一刀切 no-store 把缩略图缓存冲掉 → 生图中心 3 分钟 3468 次图片请求把服务拖死
+        ("server.py", "if not response.headers.get(\"Cache-Control\"):", "性能：保留图片接口自己的 Cache-Control（缩略图缓存）"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

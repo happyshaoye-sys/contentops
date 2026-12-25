@@ -164,7 +164,12 @@ def create_app():
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, OPTIONS"
             response.headers["Vary"] = "Origin"
         if request.path.startswith("/api/"):
-            response.headers["Cache-Control"] = "no-store"
+            # 2026-12-25：以前这里一刀切写 no-store，把图片接口自己在 response 上设的
+            # 「private, max-age=…」冲掉了 → 缩略图每次重绘都重新请求。生图中心 700+ 篇 ×4 张，
+            # 3 分钟打了 3468 次 /api/buyershow/image（每次 ~0.9s），把线程/GIL 占满，
+            # 连 /api/materials、/api/overview 都被拖到 30+ 秒。这几种图片接口的缓存头要保留。
+            if not response.headers.get("Cache-Control"):
+                response.headers["Cache-Control"] = "no-store"
         else:
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
