@@ -403,6 +403,9 @@ def main() -> int:
         # 2026-12-25：出图结果图注加商品ID；本地扫描结果改成同样的图墙（bs-wall / bs-item）
         ("web/js/views/buyershow.js", "商品 ${esc(post.product_id)} · ${esc(postLabel(post))}", "出图结果：图注带商品ID"),
         ("web/js/views/materials.js", "data-local-row", "素材中心本地扫描：bs-wall 图墙"),
+        # 2026-12-25：素材中心本地扫描图墙点开同页灯箱（← → 翻页，Esc 关闭），图注同出图结果
+        ("web/js/views/materials.js", "function openLocalLightbox", "素材中心：本页灯箱 + 方向键翻页"),
+        ("contentops/api.py", "size = max(64, min(1400", "本地缩略图支持 size（灯箱大图）"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

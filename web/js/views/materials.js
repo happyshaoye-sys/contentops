@@ -38,8 +38,8 @@ export async function render(root, ctx) {
   paint(root, ctx);
 }
 
-function thumbUrl(path) {
-  return `/api/materials/local/thumb?path=${encodeURIComponent(path)}`;
+function thumbUrl(path, size) {
+  return `/api/materials/local/thumb?path=${encodeURIComponent(path)}${size ? `&size=${size}` : ""}`;
 }
 
 function fileUrl(path) {
@@ -313,6 +313,16 @@ function paint(root, ctx) {
       if (kind) {
         view.localKind = kind.dataset.localKind || "all";
         refreshLocal(root);
+        return;
+      }
+      // 2026-12-25：点图不开新标签页，在本页开灯箱（和「出图结果」同一套；← → 翻页，Esc 关闭）
+      const img = event.target.closest("#local-host .bs-item img");
+      if (img) {
+        event.preventDefault();
+        const figure = img.closest(".bs-item");
+        const items = localLightboxItems();
+        const index = Math.max(0, items.findIndex((row) => row.path === (figure?.dataset.localRow || "")));
+        openLocalLightbox(items, index);
       }
     });
   }
@@ -433,16 +443,105 @@ function localTable() {
       <label class="bs-pick" title="勾选这个文件（可复制路径 / 文件名）">
         <input type="checkbox" data-local-pick="${esc(row.path)}" ${row.picked ? "checked" : ""}>
       </label>
-      <a href="${esc(fileUrl(row.path))}" target="_blank" rel="noopener"
-         title="新标签页打开原文件" style="display:block;line-height:0">
-        <img src="${esc(thumbUrl(row.path))}" alt="${esc(row.name)}" loading="lazy">
-      </a>
+      <img src="${esc(thumbUrl(row.path))}" alt="${esc(row.name)}" loading="lazy"
+           title="点击放大查看（← → 翻页，Esc 关闭）">
       <figcaption>
         <div class="strong truncate" title="${esc(row.name)}">${esc(row.name)}</div>
         <div class="hint">${row.kind === "video" ? "视频" : "图片"} · ${humanSize(row.size)}</div>
         <div class="hint truncate" style="font-size:11px" title="${esc(row.path)}">${esc(row.path)}</div>
       </figcaption>
     </figure>`).join("")}</div>`;
+}
+
+/* ---------------------------------------------------------------- 本地图墙的审片灯箱
+ * 2026-12-25 运营：「可以在本页面点开大图，支持方向键翻页，点开后的大图和出图结果点开后的大图信息一致」。
+ * 和 buyershow.js 的 bindGallery 同一个 .bs-lightbox 样式、同一套键位（← → 切换，Esc 关闭）；
+ * 图注就是卡片上的信息（文件名 · 图片/视频 · 大小 · 路径）+「第几张 / 总数」。
+ */
+let localLightboxNode = null;
+let localLightboxItems = [];
+let localLightboxAt = 0;
+let localLightboxKeyHandler = null;
+
+function localLightboxList() {
+  const byPath = new Map(view.localFiles.map((row) => [row.path, row]));
+  return [...document.querySelectorAll("#local-host .bs-item")].map((figure) => {
+    const path = figure.dataset.localRow || "";
+    const row = byPath.get(path) || {};
+    const kind = row.kind === "video" ? "视频" : "图片";
+    const parts = [row.name || path, kind];
+    if (row.size != null) parts.push(humanSize(row.size));
+    parts.push(path);
+    return {
+      path,
+      // 图片看原图；视频没有可放大的帧图，用 960 的封面图代替
+      src: row.kind === "video" ? thumbUrl(path, 960) : fileUrl(path),
+      alt: parts.join(" · "),
+    };
+  });
+}
+
+function ensureLocalLightbox() {
+  if (localLightboxNode && document.body.contains(localLightboxNode)) return localLightboxNode;
+  const box = document.createElement("div");
+  box.className = "bs-lightbox";
+  box.innerHTML = `
+    <button class="bs-lb-close" type="button" aria-label="关闭">×</button>
+    <button class="bs-lb-prev" type="button" aria-label="上一张">‹</button>
+    <img alt="" />
+    <button class="bs-lb-next" type="button" aria-label="下一张">›</button>
+    <div class="bs-lb-caption"></div>`;
+  box.addEventListener("click", (event) => {
+    if (event.target === box) closeLocalLightbox();
+  });
+  box.querySelector(".bs-lb-close").addEventListener("click", closeLocalLightbox);
+  box.querySelector(".bs-lb-prev").addEventListener("click", () => stepLocalLightbox(-1));
+  box.querySelector(".bs-lb-next").addEventListener("click", () => stepLocalLightbox(1));
+  document.body.appendChild(box);
+  localLightboxNode = box;
+  return box;
+}
+
+function paintLocalLightbox() {
+  if (!localLightboxNode) return;
+  const item = localLightboxItems[localLightboxAt];
+  if (!item) return;
+  const img = localLightboxNode.querySelector("img");
+  img.src = item.src;
+  img.alt = item.alt || "";
+  localLightboxNode.querySelector(".bs-lb-caption").textContent =
+    `${item.alt || ""}　${localLightboxAt + 1} / ${localLightboxItems.length}　（← → 切换，Esc 关闭）`;
+}
+
+function stepLocalLightbox(delta) {
+  if (!localLightboxItems.length) return;
+  localLightboxAt = (localLightboxAt + delta + localLightboxItems.length) % localLightboxItems.length;
+  paintLocalLightbox();
+}
+
+function closeLocalLightbox() {
+  if (localLightboxNode) localLightboxNode.classList.remove("open");
+  if (localLightboxKeyHandler) {
+    document.removeEventListener("keydown", localLightboxKeyHandler, true);
+    localLightboxKeyHandler = null;
+  }
+}
+
+function openLocalLightbox(items, startAt) {
+  if (!items || !items.length) return;
+  ensureLocalLightbox();
+  localLightboxItems = items;
+  localLightboxAt = Math.max(0, Math.min(Number(startAt) || 0, items.length - 1));
+  paintLocalLightbox();
+  localLightboxNode.classList.add("open");
+  if (!localLightboxKeyHandler) {
+    localLightboxKeyHandler = (event) => {
+      if (event.key === "Escape") { event.preventDefault(); closeLocalLightbox(); return; }
+      if (event.key === "ArrowLeft") { event.preventDefault(); stepLocalLightbox(-1); return; }
+      if (event.key === "ArrowRight") { event.preventDefault(); stepLocalLightbox(1); }
+    };
+    document.addEventListener("keydown", localLightboxKeyHandler, true);
+  }
 }
 
 function refreshLocal(root) {

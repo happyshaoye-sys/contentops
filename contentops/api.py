@@ -2988,7 +2988,10 @@ def materials_local_thumb():
     from . import localfiles
 
     try:
-        target = localfiles.thumbnail(request.args.get("path") or "")
+        # 2026-12-25：灯箱里要看大图 → 允许按需生成更大尺寸的缩略图（默认仍是 168 的卡片图）
+        raw_size = str(request.args.get("size") or "").strip()
+        size = max(64, min(1400, int(raw_size))) if raw_size.isdigit() else 168
+        target = localfiles.thumbnail(request.args.get("path") or "", size)
     except localfiles.ScanError as error:
         return jsonify(error=str(error)), 400
     response = Response(target.read_bytes(), mimetype="image/jpeg")
