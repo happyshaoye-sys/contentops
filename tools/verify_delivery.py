@@ -387,6 +387,9 @@ def main() -> int:
          "场景：韩国明洞 6 个地点（橱窗/小吃摊/买手店/地下商街/圣堂/咖啡店）"),
         ("tests/test_myeongdong_scenes.py", "test_new_locations_in_pool",
          "单测：明洞 6 个地点在池子里且带锚点/家族"),
+        # 2026-12-25：模特参考图 B 带促销大字/横幅没被认出来 → 生成图整套照搬促销信息
+        ("contentops/generation_reference.py", "往上把同一块大字",
+         "参考图B：宽行兜底 + 往上收，认出促销大字/横幅并裁掉"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

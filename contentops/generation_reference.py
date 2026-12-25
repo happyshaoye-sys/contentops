@@ -224,6 +224,26 @@ def _portrait(path, stamp):
     base = tuple(int(median(channel)) for channel in zip(*rim))
     crop_top = 0.0
     promo = _promo_rows(image, base)
+    # 2026-12-25：1094334378879 的模特参考图是「BASIC HOUSE 大字 + 双旦礼遇季红条」的促销图，
+    # _promo_rows 只认出 2 行（门槛 4 行）→ B 被当成「无促销条」用了 → 生成图整套照搬横幅。
+    # 再拿 _candidate 里那套「底部横跨整幅的高对比行」兜一次底（那张图这里认出 20 行）。
+    if len(promo) < max(3, round(height * .035)):
+        difference = ImageChops.difference(image, Image.new("RGB", image.size, base))
+        channels = difference.split()
+        distance = ImageChops.lighter(channels[0], ImageChops.lighter(channels[1], channels[2]))
+        band = distance.point(lambda value: 255 if value >= 24 else 0).filter(ImageFilter.MedianFilter(3))
+        wide = [y for y in range(height * 3 // 4, height)
+                if sum(band.crop((0, y, width, y + 1)).tobytes()) > 255 * width * .86]
+        if len(wide) >= max(3, round(height * .035)):
+            # 往上把同一块大字/条幅的行也收进来：_candidate 只从 3/4 高度开始扫，这张图的
+            # 大字从 94/128 就开始了（96 才算「宽行」）→ 不往上收，裁完底部还留半截字。
+            top = min(wide)
+            while top > height * .45:
+                cover = sum(band.crop((0, top - 1, width, top)).tobytes()) > 255 * width * .5
+                if not cover:
+                    break
+                top -= 1
+            promo = list(range(top, max(wide) + 1))
     if len(promo) >= max(3, round(height * .035)):
         top = min(promo) - 2
         if top < height * .45:
