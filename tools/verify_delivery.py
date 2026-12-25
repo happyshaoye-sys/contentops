@@ -400,6 +400,9 @@ def main() -> int:
         # 2026-12-25：本地扫描默认 800 → 昨天 2937 张扫不全；素材中心请求 limit 5000 + 截断提示
         ("web/js/views/materials.js", "limit: 5000", "本地扫描：素材中心请求最多 5000 个文件"),
         ("web/js/views/materials.js", "local-truncated", "本地扫描：达到上限时提示"),
+        # 2026-12-25：出图结果图注加商品ID；本地扫描结果改成同样的图墙（bs-wall / bs-item）
+        ("web/js/views/buyershow.js", "商品 ${esc(post.product_id)} · ${esc(postLabel(post))}", "出图结果：图注带商品ID"),
+        ("web/js/views/materials.js", "data-local-row", "素材中心本地扫描：bs-wall 图墙"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

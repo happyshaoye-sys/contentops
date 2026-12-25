@@ -619,7 +619,7 @@ function detailCard(detail) {
                   ${keep.includes(index) ? "checked" : ""} ${post.status === "generated" ? "" : "disabled"} />
               </label>
               <img src="${esc(url)}" alt="商品 ${esc(post.product_id)} · ${esc(postImageLabel(post, index, images[index + 1]))}" loading="lazy" />
-              <figcaption>${esc(postLabel(post))} · ${fmt.n(index + 1)}/${fmt.n((post.image_urls || []).length)}
+              <figcaption>商品 ${esc(post.product_id)} · ${esc(postLabel(post))} · ${fmt.n(index + 1)}/${fmt.n((post.image_urls || []).length)}
                 <span class="hint" data-bs-count="${esc(key)}"></span>
                 ${images[index + 1] ? `<strong class="bs-soutui-reason">搜推 · ${esc(images[index + 1])}</strong>` : ""}
               </figcaption>

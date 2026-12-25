@@ -427,22 +427,22 @@ function localTable() {
         : "还没扫描：填上面的文件夹路径，点「扫描」。只读扫描，不会改动任何文件。");
     return `<div class="empty-row">${reason}</div>`;
   }
-  return `<div class="list">${rows.map((row) => `
-    <div class="list-row" style="align-items:flex-start;gap:10px">
-      <input type="checkbox" data-local-pick="${esc(row.path)}" ${row.picked ? "checked" : ""}>
-      <a href="${esc(fileUrl(row.path))}" target="_blank" rel="noopener" style="line-height:0;flex:0 0 auto">
-        <img src="${esc(thumbUrl(row.path))}" alt="${esc(row.name)}" loading="lazy"
-             style="width:72px;height:96px;border-radius:6px;border:1px solid var(--line,#e5e7eb);
-                    ${row.kind === "video"
-                      ? "object-fit:contain;background:#0f172a"
-                      : "object-fit:cover"}">
+  // 2026-12-25 运营：做成「出图结果」那种图墙（大图 + 左上角勾选 + 图上描边），不再是窄窄的列表行。
+  return `<div class="bs-wall">${rows.map((row) => `
+    <figure class="bs-item" data-local-row="${esc(row.path)}" title="${esc(row.path)}">
+      <label class="bs-pick" title="勾选这个文件（可复制路径 / 文件名）">
+        <input type="checkbox" data-local-pick="${esc(row.path)}" ${row.picked ? "checked" : ""}>
+      </label>
+      <a href="${esc(fileUrl(row.path))}" target="_blank" rel="noopener"
+         title="新标签页打开原文件" style="display:block;line-height:0">
+        <img src="${esc(thumbUrl(row.path))}" alt="${esc(row.name)}" loading="lazy">
       </a>
-      <div class="grow" style="min-width:0">
+      <figcaption>
         <div class="strong truncate" title="${esc(row.name)}">${esc(row.name)}</div>
-        <div class="sub mono truncate" title="${esc(row.path)}" style="font-size:11px">${esc(row.path)}</div>
-      </div>
-      <div class="hint" style="white-space:nowrap">${row.kind === "video" ? "视频" : "图片"} · ${humanSize(row.size)}</div>
-    </div>`).join("")}</div>`;
+        <div class="hint">${row.kind === "video" ? "视频" : "图片"} · ${humanSize(row.size)}</div>
+        <div class="hint truncate" style="font-size:11px" title="${esc(row.path)}">${esc(row.path)}</div>
+      </figcaption>
+    </figure>`).join("")}</div>`;
 }
 
 function refreshLocal(root) {
