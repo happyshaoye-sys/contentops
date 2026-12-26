@@ -5845,6 +5845,9 @@ async function runSoutuiVideo(item, config, payload) {
   // 2026-12-25：发布成功要记下 contentId（以后删搜推帖/删图都要用）。
   // 不开 capture_api（那套会改流程），只在请求里记住 requestId，提交成功后按 id 取响应体找 contentId。
   const contentIds = new Map();
+  // 2026-12-26：contentId 只认「发布接口」的响应。之前从最近 40 个 mtop 响应里随便找，
+  // 大多抓到的是 feeds.material.item.list 里的一个 contentId（2848864801170120）→ 284 篇素材ID 全一样。
+  const publishIds = new Map();
   let tabId = 0;
   let attached = false;
   let drawerFrameId = null;
@@ -5893,6 +5896,7 @@ async function runSoutuiVideo(item, config, payload) {
         body: String(req.postData || "").slice(0, 300)});
     }
     if (api) contentIds.set(params.requestId, api);
+    if (/spongebob\.item\.material\.publish/i.test(api)) publishIds.set(params.requestId, api);
     // capture_api：整包存下来（mtop 的 sign/参数/body 全都要，才能脱离标签页重放）。
     // GET 请求没有 postData，但 data 在 URL 里，所以照样存整条 URL。
     if (captureApi && /spongebob|picturecenter|upload\.api|material/i.test(reqUrl)
@@ -8474,7 +8478,7 @@ async function runSoutuiVideo(item, config, payload) {
     let contentId = "";
     if (submitted) {
       await sleep(2500);
-      const recent = [...contentIds.entries()].slice(-40).reverse();
+      const recent = [...publishIds.entries()].reverse();
       for (const [requestId, api] of recent) {
         try {
           const body = await chrome.debugger.sendCommand({tabId}, "Network.getResponseBody", {requestId});

@@ -409,6 +409,12 @@ def main() -> int:
         # 2026-12-25：买家秀 copies 只有 1 条 → _auto_copy 把同一句标题复用给了该商品 22 条视频
         ("contentops/videos.py", "买家秀文案用完/只有一条时改走本地生成器", "视频文案：买家秀文案用完就换本地生成器，不再复读"),
         ("tests/test_video_copy_rotation.py", "test_single_buyershow_copy_is_not_repeated_for_every_video", "单测：单条买家秀文案不再复读"),
+        # 2026-12-26：素材ID抓错（list 接口的 contentId 被当成本篇的）、画面四类回归
+        ("product-page-extension/background.js", "publishIds", "搜推素材ID：只认 material.publish 响应里的 contentId"),
+        ("contentops/scene_planner.py", "侧后方视角", "图案款机位禁「侧后方视角」（别把正面图案画到后背）"),
+        ("contentops/scene_planner.py", "汗渍这个痕迹一律不用", "季节痕迹：删掉「皮肤微汗」"),
+        ("contentops/generation_reference.py", "同色候选都带促销条 → 改用同色", "参考图 A 带促销条时改用干净的同色模特图"),
+        ("tests/test_scene_guards_1226.py", "SceneGuards1226Test", "单测：叠穿/汗渍/侧后方机位约束"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),
         ("contentops/api.py", "flywheel 分段", "图文飞轮：慢的时候记「连接等待/settle/组装」三段"),

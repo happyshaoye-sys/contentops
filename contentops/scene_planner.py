@@ -771,7 +771,7 @@ def sanitize_placket(text: str, title: str) -> str:
 # 机位不排「过肩 / 镜面自拍」，地点不排带镜子那两处（镜子里照样会露出后背）。
 MOTIF_TITLE_WORDS = ("提花", "印花", "刺绣", "绣花", "图案", "卡通", "动物", "花纹", "花朵",
                      "字母", "logo", "涂鸦", "贴布", "徽章", "满印", "撞色", "拼色")
-BACKVIEW_CAMERAS = ("过肩视角", "镜面自拍视角")
+BACKVIEW_CAMERAS = ("过肩视角", "镜面自拍视角", "侧后方视角")  # 2026-12-26 加：侧后方也会把正面图案画到后背
 BACKVIEW_LOCATION_WORDS = ("镜",)                       # 衣柜前的镜子 / 卫生间镜子前
 BACKVIEW_SAFE_ZH = "正面平视"
 BACKVIEW_SAFE_EN = "straight-on eye-level shot"
@@ -782,6 +782,10 @@ BACKVIEW_SCENE_REPLACE = (
     ("mirror selfie angle", BACKVIEW_SAFE_EN),
     ("Mirror selfie angle", "Straight-on eye-level shot"),
     ("镜面自拍视角", BACKVIEW_SAFE_ZH),
+    # 2026-12-26：小狗图案毛衣（1074298614645）抽到「侧后方视角」→ 后背被画上黑色小狗。
+    ("three-quarter view from behind", BACKVIEW_SAFE_EN),
+    ("Three-quarter view from behind", "Straight-on eye-level shot"),
+    ("侧后方视角", BACKVIEW_SAFE_ZH),
     # 地点里带镜子：镜子里会露出参考图没拍到的后背（场景句首会大写，两种写法都要换）
     ("in front of a wardrobe mirror", "in front of the wardrobe"),
     ("In front of a wardrobe mirror", "In front of the wardrobe"),
@@ -1749,9 +1753,10 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
                 candidate = _mark_for(season, location[0], index + step)
                 if candidate is None:
                     break
-                if (not outerwear_ok or heavy_outer) and _is_outerwear_mark(candidate):
-                    # 商品不是外套（短袖/长裤/连衣裙…）：不许把「厚外套+羊毛围巾」套在人物身上；
-                    # 商品本身就是羽绒服/大衣：再写「a heavy coat」会让模型多画一件外套盖在商品上
+                if _is_outerwear_mark(candidate):
+                    # 2026-12-26 运营：「1064449125614 这种叠穿搭配出图效果非常不好」——
+                    # 这条「厚外套的毛领和围巾 a heavy coat with a wool scarf」连开衫都被套了一件大外套+围巾，
+                    # 把商品遮住了。这个痕迹一律不排（不管商品是不是外套）。
                     continue
                 if not mark_fits_light(candidate, light[0]):
                     continue
@@ -2068,25 +2073,25 @@ SEASON_LIGHTS = {
 # 满屏白雾/柔焦光晕，所以这一条换成不起雾的冬季痕迹。
 SEASON_MARKS = {
     "winter": (("背景里光秃的行道树与灰白天空", "bare street trees under a pale grey sky"),
-               ("厚外套的毛领和围巾", "a heavy coat with a wool scarf"),
+               # 2026-12-26：这条「厚外套的毛领和围巾」连开衫都被套上大外套+围巾，已从池里删掉
                ("室内暖气烘着的干燥暖意", "the dry warmth of indoor heating"),
-               ("羽绒服上还没拍掉的细小水珠", "a few tiny droplets on the puffer jacket")),
+               # 2026-12-26：这条也被 _is_outerwear_mark 判为「给人物套外套」，选的时候总被跳过，直接删
+               ),
     "spring": (("风里有点湿润的凉意", "a damp chill in the breeze"),
                ("背景有刚开的花枝", "freshly blooming branches in the background"),
-               ("外套轻薄、袖口挽起", "a light jacket with sleeves pushed up"),
-               ("地面还留着雨后的水痕", "rain-wet pavement still glistening"),
+                              ("地面还留着雨后的水痕", "rain-wet pavement still glistening"),
                ("窗台上绿植刚冒出的新芽", "fresh shoots on a windowsill plant")),
     "summer": (("阳光把地面晒得发白", "sunlight bleaching the pavement"),
                ("手里拿着冰饮", "an iced drink in hand"),
-               ("空气湿热、皮肤微汗", "hot humid air with a faint sheen of sweat"),
+               # 2026-12-26 运营：「1072062939368 这种面部都是水」—— 短袖被季判断成夏天→抽到「皮肤微汗」，
+               # 模型把脸画得油光水滑。汗渍这个痕迹一律不用。
                ("树影浓密、蝉声很响", "dense leaf shade and loud cicadas"),
                ("室内空调吹出的凉意", "the cool hum of air-conditioning indoors"),
                ("屋里风扇吹动的衣角", "the breeze from a small fan indoors"),
                ("晒得发白的窗帘透进强光", "strong light through sun-bleached curtains")),
     "autumn": (("风里有凉意", "a cool snap in the breeze"),
                ("地上散着落叶", "fallen leaves scattered on the ground"),
-               ("外套领子立起来挡风", "the collar turned up against the wind"),
-               ("傍晚天色暗得早", "an early-darkening evening sky")),
+                              ("傍晚天色暗得早", "an early-darkening evening sky")),
 }
 
 

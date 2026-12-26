@@ -464,6 +464,29 @@ def choose_pair(paths):
         if portraits:
             models = portraits
             portrait_reason = "同款同色模特上身图（原图被完整商品规则拒了，按人像单独取证：有脸、无促销条）"
+    if picked[2].banner:
+        # 2026-12-26 运营：「1086401730406 还有这种水印问题，怎么老是周而复始的出现？」
+        # 这个商品同色候选全带促销条 → A 是带「BASIC HOUSE」大字 + 价格条的图，即梦照抄进了成图。
+        # A 带促销条就干脆不用它：拿同色、无促销条的模特上身图当 A（同时当 B）。
+        # 宁可少一张完整平铺图（靠提示词锁商品），也别把水印带进成图。没有干净的才保持原样。
+        clean = [entry for entry in models if not entry[2].banner]
+        if clean:
+            best_clean = _pick_front(sorted(
+                [entry for entry in clean if entry[2].people <= 2] or clean,
+                key=lambda entry: entry[1]))
+            a = _describe(best_clean, "A", "同色候选都带促销条 → 改用同色、无促销条的模特上身图当 A")
+            b = _describe(best_clean, "B", "A 本身是干净的同色模特上身图，人物也取自同一张")
+            crop_top = getattr(best_clean[2], "crop_top", 0.0) or 0.0
+            if crop_top:
+                cropped = _cropped_portrait(best_clean[0], crop_top)
+                if cropped is not None:
+                    for entry in (a, b):
+                        entry["source_path"] = str(best_clean[0])
+                        entry["path"] = str(cropped)
+                        entry["crop_top"] = round(float(crop_top), 3)
+            return {"a": a, "b": b, "alternates": [], "candidates": len(candidates),
+                    "anchor_color": [int(round(value)) for value in best_clean[2].color],
+                    "reason": ""}
     b = None
     note = portrait_reason
     if models:
