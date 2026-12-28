@@ -414,6 +414,8 @@ def main() -> int:
         ("contentops/scene_planner.py", "侧后方视角", "图案款机位禁「侧后方视角」（别把正面图案画到后背）"),
         ("contentops/scene_planner.py", "汗渍这个痕迹一律不用", "季节痕迹：删掉「皮肤微汗」"),
         ("contentops/generation_reference.py", "同色候选都带促销条 → 改用同色", "参考图 A 带促销条时改用干净的同色模特图"),
+        # 2026-12-28：视频飞轮 scan_files 用 localfiles.scan 默认 800 上限 → 官旗主号 1301 个视频把 12月26-28日 全截掉
+        ("contentops/video_flywheel.py", "SCAN_LIMIT = 5000", "视频飞轮扫描上限 800→5000 + 截断写 problems"),
         ("tests/test_scene_guards_1226.py", "SceneGuards1226Test", "单测：叠穿/汗渍/侧后方机位约束"),
         # 2026-12-24：slow.log 抓到一次 31.73 秒的 /api/flywheel —— 慢请求里拆开三段记账
         ("contentops/db.py", "def slow_note", "慢请求：db.slow_note 追加排查信息"),

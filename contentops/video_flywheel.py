@@ -49,6 +49,13 @@ class VideoFlywheelError(ValueError):
     """参数不对（给接口返回 400 用）。"""
 
 
+# 2026-12-28：localfiles.scan 默认 MAX_FILES=800。官旗主号 12月 有 1301 个视频，
+# rglob 顺序里只排到 12月25日 → 12月26/27/28日 三个文件夹整个被截掉
+# （12月28日 里 7 条「小鲍…」一条都没扫到，只扫到根目录 4 条「吴…」）。
+# localfiles.scan 允许传 limit（上限 5000），这里显式要 5000，并在截断时写进 problems。
+SCAN_LIMIT = 5000
+
+
 # ---------------------------------------------------------------- 表
 def ensure_tables(connection):
     connection.executescript("""
@@ -274,7 +281,9 @@ def scan_files(dirs, day, lookback_days):
     files, problems = [], []
     for folder in dirs:
         try:
-            result = localfiles.scan(folder, recursive=True, kind="video")
+            result = localfiles.scan(folder, recursive=True, kind="video", limit=SCAN_LIMIT)
+            if result.get("truncated"):
+                problems.append(f"{folder}：视频超过 {result.get('limit')} 个，超过部分没扫到")
         except (localfiles.ScanError, OSError, ValueError) as error:
             problems.append(f"{folder}：{error}")
             continue
