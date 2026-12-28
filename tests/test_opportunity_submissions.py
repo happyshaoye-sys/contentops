@@ -114,6 +114,20 @@ class OpportunityTests(unittest.TestCase):
         submissions.queue_submissions(*self.args)
         self.assertEqual([p["opportunity_id"] for _, p in self.tasks()], ["101"])
 
+    def test_style_theme_uses_its_own_bound_items(self):
+        """2026-12-28 运营：风格型主题没有品类词，但它自己列表里的商品（opportunity_id 一致）就该可提报。"""
+        [stored] = self.read(card("167726401", "100001", name="玩趣学院风", title="学院风羊毛针织开衫"))
+        self.assertEqual(stored["match_count"], 1)
+        submissions.queue_submissions(*self.args, submission_ids=[stored["submission_id"]])
+        [(action, payload)] = self.tasks()
+        self.assertEqual((action, payload["opportunity_id"], payload["item_ids"]),
+                         ("opportunity_api_submit", "167726401", ["100001"]))
+        # 同名但别的主题的商品不能混进来（归属校验仍然生效）
+        other = card("167726401", "100002", name="玩趣学院风", title="学院风针织开衫")
+        other["panel_items"][0]["opportunity_id"] = "999"
+        [refreshed] = self.read(other, batch="2026-12-23T04:02:03+00:00")
+        self.assertEqual(refreshed["match_count"], 0)
+
     def test_new_product_path_still_enrolls_by_item_id(self):
         args = self.conn, "test-shop", "newproduct"
         submissions.upsert_candidates(*args, [{"key": "新品", "item_id": "100003"}])

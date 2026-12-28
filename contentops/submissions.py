@@ -153,8 +153,11 @@ def _category_matches(key, pending):
     opportunity = opp_match.parse_opportunity(key)
     kept = [item for item in gate["kept"] if not opp_match.score(opportunity, item["title"])["blocks"]]
     if gate["verdict"]["mode"] == "style":
+        # 2026-12-28 运营：每个主题下有对应的商品 ID ——「命中主题」= 商品来自该主题接口返回的列表，
+        # 且逐条回显 opportunity_id 与主题一致（_verified_items 已校验）。风格型主题没有品类词，
+        # 无法做标题词校验，不能因此把自己列表里的 50 件商品全判成「无商品」→ 按主题绑定放行。
         suggestions = opp_match.suggest_style(key, pending, limit=3)
-        return [], gate["reason"], suggestions
+        return list(pending), "风格型商机：按主题绑定列表可提报", suggestions
     return kept, f"标题和品类校验拦下 {len(pending) - len(kept)} 件", []
 
 
