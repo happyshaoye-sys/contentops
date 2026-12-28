@@ -12,6 +12,7 @@ let lastSignature = "";
 export async function render(root, ctx) {
   ctxRef = ctx;
   const data = await ws.overview();
+  if (!root.isConnected) return;
   paint(root, ctx, data);
   return data;
 }

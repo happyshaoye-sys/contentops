@@ -18,6 +18,9 @@ for (const sample of ["", "abc", "token&1795600000000&12574478&{\"moduleType\":1
 
 // 2) 假环境
 const calls = [];
+const trend = "白鸭绒短款排骨羽绒服";
+const owner = {opportunityId: "167726277", opportunityTitle: trend, opportunityType: 14};
+let candidates = null;
 globalThis.chrome = {
   cookies: {get: async () => ({name: "_m_h5_tk", value: "abcdef123456_1795600000000"})},
 };
@@ -42,9 +45,12 @@ globalThis.fetch = async (url) => {
     ]}});
   }
   if (api === "mtop.alibaba.spo.opportunity.related.item.list.query") {
+    const start = (data.pageNo - 1) * data.pageSize;
+    if (candidates) return reply({ret: ["SUCCESS::调用成功"], data: {
+      success: true, data: {data: candidates.slice(start, start + data.pageSize)}}});
     return reply({ret: ["SUCCESS::调用成功"], data: {data: [
-      {itemId: 1090506359491, itemTitle: "百家好撞色拼接羽绒服", reportStatus: 0, reportStatusName: "未提报", operations: []},
-      {itemId: 1085430147946, itemTitle: "百家好轻薄排骨羽绒服", reportStatus: 1, reportStatusName: "审核中",
+      {...owner, itemId: 1090506359491, itemTitle: "百家好撞色拼接羽绒服", reportStatus: 0, reportStatusName: "未提报", operations: []},
+      {...owner, itemId: 1085430147946, itemTitle: "百家好轻薄排骨羽绒服", reportStatus: 1, reportStatusName: "审核中",
         operations: [{url: "CANCEL_REPORT", name: "撤销提报"}]},
     ]}});
   }
@@ -88,7 +94,8 @@ check(detail.items[1].reported === true, "有撤销操作的商品视为已提�
 
 // 5) 提报：120 件拆 3 批
 const ids = Array.from({length: 120}, (_, index) => String(1800000000000 + index));
-const report = await reportItems("167726277", ids);
+candidates = ids.map((itemId) => ({...owner, itemId, itemTitle: "羽绒服" + itemId, reportStatusName: "未提报"}));
+const report = await reportItems("167726277", ids, trend, candidates.map((row) => row.itemTitle));
 check(report.batches === 3, "120 件拆成 3 批", `${report.batches} 批`);
 check(JSON.stringify(report.results.map((row) => row.count)) === JSON.stringify([50, 50, 20]),
   "每批不超过 50 件", JSON.stringify(report.results.map((row) => row.count)));
@@ -100,12 +107,12 @@ check(quota.remaining === 133 && quota.limit === 200, "读到平台额度", JSON
 
 // 7) 业务层失败必须判失败：今日额度超了（mtop ret 仍是 SUCCESS）
 globalThis.__quotaExceeded = true;
-const rejected = await reportItems("167726277", ["1800000000001"]);
+const rejected = await reportItems("167726277", ["1800000000001"], trend, ["羽绒服1800000000001"]);
 check(rejected.ok === false, "额度超了要判失败（不能因为 ret=SUCCESS 就当成成功）",
   `${rejected.msgCode} / ${rejected.msgInfo}`);
 check(rejected.msgCode === "OPPORTUNITY_REPORT_QUOTA_EXCEEDED", "带回平台的 msgCode", rejected.msgCode);
 globalThis.__quotaExceeded = false;
-const okAgain = await reportItems("167726277", ["1800000000001"]);
+const okAgain = await reportItems("167726277", ["1800000000001"], trend, ["羽绒服1800000000001"]);
 check(okAgain.ok === true, "正常情况仍判成功", JSON.stringify(okAgain.results?.[0]?.data || {}));
 
 console.log();

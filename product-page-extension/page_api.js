@@ -2,7 +2,7 @@
 // 没有 SDK 时自己用 _m_h5_tk cookie + md5 算 sign 直接 fetch，两条路都能拿到数据。
 // 注意：本函数会被 chrome.scripting.executeScript({world:"MAIN"}) 序列化执行，不能引用外部变量。
 
-export function pageOpportunityApi(payload) {
+export function pageOpportunityApi(payload, directRequest) {
   const OPTYPE = 14; // 商机发现
   const APP_KEY = "12574478";
   const log = [];
@@ -155,12 +155,13 @@ export function pageOpportunityApi(payload) {
   const sdk = () => globalThis.lib && globalThis.lib.mtop;
 
   const callMtop = async (api, data, timeout = 12000) => {
+    if (directRequest) return directRequest(api, data, {timeout});
     const mtop = sdk();
     if (mtop && typeof mtop.request === "function") {
       const viaSdk = await new Promise((resolve) => {
         let done = false;
-        const finish = (value) => { if (!done) { done = true; resolve(value); } };
-        setTimeout(() => finish({error: "timeout"}), timeout);
+        const finish = (value) => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
+        const timer = setTimeout(() => finish({error: "timeout"}), timeout);
         try {
           mtop.request(
             {api, v: "1.0", data, type: "GET", dataType: "json", timeout},
@@ -172,7 +173,7 @@ export function pageOpportunityApi(payload) {
           finish({error: "throw", detail: String((error && error.message) || error)});
         }
       });
-      if (viaSdk.ok) return viaSdk;
+      if (viaSdk.ok || api.endsWith(".item.report")) return viaSdk;
       const viaFetch = await fetchMtop(api, data);
       if (viaFetch.ok) return viaFetch;
       return viaSdk;
@@ -180,132 +181,114 @@ export function pageOpportunityApi(payload) {
     return fetchMtop(api, data);
   };
 
-  // 1) 嗅探：包一层 mtop.request，点一次「搜索」把平台的列表接口名抓出来
-  const sniffListApi = async () => {
-    const mtop = sdk();
-    const seen = [];
-    let original = null;
-    if (mtop && typeof mtop.request === "function") {
-      original = mtop.request;
-      mtop.request = function patched(params, ...rest) {
-        try {
-          if (params && params.api) {
-            seen.push({api: String(params.api), data: JSON.stringify(params.data || {}).slice(0, 300)});
-          }
-        } catch { /* 忽略 */ }
-        return original.apply(this, [params, ...rest]);
-      };
+  // 直连与 MAIN world 共用解析和校验。只读取已知列表容器，避免误收推荐、关联卡片等嵌套数据。
+  const listApi = "mtop.alibaba.spo.opportunity.list.query";
+  const itemApi = "mtop.alibaba.spo.opportunity.related.item.list.query";
+  const reportApi = "mtop.alibaba.spo.opportunity.item.report";
+  const clean = (value) => typeof value === "string" ? value.trim() : "";
+  const idOf = (value) => (typeof value === "string" || Number.isSafeInteger(value))
+    && /^[1-9]\d*$/.test(String(value)) ? String(value) : "";
+  const responseError = (body) => {
+    const data = body?.data;
+    const ret = String(body?.ret?.[0] || "");
+    if (ret && !/^SUCCESS\b/i.test(ret)) return ret;
+    if (!data || data.success === false || (data.msgCode && !/^(SUCCESS|0)$/i.test(data.msgCode))) {
+      return data?.msgInfo || data?.msgCode || "平台没有返回有效数据";
     }
-    try {
-      const button = Array.from(document.querySelectorAll("button"))
-        .find((node) => (node.textContent || "").trim() === "搜索" && node.offsetParent !== null);
-      if (button) button.click();
-      await sleep(4000);
-    } finally {
-      if (original) sdk().request = original;
+    return "";
+  };
+  const listOf = (body, field) => {
+    const data = body?.data;
+    const entries = [data?.data, data?.result, data].flatMap((node) =>
+      [node, node?.[field], node?.list, node?.data]).filter(Array.isArray);
+    const lists = [...new Set(entries)];
+    return lists.length === 1 ? lists[0] : null;
+  };
+  const ownerId = (row) => idOf(row?.opportunityId ?? row?.oppId);
+  const ownerName = (row) => clean(row?.opportunityTitle ?? row?.opportunityName);
+  const sameOwner = (node, id, name) =>
+    [node?.opportunityId, node?.oppId].every((value) => value === undefined || idOf(value) === id)
+    && [node?.opportunityTitle, node?.opportunityName].every((value) =>
+      value === undefined || !name || clean(value) === name)
+    && (node?.opportunityType === undefined || Number(node.opportunityType) === OPTYPE);
+
+  const extractOpportunities = (body) => {
+    const rows = [];
+    for (const node of listOf(body, "opportunityList") || []) {
+      const opportunityId = ownerId(node);
+      const name = ownerName(node) || clean(node?.name);
+      if (!opportunityId || !name || !sameOwner(node, opportunityId, name)) continue;
+      const pics = Array.isArray(node.tfPics) ? node.tfPics.map(clean).filter(Boolean).slice(0, 3) : [];
+      rows.push({opportunityId, name, cover: pics[0] || "", pics,
+        desc: clean(node.opportunityDesc).slice(0, 200),
+        labels: node.labelList?.length || Number(node.labelCount ?? node.rightNum ?? node.rightsCount) || 0});
     }
-    const interesting = seen.filter((row) => /opportunity|trend/i.test(row.api)
-      && !/related\.item|detail\.query|report|quota/i.test(row.api));
-    return {calls: seen, candidates: interesting};
+    return rows;
   };
-
-  // 2) 商机列表：用嗅探到的接口名，或按候选名字逐个探
-  const LIST_CANDIDATES = [
-    "mtop.alibaba.spo.opportunity.list.query",
-    "mtop.alibaba.spo.opportunity.query",
-    "mtop.alibaba.spo.opportunity.page.query",
-    "mtop.alibaba.spo.opportunity.search.query",
-    "mtop.alibaba.spo.opportunity.card.list.query",
-    "mtop.alibaba.spo.trend.opportunity.query",
-    "mtop.alibaba.spo.opportunity.recommend.query",
-  ];
-
-  const extractOpportunities = (result) => {
-    const found = [];
-    const walk = (node, depth) => {
-      if (!node || depth > 6 || found.length > 300) return;
-      if (Array.isArray(node)) {
-        for (const entry of node) walk(entry, depth + 1);
-        return;
-      }
-      if (typeof node !== "object") return;
-      const id = node.opportunityId ?? node.oppId;
-      const name = node.opportunityName ?? node.opportunityTitle ?? node.name;
-      if (id && name && String(name).trim().length >= 2 && String(name).length <= 60
-          && (node.opportunityType === undefined || Number(node.opportunityType) === OPTYPE)) {
-        const labelNames = node.labelNames || node.rights || node.labels || null;
-        found.push({
-          opportunityId: String(id),
-          name: String(name),
-          labels: Number(node.labelCount ?? node.rightNum ?? node.rightsCount ?? 0) || 0,
-          labelNames: Array.isArray(labelNames) ? labelNames.map((row) => String(row)).slice(0, 6) : null,
-        });
-      }
-      for (const key of Object.keys(node)) walk(node[key], depth + 1);
-    };
-    walk(result, 0);
-    const seen = new Set();
-    return found.filter((row) => (seen.has(row.opportunityId) ? false : seen.add(row.opportunityId)));
-  };
-
-  const listOpportunities = async (pageSize = 20) => {
-    const sniff = await sniffListApi();
-    const apis = [];
-    for (const row of (sniff.candidates || [])) if (!apis.includes(row.api)) apis.push(row.api);
-    for (const api of LIST_CANDIDATES) if (!apis.includes(api)) apis.push(api);
-    // moduleType 是平台的必填业务参数，先按最可能的几种取值试，命中就用
-    const MODULE_TYPES = [1, 3, 2];
+  const listOpportunities = async (pageSize, pages) => {
     const tried = [];
-    for (const api of apis.slice(0, 10)) {
-      for (const moduleType of MODULE_TYPES) {
-        const reply = await callMtop(api, {moduleType, opportunityType: OPTYPE,
-          pageNo: 1, pageSize});
-        const retText = Array.isArray(reply.result?.ret) ? String(reply.result.ret[0]) : "";
-        const rows = reply.ok ? extractOpportunities(reply.result) : [];
-        tried.push({api, moduleType, via: reply.via || "", ok: Boolean(reply.ok),
-          error: reply.error || retText, found: rows.length});
-        if (rows.length) return {api, moduleType, rows, tried, sniffCalls: (sniff.calls || []).length};
-        // 参数不对就别在这个 moduleType 上耗时间：只有“参数缺失”类错误才继续试下一个
-        if (!/BIZPARAM|PARAM_MISSED|moduleType/i.test(retText) && !reply.ok) break;
+    const rows = new Map();
+    const result = {api: listApi, moduleType: 1, tried, rows: []};
+    for (let pageNo = 1; pageNo <= Math.min(10, Math.max(1, pages)); pageNo++) {
+      const reply = await callMtop(listApi, {moduleType: 1, opportunityType: OPTYPE, pageNo, pageSize});
+      const error = reply.error || responseError(reply.result);
+      const list = error ? [] : extractOpportunities(reply.result);
+      tried.push({api: listApi, moduleType: 1, pageNo, found: list.length, ok: !error, error});
+      if (error) return {...result, error, unavailable: true};
+      const size = rows.size;
+      for (const row of list) {
+        if (rows.has(row.opportunityId) && rows.get(row.opportunityId).name !== row.name) {
+          return {...result, error: "同一商机 ID 对应多个趋势名称，请重新读取"};
+        }
+        rows.set(row.opportunityId, {...row, page: pageNo});
       }
+      if (list.length < pageSize || rows.size === size) break;
+      await sleep(120);
     }
-    return {api: "", moduleType: "", rows: [], tried, sniffCalls: (sniff.calls || []).length};
+    return {...result, rows: [...rows.values()]};
   };
 
-  // 3) 某个商机的可提报商品（带平台审核状态）
-  const itemsOf = async (opportunityId, pageSize = 50) => {
-    const reply = await callMtop("mtop.alibaba.spo.opportunity.related.item.list.query",
-      {opportunityType: OPTYPE, opportunityId: String(opportunityId), pageNo: 1, pageSize});
-    if (!reply.ok) return {error: reply.error || reply.ret || "call_failed", items: []};
-    const items = [];
-    const walk = (node, depth) => {
-      if (!node || depth > 6) return;
-      if (Array.isArray(node)) {
-        for (const entry of node) walk(entry, depth + 1);
-        return;
+  const extractDetail = (body, opportunityId, targetKey) => {
+    const invalid = (error) => ({items: [], error});
+    const list = listOf(body, "itemList");
+    if (!list) return invalid("未识别商机商品列表");
+    const data = body.data;
+    const items = new Map();
+    let name = targetKey;
+    for (const node of list) {
+      name ||= ownerName(node);
+      // 以平台逐行回显为依据。请求参数不能充当商品归属证据。
+      if (!opportunityId || !name || ownerId(node) !== opportunityId || ownerName(node) !== name
+          || !sameOwner(node, opportunityId, name)) {
+        return invalid("候选商品缺少商机归属或与目标趋势不符，请重新读取");
       }
-      if (typeof node !== "object") return;
-      const id = node.itemId ?? node.itemID;
-      const title = node.itemTitle ?? node.title ?? node.name;
-      if (id && /^\d{6,}$/.test(String(id))) {
-        const operations = Array.isArray(node.operations)
-          ? node.operations.map((row) => String(row && (row.url || row.name) || "")).slice(0, 4) : [];
-        items.push({
-          itemId: String(id),
-          title: String(title || "").slice(0, 80),
-          reportStatus: node.reportStatus === undefined ? null : Number(node.reportStatus),
-          reportStatusName: String(node.reportStatusName || ""),
-          autoAuditPassed: node.autoAuditPassed === undefined ? "" : String(node.autoAuditPassed),
-          operations,
-          reported: Boolean(node.reported || node.reportStatus === 1),
-        });
+      const itemId = idOf(node.itemId ?? node.itemID);
+      const title = clean(node.itemTitle ?? node.title ?? node.name);
+      if (itemId.length < 6 || !title || items.has(itemId)
+          || (node.itemID !== undefined && idOf(node.itemID) !== itemId)) {
+        return invalid("候选商品 ID 或标题缺失、冲突或重复，请重新读取");
       }
-      for (const key of Object.keys(node)) walk(node[key], depth + 1);
-    };
-    walk(reply.result, 0);
-    const seen = new Set();
-    return {items: items.filter((row) => (seen.has(row.itemId) ? false : seen.add(row.itemId))),
-      error: "", via: reply.via || ""};
+      const operations = Array.isArray(node.operations)
+        ? node.operations.map((row) => String(row?.url || row?.name || "")) : [];
+      const reportStatusName = clean(node.reportStatusName);
+      const reason = ["auditReason", "rejectReason", "reportReason", "reason", "feedbackRemark",
+        "statusDesc", "failReason", "auditMsg", "itemAuditDesc"].map((key) => clean(node[key])).find(Boolean) || "";
+      const reported = Boolean(node.reported) || operations.some((op) => /CANCEL_REPORT|撤销/.test(op))
+        || (reportStatusName ? reportStatusName !== "未提报" : !operations.some((op) => /^(REPORT|提报)$/.test(op)));
+      items.set(itemId, {opportunityId: ownerId(node), itemId, title, operations, reported,
+        reportStatus: node.reportStatus ?? null, reportStatusName, reason: reason.slice(0, 120)});
+    }
+    if (![body, data, data.data, data.result].every((node) => sameOwner(node, opportunityId, name))) {
+      return invalid("平台返回的商机与目标趋势不符，请重新读取");
+    }
+    return {items: [...items.values()], opportunityId, error: ""};
+  };
+  const itemsOf = async (opportunityId, pageSize = 50, targetKey = "", pageNo = 1) => {
+    if (!idOf(opportunityId)) return {items: [], error: "商机 ID 无效"};
+    const reply = await callMtop(itemApi, {opportunityType: OPTYPE, opportunityId, pageNo, pageSize});
+    const error = reply.error || responseError(reply.result);
+    if (error) return {items: [], error, unavailable: true};
+    return {...extractDetail(reply.result, opportunityId, targetKey), via: reply.via};
   };
 
   // 3b) 审核状态汇总 + 平台额度（用于回查，不需要再人工点通过/驳回）
@@ -334,122 +317,90 @@ export function pageOpportunityApi(payload) {
     }};
   };
 
-  // 4) 提报：平台单次 item.report 最多 50 个 itemIds，超出就由这里自动拆批，前端不感知
-  const reportItems = async (opportunityId, itemIds) => {
-    const CHUNK = 50;
-    const chunks = [];
-    for (let index = 0; index < itemIds.length; index += CHUNK) {
-      chunks.push(itemIds.slice(index, index + CHUNK));
+  const verdict = (body) => {
+    const error = responseError(body);
+    const data = body?.data;
+    const ok = !error && data?.data !== false && (data?.success === true || data?.data === true);
+    return {ok, msgCode: String(data?.msgCode || ""), msgInfo: error || data?.msgInfo || (ok ? "" : "未收到成功回执")};
+  };
+  const reportItems = async () => {
+    const {itemIds, productTitles} = payload;
+    const opportunityId = idOf(payload.opportunityId);
+    const targetKey = clean(payload.targetKey);
+    const stop = (error, unavailable = false) => ({ok: false, verified: false, error, unavailable});
+    if (!opportunityId || !targetKey || !Array.isArray(itemIds) || !itemIds.length
+        || !Array.isArray(productTitles) || itemIds.length !== productTitles.length
+        || new Set(itemIds).size !== itemIds.length
+        || itemIds.some((id, i) => typeof id !== "string" || idOf(id).length < 6 || !clean(productTitles[i]))) {
+      return stop("缺少准确的趋势名、商机 ID 或一一对应的商品 ID 和标题，请重新读取清单后提报");
     }
+    // 先核对完整计划，全部通过后才拆批，避免前一批已写入，后一批才发现串错。
+    const listed = await listOpportunities(20, 10);
+    if (listed.error) return stop(listed.error, listed.unavailable);
+    if (!listed.rows.some((row) => row.opportunityId === opportunityId && row.name === targetKey)) {
+      return stop("当前商机列表中未找到完全对应的趋势名和商机 ID，请重新读取清单");
+    }
+    const pending = new Map(itemIds.map((id, i) => [id, clean(productTitles[i])]));
+    for (let page = 1; page <= Math.ceil(itemIds.length / 50); page++) {
+      const detail = await itemsOf(opportunityId, 50, targetKey, page);
+      if (detail.error) return stop(detail.error, detail.unavailable);
+      for (const row of detail.items) {
+        if (!itemIds.includes(row.itemId)) continue;
+        if (row.reported || pending.get(row.itemId) !== row.title) {
+          return stop("商品 " + row.itemId + " 已提报、不可提报或标题与任务不一致，请重新读取");
+        }
+        pending.delete(row.itemId);
+      }
+      if (!pending.size || detail.items.length < 50) break;
+    }
+    if (pending.size) return stop("当前趋势中找不到任务商品 " + [...pending.keys()].slice(0, 3).join("、"));
     const results = [];
-    for (const chunk of chunks) {
-      const reply = await callMtop("mtop.alibaba.spo.opportunity.item.report",
-        {itemIds: chunk.join(","), opportunityIds: String(opportunityId), opportunityType: OPTYPE}, 20000);
+    for (let i = 0; i < itemIds.length; i += 50) {
+      const chunk = itemIds.slice(i, i + 50);
+      const reply = await callMtop(reportApi,
+        {itemIds: chunk.join(","), opportunityIds: opportunityId, opportunityType: OPTYPE}, 25000);
       const body = reply.result || {};
-      const dataNode = body.data || {};
-      // 业务层判定：ret=SUCCESS 只代表 HTTP 通了，额度超了之类要看 data.msgCode / data.success
-      const msgCode = String(dataNode.msgCode || "");
-      const msgInfo = String(dataNode.msgInfo || "");
-      const badCode = msgCode && !/^(SUCCESS|0)$/i.test(msgCode);
-      const success = !badCode && dataNode.success !== false
-        && (dataNode.success === true || dataNode.data === true || Boolean(reply.ok));
-      results.push({count: chunk.length, ok: Boolean(reply.ok) && success,
-        ret: Array.isArray(body.ret) ? String(body.ret[0]) : "",
-        msgCode, msgInfo, data: dataNode || null});
-      if (!results[results.length - 1].ok) break;
+      const status = verdict(body);
+      results.push({...status, count: chunk.length, ok: Boolean(reply.ok) && status.ok,
+        ret: String(body.ret?.[0] || ""), error: reply.error || "", data: body.data || null});
+      if (!results.at(-1).ok) break;
     }
-    const okAll = results.length > 0 && results.every((row) => row.ok);
-    const firstBad = results.find((row) => !row.ok) || {};
-    return {ok: okAll, batches: results.length, total: results.reduce((sum, row) => sum + row.count, 0),
-      results, result: results[results.length - 1]?.data || null,
-      msgCode: firstBad.msgCode || "", msgInfo: firstBad.msgInfo || "",
-      ret: results[results.length - 1]?.ret || ""};
+    const last = results.at(-1);
+    return {...last, verified: true, results, batches: results.length, result: last.data,
+      total: results.reduce((sum, row) => sum + row.count, 0)};
   };
 
-  // 4b) 从卡片 DOM 的 React 数据里取商机 ID（列表接口拿不到时的第二条路）
-  const opportunityIdsFromDom = (titles) => {
-    const buttons = Array.from(document.querySelectorAll("button"))
-      .filter((node) => (node.textContent || "").trim() === "提报" && node.offsetParent !== null);
-    const findId = (node, depth) => {
-      if (!node || depth > 5) return "";
-      if (typeof node === "object") {
-        try {
-          if (node.opportunityId) return String(node.opportunityId);
-          if (node.opportunity_id) return String(node.opportunity_id);
-        } catch { /* 忽略 */ }
-        for (const key of Object.keys(node)) {
-          if (key === "return" || key === "child" || key === "sibling" || key === "stateNode") continue;
-          const found = findId(node[key], depth + 1);
-          if (found) return found;
-        }
-      }
-      return "";
-    };
-    const out = [];
-    for (let index = 0; index < buttons.length; index += 1) {
-      const button = buttons[index];
-      let id = "";
-      for (let node = button; node && node !== document.body && !id; node = node.parentElement) {
-        for (const key of Object.keys(node)) {
-          if (!key.startsWith("__reactProps") && !key.startsWith("__reactFiber")) continue;
-          id = findId(node[key], 0);
-          if (id) break;
-        }
-      }
-      // 卡片标题：向上找到包含权益标签的容器，取第一段文字
-      let title = "";
-      let container = button;
-      for (let step = 0; step < 8 && container.parentElement; step += 1) {
-        container = container.parentElement;
-        const textNow = (container.textContent || "").replace(/\s+/g, " ").trim();
-        if (/首猜扶持|新品专属扶持|关注tab/.test(textNow)) {
-          title = textNow.split(/首猜扶持|新品专属扶持|关注tab/)[0].trim().slice(0, 60);
-          break;
-        }
-      }
-      out.push({index, opportunityId: id, title});
-    }
-    return {buttons: out.length, rows: out,
-      wanted: (titles || []).length};
-  };
+  // 纯解析入口供后台复用，保证序列化到页面的函数不依赖外部闭包。
+  if (payload.mode === "parseList") return extractOpportunities(payload.body);
+  if (payload.mode === "parseItems") return extractDetail(payload.body, payload.opportunityId, payload.targetKey).items;
+  if (payload.mode === "verdict") return verdict(payload.body);
 
   const run = async () => {
     const mode = payload.mode || "discover";
-    if (mode === "ids") {
-      return {ok: true, ...opportunityIdsFromDom(payload.titles || [])};
-    }
-    if (mode === "discover") {
-      const listed = await listOpportunities(Number(payload.pageSize || 20));
-      log.push(`列表接口：${listed.api || "未找到"}（嗅探到 ${listed.sniffCalls} 个 SDK 调用）`);
-      const out = [];
-      const maxCards = Number(payload.maxCards || 12);
-      for (const row of listed.rows.slice(0, maxCards)) {
-        const detail = payload.readProducts ? await itemsOf(row.opportunityId) : {items: [], error: ""};
-        out.push({key: row.name, opportunityId: row.opportunityId, labels: row.labels,
-          items: detail.items || [], error: detail.error || ""});
+    if (mode === "list" || mode === "discover") {
+      const listed = await listOpportunities(Number(payload.pageSize || 20), Number(payload.pages || 3));
+      if (mode === "list" || listed.error) return listed;
+      const rows = [];
+      for (const row of listed.rows.slice(0, Number(payload.maxCards || 12))) {
+        const detail = payload.readProducts ? await itemsOf(row.opportunityId, 50, row.name) : {items: []};
+        rows.push({...row, key: row.name, items: detail.items, error: detail.error || "",
+          panelOpportunityId: detail.opportunityId || ""});
         await sleep(120);
       }
-      return {ok: true, api: listed.api, tried: listed.tried, rows: out, total: listed.rows.length, log};
+      return {...listed, rows, ok: true, total: listed.rows.length, log};
     }
     if (mode === "items") {
-      const detail = await itemsOf(payload.opportunityId, Number(payload.pageSize || 50));
-      return {ok: true, items: detail.items, error: detail.error, via: detail.via || ""};
+      const detail = await itemsOf(payload.opportunityId, Number(payload.pageSize || 50), payload.targetKey);
+      return {...detail, ok: !detail.error};
     }
-    if (mode === "status") {
-      const result = await statusOf(payload.opportunityIds || []);
-      return {ok: true, ...result};
-    }
-    if (mode === "report") {
-      const reply = await reportItems(payload.opportunityId, payload.itemIds || []);
-      return {ok: Boolean(reply.ok), batches: reply.batches || 0, total: reply.total || 0,
-        results: reply.results || [], result: reply.result || null,
-        error: reply.error || "", via: reply.via || "", ret: reply.ret || ""};
-    }
+    if (mode === "status") return {ok: true, ...await statusOf(payload.opportunityIds || [])};
+    if (mode === "report") return reportItems();
     // 通用探索：payload.calls = [{api, data, label}]，逐个调用并把平台原始返回带回来。
     // 这样参数试错在服务端就能完成，不用反复改扩展。
     if (mode === "explore") {
       const results = [];
       for (const entry of (payload.calls || [])) {
+        if (/\.item\.report$/i.test(String(entry.api).trim())) return {error: "请通过商机提报任务校验后提交"};
         const reply = await callMtop(entry.api, entry.data || {}, Number(payload.timeout || 12000));
         const body = reply.result || {};
         const retText = Array.isArray(body.ret) ? String(body.ret[0]) : "";

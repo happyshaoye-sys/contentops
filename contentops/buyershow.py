@@ -158,6 +158,14 @@ def ensure_tables(connection):
                  "persona"):
         if name not in columns:
             connection.execute(f"ALTER TABLE buyershow_posts ADD COLUMN {name} TEXT DEFAULT ''")
+    # 看板轮询只需状态与日期。索引须在补齐旧库列之后创建，避免反复扫描含图片、文案的大行。
+    connection.execute("CREATE INDEX IF NOT EXISTS bs_board ON buyershow_posts"
+                       "(status,publish,soutui_status,archived_at,created_at,updated_at,guanghe_work_id)")
+    connection.execute("CREATE INDEX IF NOT EXISTS bs_recent ON buyershow_posts"
+                       "(updated_at,status,publish,soutui_status,soutui_at,guanghe_work_id)")
+    connection.execute("CREATE INDEX IF NOT EXISTS bs_soutui ON buyershow_posts(soutui_status,soutui_at)")
+    connection.execute("CREATE INDEX IF NOT EXISTS bs_guanghe ON buyershow_posts"
+                       "(guanghe_work_id,guanghe_work_status,publish,status)")
     run_columns = {row["name"] for row in connection.execute("PRAGMA table_info(buyershow_runs)")}
     if "provider" not in run_columns:
         connection.execute("ALTER TABLE buyershow_runs ADD COLUMN provider TEXT DEFAULT 'platform'")
@@ -2960,7 +2968,7 @@ def archive_posts(connection, rows, archive=True):
             "updated": len(done), "skipped": len(skipped)}
 
 
-def _last_soutui_messages(connection):
+def _last_soutui_messages(connection, run_ids):
     """每篇最近一次搜推图文回执的 message（老数据 soutui_detail 是空的，原因只在 rpa_queue 里）。"""
     latest = {}
     for row in connection.execute(
@@ -2969,7 +2977,9 @@ def _last_soutui_messages(connection):
             " json_extract(payload,'$.buyershow.idx') AS idx,"
             " substr(result, 1, 3000) AS head, updated_at"
             " FROM rpa_queue WHERE action='soutui_image' AND status IN ('failed','done')"
-            " AND json_valid(payload) ORDER BY updated_at"):
+            " AND json_valid(payload) AND json_extract(payload,'$.buyershow.run_id')"
+            " IN (SELECT value FROM json_each(?)) ORDER BY updated_at, rowid",
+            (json.dumps(sorted(run_ids)),)):
         # result 落库时截到 60000 字，可能不是完整 JSON：只从开头抠 message
         match = re.search(r'"message":\s*"((?:[^"\\]|\\.)*)"', str(row["head"] or ""))
         try:
@@ -3033,7 +3043,8 @@ def find_posts(connection, kind="soutui_failed", query="", days=0, limit=300):
     pairs = with_copy(raw) if kind == "copy" else [(row, "") for row in raw]
     total = len(pairs)
     pairs = pairs[:max(1, min(int(limit or 300), 1000))]
-    messages = _last_soutui_messages(connection) if pairs else {}
+    failed_runs = {row["run_id"] for row, _ in pairs if row["soutui_status"] in ("failed", "slot_full")}
+    messages = _last_soutui_messages(connection, failed_runs) if failed_runs else {}
     rows = []
     for row, issue in pairs:
         post = dict(row)

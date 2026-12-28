@@ -1,3 +1,5 @@
+import {pageOpportunityApi} from "./page_api.js";
+
 // 在扩展 Service Worker 里直接调用淘宝 mtop 接口：
 // - 自己算 sign（md5(token&t&appKey&data)），token 取 _m_h5_tk cookie
 // - 用扩展的 host 权限直接 fetch，不需要打开或跳转任何标签页
@@ -160,169 +162,32 @@ export async function mtopRequest(api, data, {timeout = 15000, retried = false} 
 
 export {OPPORTUNITY_TYPE};
 
-const LIST_API = "mtop.alibaba.spo.opportunity.list.query";
-const ITEMS_API = "mtop.alibaba.spo.opportunity.related.item.list.query";
-const REPORT_API = "mtop.alibaba.spo.opportunity.item.report";
-const QUOTA_API = "mtop.alibaba.spo.opportunity.seller.report.quota.query";
-
-export function extractOpportunities(result) {
-  const found = [];
-  const walk = (node, depth) => {
-    if (!node || depth > 6 || found.length > 300) return;
-    if (Array.isArray(node)) {
-      for (const entry of node) walk(entry, depth + 1);
-      return;
-    }
-    if (typeof node !== "object") return;
-    const id = node.opportunityId ?? node.oppId;
-    const name = node.opportunityName ?? node.opportunityTitle ?? node.name;
-    if (id && name && String(name).trim().length >= 2 && String(name).length <= 60
-        && (node.opportunityType === undefined || Number(node.opportunityType) === OPPORTUNITY_TYPE)) {
-      const labels = Array.isArray(node.labelList) ? node.labelList.length : 0;
-      // tfPics 是商机图样（平台判「图片风格相同」的参照），顺手把它和商机解读一起带出去
-      const pics = (Array.isArray(node.tfPics) ? node.tfPics : [])
-        .map((url) => String(url || "").replace(/^https:/, "https:")).filter(Boolean).slice(0, 3);
-      found.push({opportunityId: String(id), name: String(name),
-        labels: labels || Number(node.labelCount ?? node.rightNum ?? node.rightsCount ?? 0) || 0,
-        cover: pics[0] || "",
-        pics,
-        desc: String(node.opportunityDesc || "").slice(0, 200)});
-    }
-    for (const key of Object.keys(node)) walk(node[key], depth + 1);
-  };
-  walk(result, 0);
-  const seen = new Set();
-  return found.filter((row) => (seen.has(row.opportunityId) ? false : seen.add(row.opportunityId)));
+// 两种通道共用同一份商机解析、提交前复核和回执判断，后台只替换请求方式。
+export function extractOpportunities(body) {
+  return pageOpportunityApi({mode: "parseList", body});
 }
 
-export function extractItems(result) {
-  const items = [];
-  const walk = (node, depth) => {
-    if (!node || depth > 6) return;
-    if (Array.isArray(node)) {
-      for (const entry of node) walk(entry, depth + 1);
-      return;
-    }
-    if (typeof node !== "object") return;
-    const id = node.itemId ?? node.itemID;
-    const title = node.itemTitle ?? node.title ?? node.name;
-    if (id && /^\d{6,}$/.test(String(id))) {
-      const operations = Array.isArray(node.operations)
-        ? node.operations.map((row) => String((row && (row.url || row.name)) || "")) : [];
-      // 「未通过」的原因各版本字段名不一样，能捞到的都带上（回采后用来调匹配词表）
-      const reasonHit = ["auditReason", "rejectReason", "reportReason", "reason",
-        "feedbackRemark", "statusDesc", "failReason", "auditMsg"]
-        .map((key) => String(node[key] || "").trim()).find((text) => text && text.length >= 2) || "";
-      items.push({
-        itemId: String(id),
-        title: String(title || "").slice(0, 80),
-        reportStatus: node.reportStatus === undefined ? null : Number(node.reportStatus),
-        reportStatusName: String(node.reportStatusName || ""),
-        reason: reasonHit.slice(0, 120),
-        operations,
-        reported: Boolean(node.reported) || operations.some((op) => /CANCEL_REPORT|撤销/.test(op)),
-      });
-    }
-    for (const key of Object.keys(node)) walk(node[key], depth + 1);
-  };
-  walk(result, 0);
-  const seen = new Set();
-  return items.filter((row) => (seen.has(row.itemId) ? false : seen.add(row.itemId)));
+export function extractItems(body, opportunityId, targetKey) {
+  return pageOpportunityApi({mode: "parseItems", body, opportunityId, targetKey});
 }
 
-// 实测（2026-11-26）：moduleType=1 是「商机发现」的商机列表；3 是趋势品模块；2 为空；
-// 14/"14" 会返回 msgCode B0001 module类型错误；字符串类型会直接报参数类型错误。
-const MODULE_TYPES = [1, 3, 2];
-
-/** 后台直连读商机列表：支持翻页，pageSize × pages 条。 */
-export async function listOpportunities({pageSize = 20, pages = 3} = {}) {
-  const tried = [];
-  for (const moduleType of MODULE_TYPES) {
-    const collected = [];
-    const seen = new Set();
-    let firstReplyOk = false;
-    for (let pageNo = 1; pageNo <= Math.max(1, pages); pageNo += 1) {
-      const reply = await mtopRequest(LIST_API,
-        {moduleType, opportunityType: OPPORTUNITY_TYPE, pageNo, pageSize});
-      if (!reply.ok) {
-        tried.push({api: LIST_API, moduleType, pageNo, found: 0,
-          ok: false, error: reply.error || reply.ret || ""});
-        if (pageNo === 1) break;
-        continue;
-      }
-      firstReplyOk = true;
-      const rows = extractOpportunities(reply.result);
-      tried.push({api: LIST_API, moduleType, pageNo, found: rows.length, ok: true, error: ""});
-      let added = 0;
-      for (const row of rows) {
-        if (seen.has(row.opportunityId)) continue;
-        seen.add(row.opportunityId);
-        collected.push(row);
-        added += 1;
-      }
-      // 这一页不足 pageSize 说明已经到底
-      if (rows.length < pageSize || !added) break;
-      await new Promise((resolve) => setTimeout(resolve, 120));
-    }
-    if (firstReplyOk && collected.length) {
-      return {rows: collected, moduleType, tried};
-    }
-    if (!firstReplyOk && tried.some((row) => row.moduleType === moduleType
-        && !/BIZPARAM|PARAM_MISSED|moduleType/i.test(String(row.error || "")))) {
-      break;
-    }
-  }
-  return {rows: [], moduleType: null, tried};
-}
-
-export async function itemsOf(opportunityId, pageSize = 50) {
-  const reply = await mtopRequest(ITEMS_API,
-    {opportunityType: OPPORTUNITY_TYPE, opportunityId: String(opportunityId), pageNo: 1, pageSize});
-  if (!reply.ok) return {items: [], error: reply.error || reply.ret || "call_failed"};
-  return {items: extractItems(reply.result), error: ""};
-}
-
-/** 判断平台业务层是否真的成功：mtop 的 ret=SUCCESS 只代表 HTTP 层通了，
- *  业务层要看 data.success / data.msgCode（例如 OPPORTUNITY_REPORT_QUOTA_EXCEEDED 就是额度超了）。 */
 export function judgeMtopResult(body) {
-  const data = body && body.data;
-  if (!data || typeof data !== "object") {
-    return {ok: false, msgCode: "", msgInfo: "平台无返回数据"};
-  }
-  const msgCode = String(data.msgCode || "");
-  const msgInfo = String(data.msgInfo || "");
-  const badCode = msgCode && !/^(SUCCESS|0)$/i.test(msgCode);
-  if (data.success === false || badCode) {
-    return {ok: false, msgCode, msgInfo: msgInfo || msgCode || "平台返回失败"};
-  }
-  if (data.success === true || data.data === true) return {ok: true, msgCode, msgInfo};
-  return {ok: Boolean(data.data), msgCode, msgInfo};
+  return pageOpportunityApi({mode: "verdict", body});
 }
 
-/** 提报：平台单次最多 50 个 itemIds，超出自动拆批；额度超了要如实报失败。 */
-export async function reportItems(opportunityId, itemIds) {
-  const CHUNK = 50;
-  const results = [];
-  for (let index = 0; index < itemIds.length; index += CHUNK) {
-    const chunk = itemIds.slice(index, index + CHUNK);
-    const reply = await mtopRequest(REPORT_API,
-      {itemIds: chunk.join(","), opportunityIds: String(opportunityId),
-        opportunityType: OPPORTUNITY_TYPE}, {timeout: 25000});
-    const body = reply.result || {};
-    const verdict = judgeMtopResult(body);
-    results.push({count: chunk.length, ok: Boolean(reply.ok) && verdict.ok,
-      ret: Array.isArray(body.ret) ? String(body.ret[0]) : "",
-      msgCode: verdict.msgCode, msgInfo: verdict.msgInfo,
-      error: reply.error || "", data: body.data || null});
-    if (!results[results.length - 1].ok) break;
-  }
-  const okAll = results.length > 0 && results.every((row) => row.ok);
-  const firstBad = results.find((row) => !row.ok) || {};
-  return {ok: okAll, batches: results.length, total: results.reduce((sum, row) => sum + row.count, 0),
-    results, ret: results[results.length - 1]?.ret || "",
-    msgCode: firstBad.msgCode || "", msgInfo: firstBad.msgInfo || "",
-    error: firstBad.error || ""};
+export function listOpportunities({pageSize = 20, pages = 3} = {}) {
+  return pageOpportunityApi({mode: "list", pageSize, pages}, mtopRequest);
 }
+
+export function itemsOf(opportunityId, pageSize = 50, targetKey = "") {
+  return pageOpportunityApi({mode: "items", opportunityId, pageSize, targetKey}, mtopRequest);
+}
+
+export function reportItems(opportunityId, itemIds, targetKey, productTitles) {
+  return pageOpportunityApi({mode: "report", opportunityId, itemIds, targetKey, productTitles}, mtopRequest);
+}
+
+const QUOTA_API = "mtop.alibaba.spo.opportunity.seller.report.quota.query";
 
 export async function quotaOf() {
   const reply = await mtopRequest(QUOTA_API, {opportunityType: OPPORTUNITY_TYPE});

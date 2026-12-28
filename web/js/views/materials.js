@@ -34,7 +34,9 @@ const view = {
 const localWired = new WeakSet();
 
 export async function render(root, ctx) {
-  view.data = await ws.materials();
+  const data = await ws.materials();
+  if (!root.isConnected) return;
+  view.data = data;
   paint(root, ctx);
 }
 

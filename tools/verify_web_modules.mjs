@@ -19,6 +19,8 @@ function makeNode(id = "") {
     dataset: {}, style: {}, children: [],
     classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
     addEventListener() {}, removeEventListener() {}, appendChild() {}, remove() {},
+    // 2026-12-28：app.js 改成每次渲染 clone 一个新 #view（避免旧请求盖掉新页面）
+    cloneNode() { return makeNode(id); }, replaceWith() {}, isConnected: true,
     querySelector: () => makeNode("q"), querySelectorAll: () => [],
     closest: () => null, focus() {}, scrollIntoView() {}, insertAdjacentHTML() {},
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 20 }),

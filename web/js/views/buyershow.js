@@ -48,12 +48,20 @@ const statusChip = (status) => chip(status === "done" ? "pass"
     : status === "discarded" ? "plain" : "plain", STATUS_LABEL[status] || status);
 
 export async function render(root, ctx) {
-  const providerInfo = await ws.buyershowProvider().catch(() => ({ provider: "platform" }));
+  const runId = view.runId;
+  const [providerInfo, genInfo, list, detail, found] = await Promise.all([
+    ws.buyershowProvider().catch(() => ({ provider: "platform" })),
+    ws.buyershowGen().catch(() => ({})),
+    runId ? null : ws.buyershowList(),
+    runId ? ws.buyershowState(runId) : null,
+    runId ? null : ws.buyershowFind(view.find)
+      .catch((error) => ({ kinds: [], rows: [], total: 0, error: error.message || "查询失败" })),
+  ]);
+  if (!root.isConnected) return;
   const provider = providerInfo.provider || "platform";
   // 平台通道的单价与余额（即梦通道不扣中台点数）
   const unitPoints = provider === "platform" ? (Number(providerInfo.unit_points) || 4) : 4;
   const balance = Number(providerInfo.balance) || 0;
-  const genInfo = await ws.buyershowGen().catch(() => ({}));
   const gen = {
     model: genInfo.model || "seedream_4.7",
     ratio: genInfo.ratio || "3:4",
@@ -66,12 +74,7 @@ export async function render(root, ctx) {
     ? genInfo.ratios : ["3:4", "1:1", "4:3", "9:16"];
   const genResolutions = Array.isArray(genInfo.resolutions) && genInfo.resolutions.length
     ? genInfo.resolutions : ["1K", "2K", "4K"];
-  const list = view.runId ? null : await ws.buyershowList();
   const runs = list ? (Array.isArray(list.runs) ? list.runs : []) : [];
-  const detail = view.runId ? await ws.buyershowState(view.runId) : null;
-  // 跨批次找篇：只在批次列表页查（进了单个批次就不查）
-  const found = view.runId ? null : await ws.buyershowFind(view.find)
-    .catch((error) => ({ kinds: [], rows: [], total: 0, error: error.message || "查询失败" }));
 
   root.innerHTML = `
     ${notice(`生图流程：场景规划 → 每个商品出 N 套（每套 4 张图）+ 文案 → 落「待审核」，人工确认后才发。

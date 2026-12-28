@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import stat
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
@@ -53,6 +54,7 @@ def ensure_tables(connection):
             PRIMARY KEY (video_id, target)
         );
         CREATE INDEX IF NOT EXISTS idx_video_assets_product ON video_assets (product_id);
+        CREATE INDEX IF NOT EXISTS idx_video_assets_path ON video_assets (path);
     """)
     columns = {row["name"] for row in connection.execute("PRAGMA table_info(video_assets)")}
     for name, definition in (("poster", "TEXT DEFAULT ''"),
@@ -249,13 +251,18 @@ def list_videos(connection, limit=200):
         path = str(item.get("path") or "")
         local = path.split(":", 1)[1] if path.startswith("local:") else path
         candidate = Path(local)
-        full = (candidate if candidate.is_absolute() else (root / local)).resolve() if local else None
-        item["exists"] = bool(full and full.is_file())
-        item["size_kb"] = int(full.stat().st_size / 1024) if item["exists"] else 0
+        # 列表只显示路径与大小。避免在共享盘上为每条记录重复解析路径和查询属性。
+        full = (candidate if candidate.is_absolute() else (root / local).resolve()) if local else None
+        try:
+            info = full.stat() if full else None
+        except OSError:
+            info = None
+        item["exists"] = bool(info and stat.S_ISREG(info.st_mode))
+        item["size_kb"] = int(info.st_size / 1024) if item["exists"] else 0
         item["name"] = full.name if full else ""
         if path.startswith("local:"):
             item["url"] = f"/api/buyershow/image?key={path}"
-        elif full and full.is_file():
+        elif item["exists"]:
             # 本地导入的视频：直接走本地文件代理（支持 Range）
             item["url"] = f"/api/materials/local/file?path={urllib.parse.quote(str(full), safe='')}"
         else:
@@ -289,8 +296,10 @@ def sync_from_posts(connection):
     ensure_tables(connection)
     added = 0
     rows = connection.execute(
-        "SELECT run_id, product_id, idx, video_key, video_archive_dir, video_prompt, video_status"
-        " FROM buyershow_posts WHERE video_key<>''").fetchall()
+        "SELECT p.run_id, p.product_id, p.idx, p.video_key, p.video_archive_dir, p.video_prompt"
+        " FROM buyershow_posts p LEFT JOIN video_assets v ON v.path=p.video_key"
+        " WHERE p.video_key<>'' AND (v.video_id IS NULL OR"
+        " (COALESCE(v.product_id,'')='' AND p.product_id<>''))").fetchall()
     for row in rows:
         before = connection.total_changes
         register(connection, path=row["video_key"], run_id=row["run_id"],

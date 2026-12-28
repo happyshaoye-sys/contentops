@@ -3508,12 +3508,15 @@ def submissions_analyze():
     keys = payload.get("keys")
     with db.connect() as connection:
         rows = submissions.candidates(connection, shop, module, status="candidate", limit=60)
+        rows = [row for row in rows if row.get("opportunity_id") and row.get("batch_id")]
         if keys:
             wanted = set(keys)
             rows = [row for row in rows if row["target_key"] in wanted]
         if not rows:
             return jsonify(error="还没有候选，先点「读取清单」。"), 409
-        probe_id = engine.enqueue_analyze(connection, shop, module, [row["target_key"] for row in rows])
+        rows = rows[:40]
+        targets = [{"key": row["target_key"], "opportunity_id": row["opportunity_id"]} for row in rows]
+        probe_id = engine.enqueue_analyze(connection, shop, module, targets, batch_id=rows[0]["batch_id"])
         settings = db.all_settings(connection)
     engine.wake()
     return jsonify(ok=True, probe_id=probe_id, targets=len(rows),
@@ -3534,6 +3537,14 @@ def submissions_submit():
     keys = payload.get("keys")
     if keys is not None and (not isinstance(keys, list) or len(keys) > 100):
         return jsonify(error="一次最多提报 100 条。"), 400
+    ids = payload.get("submission_ids")
+    batch_id = payload.get("batch_id")
+    if module == "opportunity" and (
+            not isinstance(ids, list) or not 1 <= len(ids) <= 100
+            or any(not isinstance(s, str) or not s.strip() for s in ids)
+            or len(set(ids)) != len(ids) or not isinstance(batch_id, str) or not batch_id.strip()
+            or keys is not None or payload.get("product_ids")):
+        return jsonify(error="商机提报需要本批次的选中记录，请刷新页面并重新读取清单。"), 400
     product_ids = payload.get("product_ids")
     if isinstance(product_ids, str):
         product_ids = [value for value in re.split(r"[\s,，]+", product_ids) if item_id(value)]
@@ -3549,7 +3560,7 @@ def submissions_submit():
             counts = None
         queued, skipped, message = submissions.queue_submissions(
             connection, shop, module, keys=keys, product_ids=product_ids or [], limit=limit,
-            counts=counts)
+            counts=counts, submission_ids=ids, batch_id=batch_id)
     engine.wake()
     if not queued:
         reason = message or "没有可提报的商机"
@@ -4437,7 +4448,8 @@ def rpa_next():
     exclude = [item for item in (request.args.get("exclude_products") or "").split(",") if item.strip()]
     with db.connect() as connection:
         item = engine.claim_rpa(connection, client, shop, lane=lane, exclude_products=exclude,
-                               exact_images=request.args.get("exact_images") == "1")
+                               exact_images=request.args.get("exact_images") == "1",
+                               trend_binding=request.args.get("trend_binding") == "1")
         if item is None:
             return jsonify(item=None, queued=0)
     base = request.host_url.rstrip("/")

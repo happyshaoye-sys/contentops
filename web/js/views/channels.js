@@ -25,6 +25,7 @@ let handler = null;
 
 export async function render(root, ctx) {
   const data = await ws.channels();
+  if (!root.isConnected) return;
   const view = data.channels || {};
   const focus = ctx.state.shop || "";
   const shops = (view.shops || []).slice();

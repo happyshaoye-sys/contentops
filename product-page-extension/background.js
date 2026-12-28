@@ -894,7 +894,7 @@ async function runItem(item) {
     await runApiDiscover(item, config, payload);
     return;
   }
-  if (item.action === "opportunity_api_submit") {
+  if (item.action === "opportunity_api_submit" || item.action === "opportunity_submit") {
     await runApiSubmit(item, config, payload);
     return;
   }
@@ -906,7 +906,7 @@ async function runItem(item) {
     await runAnalyze(item, config, payload);
     return;
   }
-  if (item.action === "opportunity_submit" || item.action === "newproduct_enroll"
+  if (item.action === "newproduct_enroll"
       || item.action === "newproduct_bulk_enroll") {
     await runSubmission(item, config, payload);
     return;
@@ -14516,7 +14516,6 @@ async function runDiscover(item, config, payload) {
   try {
     const tab = await ensureTab(url);
     await new Promise((resolve) => setTimeout(resolve, 1800));
-    const tabIdsBefore = new Set((await chrome.tabs.query({})).map((entry) => entry.id));
     const isTrend = item.action === "opportunity_discover";
     const type = isTrend ? "discoverTrends" : "discoverNewProducts";
     const args = isTrend
@@ -14529,31 +14528,12 @@ async function runDiscover(item, config, payload) {
       }
       : {};
     const result = await send(tab.id, type, args, 8 * 60 * 1000);
-    // 点「提报」可能弹出新标签页：先记下来，读完后统一关掉，别把浏览器塞满
-    const tabsAfterDiscover = await chrome.tabs.query({});
-    const strayTabs = tabsAfterDiscover.filter((entry) => tabIdsBefore.has(entry.id) === false && entry.id !== tab.id);
-    for (const stray of strayTabs) {
-      try { await chrome.tabs.remove(stray.id); } catch { /* 已关闭 */ }
-    }
-    // 页面里读不到面板时，可能是「提报」开了新标签页：用后台读那个标签页里的商品明细
-    if (isTrend && args.readProducts) {
-      const facts = result.facts || {};
-      const items = facts.items || [];
-      const missing = items.filter((row) => !(row.panel_items || []).length && !row.panel_count);
-      if (missing.length) {
-        const rescued = await readPanelsViaNewTabs(tab.id, missing.slice(0, 6));
-        if (rescued.length) {
-          facts.new_tab_mode = true;
-          facts.items = items.map((row) => {
-            const hit = rescued.find((entry) => entry.key === row.key);
-            if (!hit) return row;
-            return {...row, panel_items: hit.rows, panel_count: hit.selected,
-              panel_quota: hit.quota || "", panel_issue: hit.rows.length || hit.selected ? "" : "提报页里没有读到商品",
-              panel_url: hit.url};
-          });
-          result.facts = facts;
-          const totalRows = rescued.reduce((sum, entry) => sum + (entry.rows.length || Number(entry.selected || 0)), 0);
-          result.message = `${result.message || ""}｜新标签页模式：读到了 ${rescued.filter((e) => e.rows.length || e.selected).length} 个商机的商品明细，共 ${totalRows} 条`;
+    if (isTrend && result.state !== "failed") {
+      const rows = result.facts?.items || [];
+      if (!rows.length) throw new Error("未能从卡片确认商机 ID，请使用接口读取清单");
+      if (args.readProducts) {
+        for (const row of rows.slice(0, args.maxCards)) {
+          Object.assign(row, await readOpportunityPanel(row, tab.id));
         }
       }
     }
@@ -14571,72 +14551,28 @@ async function runDiscover(item, config, payload) {
   }
 }
 
-/** 点某个商机的「提报」，如果它开的是新标签页，就在那个标签页里读商品明细，读完关掉。 */
-async function readPanelsViaNewTabs(listTabId, targets) {
-  const rescued = [];
-  for (const target of targets) {
-    try {
-      const before = new Set((await chrome.tabs.query({})).map((tab) => tab.id));
-      await send(listTabId, "clickTrendSubmit", {targetKey: target.key});
-      await sleep(2600);
-      const tabs = await chrome.tabs.query({});
-      const created = tabs.filter((tab) => !before.has(tab.id));
-      if (!created.length) {
-        rescued.push({key: target.key, rows: [], selected: "", quota: "", url: ""});
-        continue;
-      }
-      const targetTab = created[0];
-      await sleep(2200);
-      const [injected] = await chrome.scripting.executeScript({
-        target: {tabId: targetTab.id, allFrames: false},
-        args: [8],
-        func: (waitMs) => {
-          const textOf = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ");
-          const body = textOf(document.body);
-          const boxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
-          const rows = [];
-          const seen = new Set();
-          for (const box of boxes) {
-            let row = box;
-            let best = null;
-            for (let step = 0; step < 7 && row.parentElement; step += 1) {
-              row = row.parentElement;
-              const rowText = textOf(row);
-              if (/\d{4}-\d{2}-\d{2}|未提报|已提报|已报名|报名中/.test(rowText) || row.tagName === "TR") {
-                best = row;
-                break;
-              }
-              if (rowText.length > 400) break;
-            }
-            const container = best || box.parentElement;
-            if (!container || seen.has(container)) continue;
-            seen.add(container);
-            const rowText = textOf(container).trim();
-            if (rowText.length < 4) continue;
-            rows.push({title: rowText.split(/\d{4}-\d{2}-\d{2}/)[0].trim().slice(0, 80),
-              checked: Boolean(box.checked), disabled: /已提报|已报名/.test(rowText)});
-          }
-          return {
-            url: location.href,
-            rows,
-            selected: (body.match(/您已选择\s*(\d+)\s*条/) || [])[1] || "",
-            quota: (body.match(/今日剩余提报额度\s*[:：]?\s*(\d+)\s*件/) || [])[1] || "",
-            hasBatch: /批量提报/.test(body),
-            waitMs,
-          };
-        },
-      });
-      const data = injected?.result || {rows: [], selected: "", url: ""};
-      rescued.push({key: target.key, rows: data.rows || [], selected: data.selected || "",
-        quota: data.quota || "", url: data.url || "", hasBatch: data.hasBatch});
-      await chrome.tabs.remove(targetTab.id);
-      await sleep(600);
-    } catch (error) {
-      rescued.push({key: target.key, rows: [], selected: "", quota: "", url: "",
-        error: String(error && error.message || error).slice(0, 150)});
-    }
+function opportunityPanel(detail) {
+  const rows = (detail.items || []).map((entry) => ({
+    id: entry.itemId, title: entry.title, opportunity_id: entry.opportunityId,
+    disabled: false, reported: Boolean(entry.reported), status: entry.reportStatusName || "",
+  }));
+  const pending = rows.filter((row) => !row.reported).length;
+  return {
+    panel_opportunity_id: detail.panelOpportunityId || detail.opportunityId || "",
+    panel_items: rows, panel_total: rows.length, panel_count: pending,
+    panel_issue: detail.error || (pending ? "" : rows.length ? "该商机的商品都已提报或不可提报" : "没有可核对的商品"),
+  };
+}
+
+// 页面筛选和台账补读均按商机 ID 请求，禁止从默认勾选、其他标签页或近似标题推断商品。
+async function readOpportunityPanel(row, tabId) {
+  if (!row.key || !row.opportunity_id) return opportunityPanel({error: "缺少趋势名或商机 ID"});
+  let detail = await itemsOf(row.opportunity_id, 50, row.key);
+  if (detail.unavailable) {
+    const id = tabId || (await ensureTab(PAGE_URLS.opportunity)).id;
+    detail = await runPageApi(id, {mode: "items", opportunityId: row.opportunity_id, targetKey: row.key});
   }
-  return rescued;
+  return opportunityPanel(detail);
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -14701,6 +14637,7 @@ async function runApiStatus(item, config, payload) {
     try {
       for (const opportunityId of ids) {
         const detail = await itemsOf(opportunityId);
+        if (detail.error) throw new Error(detail.error);
         const counts = {};
         const reasons = [];
         for (const item of detail.items || []) {
@@ -14760,8 +14697,9 @@ async function runApiDiscover(item, config, payload) {
       bgTried = listed.tried || [];
       if (listed.rows.length) {
         for (const row of listed.rows.slice(0, maxCards)) {
-          const detail = readProducts ? await itemsOf(row.opportunityId) : {items: [], error: ""};
+          const detail = readProducts ? await itemsOf(row.opportunityId, 50, row.name) : {items: [], error: ""};
           bgRows.push({key: row.name, opportunityId: row.opportunityId, labels: row.labels,
+            panelOpportunityId: detail.opportunityId || "", page: row.page,
             cover: row.cover || "", pics: row.pics || [], desc: row.desc || "",
             items: detail.items || [], error: detail.error || ""});
         }
@@ -14780,7 +14718,7 @@ async function runApiDiscover(item, config, payload) {
       const url = payload.url || PAGE_URLS.opportunity;
       const tab = await ensureTab(url);
       await new Promise((resolve) => setTimeout(resolve, 2200));
-      outcome = await runPageApi(tab.id, {mode: "discover", readProducts, maxCards});
+      outcome = await runPageApi(tab.id, {mode: "discover", readProducts, maxCards, pages});
       source = "page";
       if (outcome.error) {
         await report(config, item.rpa_id, {
@@ -14791,48 +14729,21 @@ async function runApiDiscover(item, config, payload) {
         return;
       }
       rows = outcome.rows || [];
-      if (!rows.length) {
-        const ids = await runPageApi(tab.id, {mode: "ids"});
-        const withIds = (ids.rows || []).filter((row) => row.opportunityId);
-        if (withIds.length) {
-          source = "dom_ids";
-          rows = [];
-          for (const entry of withIds.slice(0, maxCards)) {
-            let items = [];
-            let errorText = "";
-            if (readProducts) {
-              const detail = await runPageApi(tab.id, {mode: "items", opportunityId: entry.opportunityId});
-              items = detail.items || [];
-              errorText = detail.error || "";
-            }
-            rows.push({key: entry.title || `商机 ${entry.opportunityId}`, opportunityId: entry.opportunityId,
-              labels: 0, items, error: errorText});
-          }
-        }
-      }
     }
+    if (!rows.length) throw new Error("未读取到有明确 ID 和趋势名称的商机，请重新读取清单");
     const items = rows.map((row, index) => ({
       key: row.key,
       label: row.key,
       labels: row.labels || 0,
       index,
-      page: 1,
+      page: row.page || 1,
       opportunity_id: row.opportunityId,
       // 商机图样（平台判「图片风格相同」的参照）+ 商机解读，落进台账 detail 里给图像匹配/人工用
       cover: row.cover || "",
       pics: row.pics || [],
       desc: row.desc || "",
-      panel_items: (row.items || []).map((entry) => ({
-        id: entry.itemId,
-        title: entry.title,
-        disabled: false,
-        reported: Boolean(entry.reported),
-        status: entry.reportStatusName || "",
-      })),
-      panel_count: (row.items || []).filter((entry) => !entry.reported).length,
-      panel_total: (row.items || []).length,
-      panel_issue: (row.items || []).some((entry) => !entry.reported) ? ""
-        : (row.error || "该商机的商品都已提报"),
+      ...opportunityPanel({items: row.items, opportunityId: row.panelOpportunityId,
+        error: readProducts ? row.error : "未请求商品明细"}),
     }));
     const total = items.reduce((sum, row) => sum + (row.panel_count || 0), 0);
     await report(config, item.rpa_id, {
@@ -14865,37 +14776,40 @@ async function runApiSubmit(item, config, payload) {
     let outcome = null;
     let source = "bg";
     try {
-      outcome = await reportItems(payload.opportunity_id, itemIds);
+      outcome = await reportItems(payload.opportunity_id, itemIds, payload.target_key, payload.product_titles);
     } catch (error) {
       outcome = {ok: false, error: String(error && error.message || error).slice(0, 120)};
     }
-    if (!outcome || !outcome.ok) {
-      // 回退：页面内执行（会用到商机发现页）
+    if (outcome?.unavailable) {
+      // 只允许在写入前因读取不可用而切换通道，拒绝错配、平台拒绝、超时或部分成功后重复提交。
       const url = payload.url || PAGE_URLS.opportunity;
       const tab = await ensureTab(url);
       await new Promise((resolve) => setTimeout(resolve, 1500));
       source = "page";
       outcome = await runPageApi(tab.id, {mode: "report",
-        opportunityId: payload.opportunity_id, itemIds});
+        opportunityId: payload.opportunity_id, itemIds, targetKey: payload.target_key, productTitles: payload.product_titles});
     }
-    const success = Boolean(outcome.ok);
+    const success = outcome.ok === true && outcome.verified === true && outcome.total === itemIds.length;
     let quota = {limit: 0, used: 0, remaining: 0};
-    try { quota = await quotaOf(); } catch { /* 额度查不到不影响回执 */ }
-    const reason = outcome.msgInfo || outcome.msgCode || outcome.error || "";
+    if (outcome.verified) {
+      try { quota = await quotaOf(); } catch { /* 额度查不到不影响回执 */ }
+    }
+    const reason = outcome.msgInfo || outcome.msgCode || outcome.error || "未收到经核验的完整回执";
     const message = success
       ? `接口提报成功：${outcome.total || itemIds.length} 个商品 → 商机 ${payload.target_key || payload.opportunity_id}`
         + (Number(outcome.batches) > 1 ? `（平台单次上限 50 件，已自动拆成 ${outcome.batches} 批）` : "")
         + `（${source === "bg" ? "后台直连" : "页面注入"}）`
         + (quota.limit ? `；平台额度剩余 ${quota.remaining}/${quota.limit} 件` : "")
       : `接口提报失败：${reason}`
-        + `（本次 ${itemIds.length} 件未提交成功`
+        + `（本次计划 ${itemIds.length} 件，未确认全部成功`
         + (quota.limit ? `；平台额度剩余 ${quota.remaining}/${quota.limit} 件` : "") + `）`;
     await report(config, item.rpa_id, {
-      state: success ? "submitted" : "failed",
-      error_type: success ? "" : (outcome.msgCode === "OPPORTUNITY_REPORT_QUOTA_EXCEEDED"
+      state: success ? "submitted" : outcome.verified ? "failed" : "needs_review",
+      error_type: success ? "" : !outcome.verified ? "trend_binding_failed" : (outcome.msgCode === "OPPORTUNITY_REPORT_QUOTA_EXCEEDED"
         ? "quota_exceeded" : "api_report_failed"),
       message,
       facts: {response: outcome.results || outcome.result || null, itemIds,
+        targetKey: payload.target_key, verified: outcome.verified === true,
         opportunityId: payload.opportunity_id, source, msgCode: outcome.msgCode || "", quota},
     });
   } catch (error) {
@@ -14923,131 +14837,20 @@ async function trustedClick(tabId, x, y) {
   }
 }
 
-/** 真实路径兜底：点「提报」→ 新标签页里选商品 → 点「批量提报」→ 读结果 → 关标签页。 */
-async function submitTrendViaNewTab(listTabId, payload, autoSubmit) {
-  let targetTab = null;
-  try {
-    const before = new Set((await chrome.tabs.query({})).map((tab) => tab.id));
-    const clicked = await send(listTabId, "clickTrendSubmit", {targetKey: payload.target_key});
-    if (!clicked || clicked.state === "failed") return null;
-    await sleep(2600);
-    const created = (await chrome.tabs.query({})).filter((tab) => !before.has(tab.id));
-    if (!created.length) return null;
-    targetTab = created[0];
-    await sleep(2400);
-    const [injected] = await chrome.scripting.executeScript({
-      target: {tabId: targetTab.id},
-      args: [payload.product_titles || [], Number(payload.limit || 5), Boolean(autoSubmit)],
-      func: (titles, limit, doSubmit) => {
-        const textOf = (node) => (node && node.innerText ? node.innerText : "").replace(/\s+/g, " ");
-        const boxed = Array.from(document.querySelectorAll('input[type="checkbox"]'));
-        const rows = [];
-        const seen = new Set();
-        for (const box of boxed) {
-          let node = box;
-          let best = null;
-          for (let step = 0; step < 7 && node.parentElement; step += 1) {
-            node = node.parentElement;
-            const rowText = textOf(node);
-            if (/\d{4}-\d{2}-\d{2}|未提报|已提报|已报名|报名中/.test(rowText) || node.tagName === "TR") {
-              best = node;
-              break;
-            }
-            if (rowText.length > 400) break;
-          }
-          const container = best || box.parentElement;
-          if (!container || seen.has(container)) continue;
-          seen.add(container);
-          const rowText = textOf(container).trim();
-          if (rowText.length < 4) continue;
-          rows.push({box, container, text: rowText,
-            title: rowText.split(/\d{4}-\d{2}-\d{2}/)[0].trim().slice(0, 80),
-            disabled: Boolean(box.disabled) || /已提报|已报名/.test(rowText)});
-        }
-        const usable = rows.filter((row) => !row.disabled);
-        const body = textOf(document.body);
-        const selectedBefore = (body.match(/您已选择\s*(\d+)\s*条/) || [])[1] || "";
-        if (!doSubmit) return {state: "needs_review", message: `提报页已打开（已选 ${selectedBefore || "若干"} 条），等待人工确认`, rows: rows.length};
-        if (!usable.length) return {state: "needs_review", message: "提报页里没有可勾选的商品行", rows: rows.length};
-        // 按台账里的商品标题认，认不到就取前 limit 行
-        const picked = [];
-        for (const title of titles) {
-          const key = String(title || "").trim();
-          if (!key) continue;
-          const hit = usable.find((row) => !picked.includes(row) && row.title && (row.title.includes(key) || key.includes(row.title)));
-          if (hit) picked.push(hit);
-          if (picked.length >= limit) break;
-        }
-        for (const row of usable) {
-          if (picked.length >= limit) break;
-          if (!picked.includes(row)) picked.push(row);
-        }
-        // 面板/提报页默认可能已全选，多余的取消
-        let unchecked = 0;
-        for (const row of rows) {
-          if (picked.includes(row) || !row.box.checked) continue;
-          row.box.click();
-          unchecked += 1;
-        }
-        let checked = 0;
-        for (const row of picked) {
-          if (!row.box.checked) row.box.click();
-          if (row.box.checked) checked += 1;
-        }
-        const batch = Array.from(document.querySelectorAll("button, [role='button'], .next-btn, span"))
-          .find((node) => (node.textContent || "").trim() === "批量提报" && node.getBoundingClientRect().width > 1);
-        if (!batch) return {state: "needs_review", message: `已勾选 ${checked} 行，但没找到「批量提报」按钮`, rows: rows.length};
-        batch.click();
-        return {state: "submitted", clicked: true, checked, unchecked, rows: rows.length,
-          message: `已点「批量提报」：勾选 ${checked} 行${unchecked ? `，取消多选 ${unchecked} 行` : ""}（提报页共 ${rows.length} 行，默认已选 ${selectedBefore || "未知"} 条）`};
-      },
-    });
-    const data = injected?.result || {};
-    if (!data.clicked) return data.state ? data : null;
-    // 等页面回执
-    await sleep(3500);
-    const [readback] = await chrome.scripting.executeScript({
-      target: {tabId: targetTab.id},
-      func: () => {
-        const body = (document.body && document.body.innerText ? document.body.innerText : "").replace(/\s+/g, " ");
-        const hit = body.match(/[^。\n]{0,40}(提报成功|提交成功|已提交|操作成功|提报失败|提交失败|超出额度|额度不足)[^。\n]{0,40}/);
-        const left = (body.match(/今日剩余提报额度\s*[:：]?\s*(\d+)\s*件/) || [])[1] || "";
-        return {outcome: hit ? hit[0].trim() : "", left};
-      },
-    });
-    const feedback = readback?.result || {};
-    const failed = feedback.outcome && /失败|超出|不足/.test(feedback.outcome);
-    return {
-      state: failed ? "failed" : feedback.outcome ? "submitted" : "needs_review",
-      error_type: failed ? "readback_failed" : "",
-      message: `${data.message}${feedback.outcome ? `｜页面回执：${feedback.outcome.slice(0, 100)}` : "｜未抓到回执，请在提报页核对"}`
-        + (feedback.left ? `｜额度剩余 ${feedback.left} 件` : ""),
-      receipt: "",
-    };
-  } catch (error) {
-    return {state: "needs_review", error_type: "locate_failed",
-      message: `新标签页提报失败：${String(error && error.message || error).slice(0, 160)}`};
-  } finally {
-    if (targetTab) {
-      try { await chrome.tabs.remove(targetTab.id); } catch { /* 标签页可能已被关掉 */ }
-    }
-  }
-}
-
 async function runAnalyze(item, config, payload) {
-  const url = payload.url || PAGE_URLS.opportunity;
   try {
-    const tab = await ensureTab(url);
-    await new Promise((resolve) => setTimeout(resolve, 1800));
-    const result = await send(tab.id, "readTrendCandidatesBatch", {
-      targets: payload.targets || [],
-      maxPages: Number(payload.max_pages || 3),
-    });
+    const targets = [];
+    for (const row of payload.targets || []) {
+      const panel = await readOpportunityPanel(row);
+      targets.push({key: row.key, opportunity_id: row.opportunity_id,
+        panel_opportunity_id: panel.panel_opportunity_id, items: panel.panel_items, issue: panel.panel_issue});
+    }
+    const count = targets.filter((row) => row.panel_opportunity_id).length;
     await report(config, item.rpa_id, {
-      state: result.state === "failed" ? "failed" : "ok",
-      error_type: result.error_type || "",
-      message: result.message,
-      facts: result.facts,
+      state: count ? "ok" : "failed",
+      error_type: count ? "" : "trend_binding_failed",
+      message: "已核对 " + count + "/" + targets.length + " 个商机，未核对的商品不回填",
+      facts: {targets, batch_id: payload.batch_id},
     });
   } catch (error) {
     await report(config, item.rpa_id, {
@@ -15069,21 +14872,6 @@ async function runSubmission(item, config, payload) {
         maxItems: (payload.item_ids || []).length || 50,
         confirmSubmit: Boolean(config.autoSubmit),
       });
-    } else if (item.action === "opportunity_submit") {
-      // 商机提报是运营在中台里点了「批量提报」并二次确认后派下来的任务，
-      // 所以这里直接提交；「页面自动提交」开关只管发布任务，不该拦住提报。
-      result = await send(tab.id, "submitTrend", {
-        targetKey: payload.target_key,
-        titles: payload.product_titles || [],
-        limit: Number(payload.limit || 5),
-        confirmSubmit: true,
-        maxPages: Number(payload.max_pages || 3),
-      });
-      // 页面里找不到面板时，试「提报开新标签页」这条真实路径
-      if (result.state === "needs_review" && /面板/.test(String(result.message || ""))) {
-        const viaTab = await submitTrendViaNewTab(tab.id, payload, Boolean(config.autoSubmit));
-        if (viaTab) result = viaTab;
-      }
     } else {
       result = await send(tab.id, "enrollNewProduct", {
         itemId: payload.item_id,
@@ -15135,7 +14923,7 @@ async function pollLane(lane, force = false) {
     if (!config.autoRun && !force) return {busy: false, lane, disabled: true};
     const others = otherProducts(lane);
     const payload = await request(config,
-      `/api/rpa/next?shop_id=${encodeURIComponent(config.shopId)}&client=extension&lane=${lane}&exact_images=1`
+      `/api/rpa/next?shop_id=${encodeURIComponent(config.shopId)}&client=extension&lane=${lane}&exact_images=1&trend_binding=1`
       + (others.length ? `&exclude_products=${encodeURIComponent(others.join(","))}` : ""));
     if (!payload.item) return {busy: false, lane, item: null};
     claimed = payload.item;

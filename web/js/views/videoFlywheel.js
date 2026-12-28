@@ -206,8 +206,9 @@ export async function render(root, ctx) {
     return;
   }
   const url = "/api/video-flywheel?shop=" + encodeURIComponent(shop);
-  cached = { status: await api.get(url), plan: null, picked: new Set() };
-  if (ctx.state.route !== "video-flywheel" || ctx.state.shop !== shop) return;
+  const status = await api.get(url);
+  if (!root.isConnected || ctx.state.route !== "video-flywheel" || ctx.state.shop !== shop) return;
+  cached = { status, plan: null, picked: new Set() };
   if (cached.status?.error) {
     root.innerHTML = notice(esc(cached.status.error), "warn");
     return;

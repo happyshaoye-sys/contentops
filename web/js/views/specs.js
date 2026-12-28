@@ -20,6 +20,7 @@ let handler = null;
 
 export async function render(root, ctx) {
   const data = await ws.specs();
+  if (!root.isConnected) return;
   const ratioKeys = (data.ratios || []).map((row) => row.code).filter(Boolean);
   cache = {
     specs: data.specs || [],

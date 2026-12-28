@@ -58,6 +58,7 @@ const imageUrl = (path, thumb = false) =>
 
 export async function render(root, ctx) {
   const data = await ws.imageLabRuns(20).then((payload) => payload).catch(() => ({}));
+  if (!root.isConnected) return;
   view.runs = data.runs || [];
   view.canvas = data.canvas || null;
   // 兜底：一个策略都没勾时默认勾「face」，否则点开跑只会弹「至少勾一个策略」

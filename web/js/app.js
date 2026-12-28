@@ -230,37 +230,25 @@ function openPasswordDialog() {
   });
 }
 
-// 渲染序号：每个页面的 render 都是「先 await 取数据，再往 #view 里写」。
-// 2026-12-15 实测：在「买家秀」和「生图中心」之间快速切换时，生图中心要连取 3~4 个接口、
-// 买家秀只取 1 个，先点的页面数据后到，就把刚切过去的页面整个盖掉了——左栏和标题是「生图中心」，
-// 内容却是买家秀（连点击处理也被换成了买家秀的）。所以每次渲染领一个序号，
-// 过期的渲染写完后发现自己不是最新的，而最新那次已经画完，就把当前页重画一遍纠正回来。
-let renderSeq = 0;
-let paintedSeq = 0;
-
+// 每次渲染使用独立容器。旧请求只能写入已移除的节点，避免覆盖新页面、重复拉取和累积监听器。
+const viewTemplate = document.getElementById("view").cloneNode(false);
 async function renderRoute({ scroll = true } = {}) {
-  const mySeq = ++renderSeq;
   const route = routeOf(state.route);
   document.getElementById("view-title").textContent = route.label;
   document.getElementById("view-subtitle").textContent = route.subtitle;
-  const host = document.getElementById("view");
+  const host = viewTemplate.cloneNode(false);
   host.innerHTML = '<div class="skeleton" style="height:220px"></div>';
-  renderNav();
-  let failure = null;
-  try {
-    await route.view.render(host, { state, reload: () => renderRoute({ scroll: false }), refreshShell: loadShell });
-  } catch (error) {
-    failure = error;
-  }
-  if (mySeq !== renderSeq) {
-    // 过期渲染：最新那次已经画完的话，这次刚把它盖掉了 → 重画当前页；还没画完就等它自己画
-    if (paintedSeq === renderSeq) renderRoute({ scroll: false });
-    return;
-  }
-  paintedSeq = mySeq;
-  if (failure) host.innerHTML = `<div class="notice danger">加载失败：${esc(failure.message)}</div>`;
-  if (scroll) window.scrollTo({ top: 0, behavior: "smooth" });
+  document.getElementById("view").replaceWith(host);
+  if (scroll) window.scrollTo({ top: 0, behavior: "instant" });
   history.replaceState(null, "", `#${route.code}`);
+  renderNav();
+  try {
+    await route.view.render(host, {
+      state, reload: () => host.isConnected && renderRoute({ scroll: false }), refreshShell: loadShell,
+    });
+  } catch (error) {
+    if (host.isConnected) host.innerHTML = `<div class="notice danger">加载失败：${esc(error.message)}</div>`;
+  }
 }
 
 /** 旧链接/code 兼容：publish → tasks；buyershow（原买家秀生产线）→ imagegen */
@@ -301,8 +289,7 @@ function wireShell() {
     renderRoute({ scroll: false });
   });
   document.getElementById("btn-refresh").addEventListener("click", async () => {
-    await loadShell();
-    await renderRoute({ scroll: false });
+    await Promise.all([loadShell(), renderRoute({ scroll: false })]);
     toast("已刷新", "ok");
   });
   document.getElementById("btn-new-task").addEventListener("click", () => openCreateTask());
@@ -328,11 +315,12 @@ function wireShell() {
 }
 
 function startPolling() {
+  let polling = false;
   const tick = async () => {
-    if (document.hidden) return;
+    if (document.hidden || polling) return;
+    polling = true;
     try {
-      state.health = await api.get("/api/health");
-      state.overview = await ws.overview();
+      [state.health, state.overview] = await Promise.all([api.get("/api/health"), ws.overview()]);
       renderEngineHealth();
       renderNav();
       renderShopSwitch();
@@ -346,6 +334,8 @@ function startPolling() {
       // 原来这里只置空，界面一律显示「请确认 python server.py 正在运行」，把真因掩盖了。
       state.healthError = (error && (error.message || String(error))) || "未知错误";
       renderEngineHealth();
+    } finally {
+      polling = false;
     }
   };
   state.timer = setInterval(tick, 7000);
@@ -359,8 +349,7 @@ async function boot() {
   let initial = location.hash.replace("#", "");
   initial = ALIASES[initial] || initial;   // 旧链接兼容（publish / buyershow）
   if (ROUTES.some((route) => route.code === initial)) state.route = initial;
-  await loadShell();
-  await renderRoute({ scroll: false });
+  await Promise.all([loadShell(), renderRoute({ scroll: false })]);
   startPolling();
 }
 

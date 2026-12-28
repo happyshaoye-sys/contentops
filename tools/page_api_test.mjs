@@ -17,6 +17,8 @@ globalThis.document = {
   querySelectorAll: () => [],
 };
 
+const owner = {opportunityId: "167530321", opportunityTitle: "复古运动风", opportunityType: 14};
+let candidates = null;
 function fakeSuccess(api, params) {
   if (api === "mtop.alibaba.spo.opportunity.list.query") {
     return {ret: ["SUCCESS::调用成功"], data: {result: {opportunityList: [
@@ -25,10 +27,15 @@ function fakeSuccess(api, params) {
     ]}}};
   }
   if (api === "mtop.alibaba.spo.opportunity.related.item.list.query") {
+    const start = (params.pageNo - 1) * params.pageSize;
+    if (candidates) return {ret: ["SUCCESS::调用成功"], data: {
+      result: {itemList: candidates.slice(start, start + params.pageSize)}}};
+    const binding = {...owner, opportunityId: params.opportunityId, reportStatusName: "未提报",
+      opportunityTitle: params.opportunityId === owner.opportunityId ? "复古运动风" : "费尔岛风"};
     return {ret: ["SUCCESS::调用成功"], data: {result: {itemList: [
-      {itemId: "1014417112783", itemTitle: "百家好毛色简约长袖T恤女秋冬内搭"},
-      {itemId: "979734579639", itemTitle: "百家好连帽长袖T恤女士秋冬假两件"},
-      {itemId: "989171709858", itemTitle: "百家好轻薄羽绒半身裙冬季新款"},
+      {...binding, itemId: "1014417112783", itemTitle: "百家好毛色简约长袖T恤女秋冬内搭"},
+      {...binding, itemId: "979734579639", itemTitle: "百家好连帽长袖T恤女士秋冬假两件"},
+      {...binding, itemId: "989171709858", itemTitle: "百家好轻薄羽绒半身裙冬季新款"},
     ]}}};
   }
   if (api === "mtop.alibaba.spo.opportunity.item.report") {
@@ -41,14 +48,14 @@ globalThis.fetch = async (url) => {
   fetchLog.push(url);
   const parsed = new URL(url);
   const api = parsed.searchParams.get("api");
-  const body = fakeSuccess(api, parsed.searchParams.get("data"));
+  const body = fakeSuccess(api, JSON.parse(parsed.searchParams.get("data")));
   return {ok: true, json: async () => body || {ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"], data: null},
     text: async () => JSON.stringify(body || {ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"]})};
 };
 
 globalThis.lib = {mtop: {request(params, onSuccess, onError) {
   calls.push({api: params.api, data: params.data, via: "sdk"});
-  const body = fakeSuccess(String(params.api));
+  const body = fakeSuccess(String(params.api), params.data);
   if (body) onSuccess(body);
   else onError({ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"], message: "api not found"});
 }}};
@@ -70,6 +77,7 @@ check((discover.tried || []).length >= 1 && (discover.tried || [])[0].found > 0,
 
 // 2) 提报
 const report = await pageOpportunityApi({mode: "report", opportunityId: "167530321",
+  targetKey: "复古运动风", productTitles: first.items.slice(0, 2).map((row) => row.title),
   itemIds: ["1014417112783", "979734579639"]});
 check(report.ok === true, "提报接口返回成功", JSON.stringify(report.result || {}).slice(0, 80));
 const reportCall = calls.filter((row) => row.api.endsWith("item.report")).pop();
@@ -82,7 +90,9 @@ check(Number(reportCall?.data?.opportunityType) === 14, "提报参数带 opportu
 
 // 2b) 超过 50 件要自动拆批
 const manyIds = Array.from({length: 120}, (_, index) => String(1800000000000 + index));
-const batchReport = await pageOpportunityApi({mode: "report", opportunityId: "167530321", itemIds: manyIds});
+candidates = manyIds.map((itemId) => ({...owner, itemId, itemTitle: "商品" + itemId, operations: [{url: "REPORT"}]}));
+const batchReport = await pageOpportunityApi({mode: "report", opportunityId: "167530321", itemIds: manyIds,
+  targetKey: "复古运动风", productTitles: candidates.map((row) => row.itemTitle)});
 check(batchReport.batches === 3, "120 件自动拆成 3 批", `${batchReport.batches} 批`);
 check(batchReport.total === 120, "拆批后总件数不变", String(batchReport.total));
 const chunkSizes = (batchReport.results || []).map((row) => row.count);
@@ -102,25 +112,15 @@ const expectSign = createHash("md5")
 check(sample.searchParams.get("sign") === expectSign, "sign 与标准 md5 一致", sample.searchParams.get("sign"));
 check(sample.searchParams.get("appKey") === "12574478", "appKey 正确", sample.searchParams.get("appKey"));
 
-// 4) 回退链：前几个候选接口都失败时，还能靠后面的候选找到（SDK 与 fetch 都失败，只看候选顺序）
-const savedFetch = globalThis.fetch;
-globalThis.fetch = async () => ({ok: true, json: async () => ({ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"]})});
-globalThis.lib = {mtop: {request(params, onSuccess, onError) {
-  const api = String(params.api);
-  if (api === "mtop.alibaba.spo.opportunity.search.query") {
-    onSuccess({data: {result: {list: [{opportunityId: "999", opportunityName: "回退命中", opportunityType: 14}]}}});
-    return;
-  }
-  onError({ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"], message: "api not found"});
-}}};
-const fallback = await pageOpportunityApi({mode: "discover", readProducts: false, maxCards: 1});
-check(fallback.api === "mtop.alibaba.spo.opportunity.search.query", "回退到第 4 个候选接口才命中", fallback.api);
-check((fallback.rows || [])[0]?.opportunityId === "999", "回退结果正确", (fallback.rows || [])[0]?.opportunityId || "");
-check((fallback.tried || []).filter((row) => row.found === 0).length >= 3, "记录到 3 次失败尝试",
-  `${(fallback.tried || []).filter((row) => row.found === 0).length} 次`);
+// 4) 商机列表不可用时不再从无关模块或近似接口拼凑。
 globalThis.lib = savedLib;
-globalThis.fetch = savedFetch;
-
+const before = calls.length;
+globalThis.lib = {mtop: {request(params, onSuccess) {
+  calls.push(params);
+  onSuccess({data: {success: false, msgInfo: "列表失败"}});
+}}};
+const fallback = await pageOpportunityApi({mode: "discover", readProducts: true});
+check(fallback.error === "列表失败" && calls.length === before + 1, "列表失败时拒绝跨模块回退");
 console.log();
 console.log(problems.length ? `有 ${problems.length} 项不通过：${problems.join(" / ")}` : "接口逻辑全部通过");
 process.exitCode = problems.length ? 1 : 0;

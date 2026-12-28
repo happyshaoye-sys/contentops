@@ -54,8 +54,10 @@ export const api = {
   },
 };
 
+// 启动和手动刷新时侧栏与看板共用同一次请求，完成后立即失效。
+let overviewPending;
 export const ws = {
-  overview: () => api.get("/api/overview"),
+  overview: () => overviewPending ??= api.get("/api/overview").finally(() => { overviewPending = null; }),
   soutuiOverview: (date = "") => api.get("/api/overview/soutui" +
     (date ? `?date=${encodeURIComponent(date)}` : "")),
   tasks: (query = "") => api.get("/api/tasks" + query),

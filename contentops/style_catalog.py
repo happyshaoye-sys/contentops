@@ -24,6 +24,7 @@ import re
 import sqlite3
 import time
 import zipfile
+from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -129,7 +130,10 @@ def latest_sycm(connection):
     目录结构实测：`…\\生意参谋\\商品\\<YYYY-MM-DD>\\商品-整体-<YYYY-MM-DD>.xlsx`
     （也兼容直接放在 `商品\\` 下面）。
     """
-    folder = _sycm_folder(connection)
+    return _latest_in_folder(_sycm_folder(connection))
+
+
+def _latest_in_folder(folder):
     if not folder.is_dir():
         return None, ""
     newest = None
@@ -383,6 +387,12 @@ def poll_jst(connection, path=None):
         return target.name, ""
 
 
+@lru_cache(maxsize=8)
+def _display_sycm(folder, minute):
+    # 仅供视频飞轮的目录状态提示使用，实际同步仍实时读取。
+    return _latest_in_folder(folder)
+
+
 def status(connection, shop=const.DEFAULT_SHOP):
     ensure_tables(connection)
     totals = connection.execute(
@@ -390,7 +400,7 @@ def status(connection, shop=const.DEFAULT_SHOP):
         " WHERE shop_id=?", (shop,)).fetchone()
     with_titles = connection.execute("SELECT COUNT(*) AS n FROM product_titles").fetchone()["n"]
     path = _jst_path(connection)
-    sycm_path, sycm_day = latest_sycm(connection)
+    sycm_path, sycm_day = _display_sycm(_sycm_folder(connection), int(time.monotonic() // 60))
     return {
         "jst_file": str(path), "jst_ok": path.is_file(),
         "sycm_day": sycm_day, "sycm_ok": bool(sycm_path),

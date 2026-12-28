@@ -35,12 +35,12 @@ export async function render(root, ctx) {
   if (filter.position) query.set("position", filter.position);
   if (state.shop) query.set("shop", state.shop);
   if (filter.q) query.set("q", filter.q);
-  const data = await ws.tasks(`?${query.toString()}`);
-  // 待发布与频控（原「发布中心」）：同一张 tasks 表，合到本页显示
-  let publish = { ready: [], queue: [], quotas: [], rpa_online: false, density: 0 };
-  let todo = [];
-  try { publish = await ws.publishes(); } catch { /* 老后端没有就跳过 */ }
-  try { todo = (await ws.buyershowTodo()).posts || []; } catch { todo = []; }
+  const [data, publish, todo] = await Promise.all([
+    ws.tasks(`?${query.toString()}`),
+    ws.publishes().catch(() => ({ ready: [], queue: [], quotas: [], rpa_online: false, density: 0 })),
+    ws.buyershowTodo().then((result) => result.posts || []).catch(() => []),
+  ]);
+  if (!root.isConnected) return;
   cache = {
     ...data,
     publish,

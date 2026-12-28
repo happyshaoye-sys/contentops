@@ -192,7 +192,7 @@ export async function render(root, ctx) {
 
   const url = "/api/flywheel?shop=" + encodeURIComponent(shop);
   let status = await api.get(url);
-  if (ctx.state.route !== "text-flywheel" || ctx.state.shop !== shop) return;
+  if (!root.isConnected || ctx.state.route !== "text-flywheel" || ctx.state.shop !== shop) return;
   if (!drafts.has(shop)) drafts.set(shop, { day: status.day, files: {} });
   const draft = drafts.get(shop);
   // 业务日只能是今天：素材中心接口不给历史分类，启动排期也只认当天（flywheel.queue_day）

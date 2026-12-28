@@ -47,9 +47,10 @@ let cache = {
 let handler = null;
 
 export async function render(root, ctx) {
-  const data = await ws.settings();
-  let topic = { topic: "", has_topic: false };
-  try { topic = await ws.guangheTopic(); } catch { /* 旧版后端没有这个接口时忽略 */ }
+  const [data, topic] = await Promise.all([
+    ws.settings(), ws.guangheTopic().catch(() => ({ topic: "", has_topic: false })),
+  ]);
+  if (!root.isConnected) return;
   cache = {
     settings: data.settings || {},
     shops: data.shops || [],

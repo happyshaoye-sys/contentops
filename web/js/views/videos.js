@@ -24,6 +24,7 @@ const PRODUCT_ID = /^[0-9]{6,20}$/;
 
 export async function render(root, ctx) {
   const info = await ws.videos().catch(() => ({ videos: [], targets: [] }));
+  if (!root.isConnected) return;
   const videos = Array.isArray(info.videos) ? info.videos : [];
   // 光合视频状态筛选（2026-12-09 需求）：按 row.targets.guanghe.status 过滤
   const guangheOf = (row) => String(((row.targets || {}).guanghe || {}).status || "");

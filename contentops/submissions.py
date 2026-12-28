@@ -45,161 +45,184 @@ def _day_start() -> str:
 
 
 # ------------------------------------------------------------------ 候选池
+def _current_batch(connection, shop_id, module):
+    # 回执、审核和取消都会动 updated_at，只有成功读取清单才能切换批次（含空清单）。
+    if module == "opportunity":
+        batch = db.get_setting(connection, f"opportunity_batch:{shop_id}")
+        if batch is not None:
+            return batch
+    order = "julianday(batch_id) DESC, batch_id DESC" if module == "opportunity" else "updated_at DESC"
+    row = connection.execute(
+        f"SELECT batch_id FROM submissions WHERE shop_id=? AND module=? ORDER BY {order} LIMIT 1",
+        (shop_id, module)).fetchone()
+    return row[0] if row else ""
+
+
 def upsert_candidates(connection, shop_id, module, rows, batch_id=""):
-    """把扩展读到的趋势/可报名清单写成候选，已存在的不重复。
-    batch_id 标记「哪一次读取」，台账默认只显示最新一批（旧的留在库里但不占界面）。"""
-    batch_id = str(batch_id or now())[:40]
+    """接口商机由店铺和商机 ID 标识，名称只用于展示和核验。"""
+    batch_id = str(batch_id or now())
+    if module == "opportunity":
+        current = _current_batch(connection, shop_id, module)
+        # engine 传入 UTC 时间和同秒内递增的队列行号。旧任务晚到时连商品明细也不能覆盖。
+        if re.match(r"^\d{4}-\d\d-\d\dT", current) and batch_id < current:
+            return 0, 0
+        db.set_setting(connection, f"opportunity_batch:{shop_id}", batch_id)
     added, updated = 0, 0
     for index, row in enumerate(rows or []):
-        key = str(row.get("key") or "").strip()[:120]
+        key = str(row.get("key") or "").strip()
         if not key:
             continue
+        opportunity_id = str(row.get("opportunity_id") or "").strip()
         label = str(row.get("label") or key)[:160]
         item_id = str(row.get("item_id") or "")
-        if item_id and not ITEM_ID.fullmatch(item_id):
+        if module == "opportunity":
+            if opportunity_id and not re.fullmatch(r"[0-9]{1,32}", opportunity_id):
+                continue
+            # 兼容旧库的 (shop_id,module,target_key,item_id) 唯一索引，页面行与接口行隔离。
+            label = key
+            key = f"opp:{opportunity_id}" if opportunity_id else f"page:{key}"
             item_id = ""
-        submitted = 1 if row.get("submitted") else 0
+        elif not ITEM_ID.fullmatch(item_id):
+            item_id = ""
+        submitted = bool(row.get("submitted"))
         labels = int(row.get("labels") or 0)
-        # 卡片自带商品 ID 时，直接视为平台已匹配，不需要再开抽屉
-        platform_items = row.get("item_ids") if isinstance(row.get("item_ids"), list) else []
-        platform_items = [str(value) for value in platform_items if ITEM_ID.fullmatch(str(value))][:10]
-        opportunity_id = str(row.get("opportunity_id") or "")[:32]
-        existing = connection.execute(
-            """SELECT submission_id, matched_items FROM submissions
-            WHERE shop_id=? AND module=? AND target_key=? AND item_id=?""",
-            (shop_id, module, key, item_id)).fetchone()
+        # 首次以 ID 读取时沿用同一商机的历史台账，不继承同名商机的状态或商品。
+        if module == "opportunity" and opportunity_id:
+            existing = connection.execute(
+                """SELECT submission_id FROM submissions
+                WHERE shop_id=? AND module=? AND opportunity_id=? AND item_id=''
+                ORDER BY target_key=? DESC, updated_at DESC LIMIT 1""",
+                (shop_id, module, opportunity_id, key)).fetchone()
+        else:
+            existing = connection.execute(
+                """SELECT submission_id FROM submissions
+                WHERE shop_id=? AND module=? AND target_key=? AND item_id=?""",
+                (shop_id, module, key, item_id)).fetchone()
+        # 面板商品单独存 matched_items。不要截断 JSON，也不要用趋势名伪造商品标题。
         detail = json.dumps({k: v for k, v in row.items()
-                             if k not in ("key", "label", "item_id", "labels", "item_ids")},
-                            ensure_ascii=False)[:2000]
+                             if k not in ("key", "label", "item_id", "labels", "item_ids", "panel_items")},
+                            ensure_ascii=False)
         if existing:
             connection.execute(
-                """UPDATE submissions SET labels=?, page_index=?, detail=?, updated_at=?, batch_id=?,
-                opportunity_id=CASE WHEN ?='' THEN opportunity_id ELSE ? END WHERE submission_id=?""",
-                (labels, index, detail, now(), batch_id, opportunity_id, opportunity_id,
-                 existing["submission_id"]))
-            if submitted:
-                connection.execute(
-                    "UPDATE submissions SET status='submitted' WHERE submission_id=?", (existing["submission_id"],))
-            if platform_items:
-                try:
-                    previous = json.loads(existing["matched_items"] or "[]")
-                except (TypeError, ValueError):
-                    previous = []
-                merged = previous or [{"id": value, "title": key[:60]} for value in platform_items]
-                connection.execute(
-                    "UPDATE submissions SET match_count=?, matched_items=? WHERE submission_id=?",
-                    (len(merged), json.dumps(merged, ensure_ascii=False)[:4000], existing["submission_id"]))
+                """UPDATE submissions SET target_key=?, target_label=?, labels=?, page_index=?, detail=?,
+                updated_at=?, batch_id=?, match_count=0, matched_items='[]',
+                status=CASE WHEN ? AND status NOT IN ('queued','submitting') THEN 'submitted' ELSE status END
+                WHERE submission_id=?""",
+                (key, label, labels, index, detail, now(), batch_id, submitted, existing["submission_id"]))
             updated += 1
             continue
-        matched = [{"id": value, "title": key[:60]} for value in platform_items]
         connection.execute(
             """INSERT INTO submissions (submission_id, module, shop_id, target_key, target_label, item_id,
-            status, labels, page_index, match_count, matched_items, detail, opportunity_id, batch_id,
-            created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            status, labels, page_index, detail, opportunity_id, batch_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (uuid4().hex, module, shop_id, key, label, item_id,
-             "submitted" if submitted else "candidate", labels, index, len(matched),
-             _dump_items(matched), detail, opportunity_id, batch_id, now(), now()))
+             "submitted" if submitted else "candidate", labels, index,
+             detail, opportunity_id, batch_id, now(), now()))
         added += 1
     return added, updated
 
 
-def apply_matches(connection, shop_id, module, payload):
-    """把「趋势 → 可提报商品」的匹配结果写回候选（严格/宽松模式由设置决定）。"""
+def _verified_items(items, opportunity_id):
+    """只采信逐条回显商机 ID 的商品。重复 ID 若标题或状态冲突，整件剔除。"""
+    unique = {}
+    blocked = set()
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        product_id = str(item.get("id") or "").strip()
+        if not ITEM_ID.fullmatch(product_id):
+            continue
+        title = str(item.get("title") or "").strip()
+        if (not title or item.get("disabled") or not opportunity_id
+                or str(item.get("opportunity_id") or "") != opportunity_id):
+            blocked.add(product_id)
+            continue
+        value = {"id": product_id, "title": title, "opportunity_id": opportunity_id,
+                 "reported": bool(item.get("reported")), "status": str(item.get("status") or "")[:20]}
+        if product_id in unique and unique[product_id] != value:
+            blocked.add(product_id)
+        unique[product_id] = value
+    return [value for key, value in unique.items() if key not in blocked]
+
+
+def _category_matches(key, pending):
+    from . import opp_gate, opp_match
+
+    # 仅凭词命中会把「西装」等宽泛同义词当成「羽绒服」。复用品类冲突规则，不加分数门槛。
+    gate = opp_gate.keep_items(key, pending)
+    opportunity = opp_match.parse_opportunity(key)
+    kept = [item for item in gate["kept"] if not opp_match.score(opportunity, item["title"])["blocks"]]
+    if gate["verdict"]["mode"] == "style":
+        suggestions = opp_match.suggest_style(key, pending, limit=3)
+        return [], gate["reason"], suggestions
+    return kept, f"标题和品类校验拦下 {len(pending) - len(kept)} 件", []
+
+
+def apply_matches(connection, shop_id, module, payload, *, batch_id=None):
+    """补读与清单走相同校验。按名字返回的旧扩展结果不能覆盖已有接口配对。"""
+    targets = (payload or {}).get("targets") or []
+    return apply_panel_items(connection, shop_id, module, [
+        {**entry, "panel_items": entry.get("items") or [], "panel_issue": entry.get("issue"),
+         "panel_quota": entry.get("quota")} for entry in targets
+    ], batch_id=batch_id)
+
+
+def apply_panel_items(connection, shop_id, module, items, *, batch_id=None):
+    """同批次、同商机、同趋势才可回填，平台已报商品保留在明细中。"""
     from . import rules
 
-    mode = str(db.get_setting(connection, "opportunity_match_mode", "platform") or "platform")
+    if module != "opportunity":
+        return 0, 0, 0
+    current = _current_batch(connection, shop_id, module)
+    if batch_id is not None and current != batch_id:
+        return 0, 0, 0
+    mode = str(db.get_setting(connection, "opportunity_match_mode", "platform"))
     threshold = float(db.get_setting(connection, "opportunity_loose_threshold", 0.7) or 0.7)
-    targets = (payload or {}).get("targets") or []
-    matched_trends, total, missing = 0, 0, 0
-    for entry in targets:
-        key = str(entry.get("key") or "").strip()
-        if not key:
-            continue
-        items = entry.get("items") or []
-        issue = str(entry.get("issue") or "").strip()
-        if mode == "platform":
-            # 提报抽屉本身就是平台筛过的"该商机可提报商品"，直接用，不再按标题二次过滤
-            matched = [{"id": str(item.get("id") or ""), "title": str(item.get("title") or "")[:80]}
-                       for item in items
-                       if item.get("id") and not item.get("disabled")]
-        else:
-            matched = rules.match_trend_items(key, items, "loose" if mode == "loose" else "strict", threshold)
-        message = (issue or (f"平台配对 {len(matched)} 件" if matched else "页面没读到可提报商品"))
-        # 只更新自己这几个字段：detail 里还有 cover/desc（商机图样、商机解读），
-        # 整个覆盖会冲掉它们（2026-12-03 踩过：图像匹配拿不到商机图）
-        connection.execute(
-            """UPDATE submissions SET match_count=?, matched_items=?, updated_at=?,
-            detail=json_set(COALESCE(NULLIF(detail,''),'{}'),
-              '$.message', ?, '$.matched_at', ?, '$.page', ?, '$.via', ?, '$.quota', ?)
-            WHERE shop_id=? AND module=? AND target_key=? AND item_id=''""",
-            (len(matched), _dump_items(matched), now(), message, now(),
-             entry.get("page") or 0, str(entry.get("via") or ""),
-             str(entry.get("quota") or ""), shop_id, module, key))
-        if matched:
-            matched_trends += 1
-            total += len(matched)
-        else:
-            missing += 1
-    return matched_trends, total, missing
-
-
-def _dump_items(items, limit=30000):
-    """把商品明细序列化成**合法 JSON**：太长就丢尾部条目，绝不把 JSON 切坏。
-    （之前直接切片导致 50 个商品时 JSON 变非法，读回来是空列表，提报就丢了商品 ID。）"""
-    trimmed = list(items)
-    while True:
-        text = json.dumps(trimmed, ensure_ascii=False)
-        if len(text) <= limit or len(trimmed) <= 1:
-            return text[:limit]
-        trimmed = trimmed[: max(1, len(trimmed) - max(1, len(trimmed) // 10))]
-
-
-def apply_panel_items(connection, shop_id, module, items):
-    """把「读取清单」时顺带读到的面板商品写成匹配结果（平台的配对只存在于面板里）。
-
-    items: [{key, label, labels, page, panel_items: [{id, title, disabled}], panel_quota, panel_issue}]
-    """
     matched_trends, total, missing = 0, 0, 0
     for entry in items or []:
         key = str(entry.get("key") or "").strip()
-        if not key:
-            continue
+        oid = str(entry.get("opportunity_id") or "").strip()
         rows = entry.get("panel_items")
-        count = int(entry.get("panel_count") or 0)
-        if not isinstance(rows, list):
-            continue  # 没读面板（例如已提报的商机），保持原样
-        matched = [{"id": str(row.get("id") or ""), "title": str(row.get("title") or "")[:80],
-                    "reported": bool(row.get("reported")), "status": str(row.get("status") or "")[:20]}
-                   for row in rows if isinstance(row, dict) and not row.get("disabled")]
-        # 「可提报」只算还没提报的商品，已提报的仍留在明细里（避免重复提报）
-        pending = [item for item in matched if not item.get("reported")]
-        reported_count = len(matched) - len(pending)
-        # 解析不到行明细时，用平台自己给的「您已选择 N 条数据」当数量，保证台账里有「能报多少件」
-        total_count = len(pending) or (count if not matched else 0)
-        note_text = (("可提报 %d 件（已提报 %d 件）" % (len(pending), reported_count)) if matched else
-                     (("面板显示已选 %d 条（未解析到商品标题，提报时按面板默认勾选）" % count) if count
-                      else str(entry.get("panel_issue") or "面板里没有可提报商品")))
-        if not total_count and entry.get("panel_issue"):
-            note_text += "；" + str(entry.get("panel_issue"))[:80]
-        # 只更新自己这几个字段：detail 里还有 cover/desc（商机图样、商机解读）等，
-        # 整个覆盖会把它们冲掉（2026-12-03 踩过：图像匹配拿不到商机图）
+        if not key or not oid or not isinstance(rows, list):
+            continue
+        if str(entry.get("panel_opportunity_id") or "") != oid:
+            missing += 1
+            continue
+        matched = _verified_items(rows, oid)
+        if mode in ("strict", "loose"):
+            allowed = {item["id"] for item in rules.match_trend_items(key, matched, mode, threshold)}
+            matched = [item for item in matched if item["reported"] or item["id"] in allowed]
+        pending = [item for item in matched if not item["reported"]]
+        usable, reason, suggestions = _category_matches(key, pending)
+        count = len(usable)
+        message = (f"可提报 {count} 件，已提报 {len(matched) - len(pending)} 件。{reason}"
+                   if matched else str(entry.get("panel_issue") or "未读到可核对商机 ID 和标题的商品"))
         cursor = connection.execute(
             """UPDATE submissions SET match_count=?, matched_items=?, updated_at=?,
-            detail=json_set(COALESCE(NULLIF(detail,''),'{}'),
-              '$.message', ?, '$.matched_at', ?, '$.page', ?, '$.quota', ?, '$.source', 'panel')
-            WHERE shop_id=? AND module=? AND target_key=? AND item_id=''""",
-            (total_count, _dump_items(matched), now(), note_text, now(),
+            detail=json_set(CASE WHEN json_valid(detail) THEN detail ELSE '{}' END,
+              '$.message', ?, '$.matched_at', ?, '$.page', ?, '$.quota', ?, '$.source', 'panel',
+              '$.style_candidates', json(?))
+            WHERE shop_id=? AND module=? AND target_key=? AND target_label=? AND item_id=''
+              AND opportunity_id=? AND batch_id=?""",
+            (count, json.dumps(matched, ensure_ascii=False), now(), message[:400], now(),
              entry.get("page") or 0, str(entry.get("panel_quota") or ""),
-             shop_id, module, key))
-        if not cursor.rowcount:
-            continue
-        if total_count:
+             json.dumps(suggestions, ensure_ascii=False), shop_id, module, f"opp:{oid}", key, oid, current))
+        if cursor.rowcount and count:
             matched_trends += 1
-            total += total_count
+            total += count
         else:
             missing += 1
     return matched_trends, total, missing
+
+
+def _pending_items(row):
+    """按提交时的台账再次验证归属，拒绝无来源的旧版明细。"""
+    try:
+        items = json.loads(row["matched_items"] or "[]")
+    except (TypeError, ValueError):
+        return []
+    verified = _verified_items(items, row["opportunity_id"])
+    return _category_matches(row["target_key"], [item for item in verified if not item["reported"]])[0]
 
 
 def eligible_for_submit(connection, shop_id, module, *, limit, per_trend, keys=None):
@@ -207,22 +230,16 @@ def eligible_for_submit(connection, shop_id, module, *, limit, per_trend, keys=N
     from . import rules
 
     rows = candidates(connection, shop_id, module, status="candidate", limit=500)
-    if keys:
-        wanted = set(keys)
-        rows = [row for row in rows if row["target_key"] in wanted]
     pool = []
     for row in rows:
-        try:
-            matched = json.loads(row.get("matched_items") or "[]")
-        except (TypeError, ValueError):
-            matched = []
-        if not matched:
+        if keys is not None and row["target_key"] not in keys:
             continue
         pool.append({
-            "key": row["target_key"], "label": row["target_label"], "labels": row["labels"],
-            "index": row["page_index"], "matched": matched, "submission_id": row["submission_id"],
+            "key": row["submission_id"], "label": row["target_label"], "labels": row["labels"],
+            "index": row["page_index"], "matched": _pending_items(row),
         })
-    return rules.pick_precise(pool, limit=limit, per_trend=per_trend)
+    picked = rules.pick_precise(pool, limit=limit, per_trend=per_trend)
+    return [{**item, "submission_id": item["key"], "key": item["label"]} for item in picked]
 
 
 def candidates(connection, shop_id, module, *, status=None, limit=200, latest_batch_only=True):
@@ -232,20 +249,15 @@ def candidates(connection, shop_id, module, *, status=None, limit=200, latest_ba
         where.append("s.status=?")
         params.append(status)
     if latest_batch_only:
-        # 只显示最近一次「读取清单」读到的那批商机（历史批次留在库里，不再占界面）。
-        # 用「最近被写过的那个 batch_id」判定，不依赖 batch_id 的字面排序。
-        where.append("s.batch_id=(SELECT x.batch_id FROM submissions x WHERE x.shop_id=? AND x.module=?"
-                     " ORDER BY x.updated_at DESC LIMIT 1)")
-        params.extend([shop_id, module])
+        where.append("s.batch_id=?")
+        params.append(_current_batch(connection, shop_id, module))
+    by_submission = ("json_valid(q.payload) AND json_extract(q.payload,'$.submission_id') IS NOT NULL "
+                     "AND json_extract(q.payload,'$.submission_id')=s.submission_id")
     statement = f"""SELECT s.*,
-        (SELECT COUNT(*) FROM rpa_queue q
-          WHERE q.status='queued' AND json_extract(q.payload,'$.submission_id')=s.submission_id) AS queue_queued,
-        (SELECT COUNT(*) FROM rpa_queue q
-          WHERE q.status='claimed' AND json_extract(q.payload,'$.submission_id')=s.submission_id) AS queue_claimed,
-        (SELECT q.claimed_at FROM rpa_queue q
-          WHERE json_extract(q.payload,'$.submission_id')=s.submission_id ORDER BY q.updated_at DESC LIMIT 1) AS last_claim,
-        (SELECT q.created_at FROM rpa_queue q
-          WHERE json_extract(q.payload,'$.submission_id')=s.submission_id ORDER BY q.created_at DESC LIMIT 1) AS last_enqueue
+        (SELECT COUNT(*) FROM rpa_queue q WHERE {by_submission} AND q.status='queued') AS queue_queued,
+        (SELECT COUNT(*) FROM rpa_queue q WHERE {by_submission} AND q.status='claimed') AS queue_claimed,
+        (SELECT q.claimed_at FROM rpa_queue q WHERE {by_submission} ORDER BY q.updated_at DESC LIMIT 1) AS last_claim,
+        (SELECT q.created_at FROM rpa_queue q WHERE {by_submission} ORDER BY q.updated_at DESC LIMIT 1) AS last_enqueue
         FROM submissions s WHERE {' AND '.join(where)}
         ORDER BY CASE s.status WHEN 'queued' THEN 0 WHEN 'submitting' THEN 1 WHEN 'needs_review' THEN 2
         WHEN 'failed' THEN 3 WHEN 'candidate' THEN 4 ELSE 5 END,
@@ -258,6 +270,15 @@ def candidates(connection, shop_id, module, *, status=None, limit=200, latest_ba
             detail = json.loads(record.get("detail") or "{}")
         except (TypeError, ValueError):
             detail = {}
+        if module == "opportunity":
+            # 不让数据库内部的唯一键进入匹配词和平台请求。历史未核验明细须重读。
+            if record["target_key"] == f"opp:{record['opportunity_id']}":
+                record["target_key"] = record["target_label"]
+            else:
+                record["target_key"] = record["target_label"] or record["target_key"]
+                record["match_count"] = 0
+                record["matched_items"] = "[]"
+                detail["message"] = "缺少已核验的商机和商品 ID，请重新接口读取清单"
         record["note"] = str(detail.get("message") or detail.get("previous", {}).get("message") or "")[:160]
         record["status_label"] = STATUS_LABEL.get(record["status"], record["status"])
         record["queue_state"] = ("执行中" if record.get("queue_claimed") else
@@ -295,6 +316,12 @@ def retry_one(connection, submission_id):
     if row["status"] == "queued":
         return False, "这条已经在队列里了，可在下方队列列表确认"
     module = row["module"]
+    if module == "opportunity":
+        if row["status"] not in ("failed", "needs_review"):
+            return False, "只能重试失败或需人工核对的商机"
+        queued, skipped, message = queue_submissions(
+            connection, row["shop_id"], module, submission_ids=[submission_id], batch_id=row["batch_id"], limit=1)
+        return bool(queued), (skipped[0] if skipped else message)
     product_id = row["item_id"]
     if not product_id:
         try:
@@ -302,40 +329,21 @@ def retry_one(connection, submission_id):
         except (TypeError, ValueError):
             matched = []
         product_id = matched[0]["id"] if matched else ""
-    if module == "opportunity" and not product_id:
-        return False, "该趋势还没有匹配到商品，先点「分析匹配」"
     available, state = __import__("contentops.channels", fromlist=["available"]).available(
         connection, row["shop_id"], "rpa")
     if not available:
         return False, f"RPA 通道不可用（{state}）"
     connection.execute(
         "UPDATE submissions SET status='candidate', updated_at=? WHERE submission_id=?", (now(), submission_id))
-    if module == "opportunity":
-        # 与批量提报同一口径：一条任务 = 一个商机，带上台账里读到的商品标题
-        try:
-            matched = json.loads(row["matched_items"] or "[]")
-        except (TypeError, ValueError):
-            matched = []
-        per_trend = int(db.get_setting(connection, "opportunity_per_trend", 5) or 5)
-        payload = {
-            "submission_id": submission_id,
-            "module": module,
-            "target_key": row["target_key"],
-            "target_label": row["target_label"],
-            "product_titles": [item.get("title") or "" for item in matched][:per_trend],
-            "limit": per_trend,
-        }
-        action = "opportunity_submit"
-    else:
-        # 新品走平台自带的「批量报名」通道（单条也用批量接口，避免逐条「去报名」弹窗抓不到）
-        payload = {
-            "module": module,
-            "submission_ids": [submission_id],
-            "item_ids": [product_id] if product_id else [],
-            "target_key": "批量报名",
-            "target_label": row["target_label"][:60],
-        }
-        action = "newproduct_bulk_enroll"
+    # 新品走平台自带的「批量报名」通道（单条也用批量接口，避免逐条「去报名」弹窗抓不到）
+    payload = {
+        "module": module,
+        "submission_ids": [submission_id],
+        "item_ids": [product_id] if product_id else [],
+        "target_key": "批量报名",
+        "target_label": row["target_label"][:60],
+    }
+    action = "newproduct_bulk_enroll"
     rpa_id = uuid4().hex
     connection.execute(
         "INSERT INTO rpa_queue VALUES (?, '', ?, ?, ?, 'queued', NULL, '', '{}', ?, ?)",
@@ -351,6 +359,8 @@ def queue_view(connection, shop_id, module=None, limit=30):
     """队列可视化：让运营看得到"还有哪些任务在等扩展"。"""
     action_map = {
         "opportunity_submit": "商机提报",
+        "opportunity_api_submit": "商机提报",
+        "opportunity_api_discover": "读取商机清单",
         "newproduct_enroll": "新品报名",
         "opportunity_analyze": "匹配商品",
         "opportunity_discover": "读取商机清单",
@@ -360,7 +370,8 @@ def queue_view(connection, shop_id, module=None, limit=30):
     }
     rows = connection.execute(
         """SELECT rpa_id, task_id, shop_id, action, status, payload, claimed_by, claimed_at, created_at
-        FROM rpa_queue WHERE status IN ('queued','claimed') ORDER BY created_at LIMIT ?""", (limit,)).fetchall()
+        FROM rpa_queue WHERE shop_id=? AND status IN ('queued','claimed')
+        ORDER BY created_at LIMIT ?""", (shop_id, limit)).fetchall()
     result = []
     for row in rows:
         record = dict(row)
@@ -425,13 +436,13 @@ def apply_platform_status(connection, shop_id, module, facts):
         reasons = [row for row in (entry.get("reasons") or []) if isinstance(row, dict)]
         rejected = [row for row in reasons if "未通过" in str(row.get("status") or "")]
         cursor = connection.execute(
-            """UPDATE submissions SET detail=json_set(COALESCE(NULLIF(detail,''),'{}'),
+            """UPDATE submissions SET detail=json_set(CASE WHEN json_valid(detail) THEN detail ELSE '{}' END,
             '$.message', ?), updated_at=? WHERE shop_id=? AND module=? AND opportunity_id=?""",
             (f"平台审核：{joined or '暂无数据'}", now(), shop_id, module, opportunity_id))
         # 未通过原因单独存一份，用来反过来调匹配词表/阈值（平台字段名各版本不一样，捞到什么存什么）
         if rejected:
             connection.execute(
-                """UPDATE submissions SET detail=json_set(COALESCE(NULLIF(detail,''),'{}'),
+                """UPDATE submissions SET detail=json_set(CASE WHEN json_valid(detail) THEN detail ELSE '{}' END,
                 '$.reject_reasons', json(?)), updated_at=?
                 WHERE shop_id=? AND module=? AND opportunity_id=?""",
                 (json.dumps(rejected[:20], ensure_ascii=False), now(), shop_id, module,
@@ -446,13 +457,8 @@ def apply_platform_status(connection, shop_id, module, facts):
 
 
 def queue_submissions(connection, shop_id, module, *, keys=None, product_ids=None, limit=20,
-                      counts=None):
-    """counts: {submission_id: 提报件数}，运营在界面上按商机手动指定提报数量。"""
-    """把选中的候选排进 RPA 队列，返回 (queued, skipped, message)。
-
-    商机发现走「趋势 × 商品」精确匹配：只有匹配到商品且未提报的趋势才会排队，
-    每轮按标签数降序轮转，受「每天上限 / 每趋势上限 / 平台额度」三重约束。
-    """
+                      counts=None, submission_ids=None, batch_id=None):
+    """按本批选中的台账记录排队，counts 按 submission_id 指定每个商机的提报件数。"""
     shop_guard = connection.execute("SELECT suspended FROM shop_guard WHERE shop_id=?", (shop_id,)).fetchone()
     if shop_guard and shop_guard["suspended"]:
         return [], [], "店铺已挂起，先解除挂起再提报"
@@ -468,166 +474,69 @@ def queue_submissions(connection, shop_id, module, *, keys=None, product_ids=Non
     per_trend = int(db.get_setting(connection, "opportunity_per_trend", 10) or 10)
     daily_max = int(db.get_setting(connection, "opportunity_daily_max", 150) or 150)
     if module == "opportunity":
-        # 一个商机 = 一条队列任务；平台单次 item.report 最多 50 件，由扩展调用时自动拆批
-        cap = min(limit, daily_max, room["left"] if room["left"] is not None else limit)
-        # 已提报的商机也可能还有剩余商品没报，所以只排除「排队中/执行中」
+        cap = min(limit, daily_max, room["left"])
+        if batch_id is not None and batch_id != _current_batch(connection, shop_id, module):
+            return [], ["批次已更新"], "商机清单已更新，请重新选择要提报的商机"
         rows = candidates(connection, shop_id, module, status="all", limit=500)
-        rows = [row for row in rows if row["status"] not in ("queued", "submitting")]
-        if keys:
-            wanted = {str(key) for key in keys}
+        if submission_ids is not None:
+            selected = set(submission_ids)
+            rows = [row for row in rows if row["submission_id"] in selected]
+            if not selected or len(rows) != len(selected):
+                return [], ["记录已失效"], "选中的商机不在本批清单中，请重新选择"
+        elif keys is not None:
+            wanted = set(keys)
             rows = [row for row in rows if row["target_key"] in wanted]
-        pool = []
-        skipped = []
-        for row in rows:
-            try:
-                matched = json.loads(row.get("matched_items") or "[]")
-            except (TypeError, ValueError):
-                matched = []
-            # 有行明细，或者平台面板给了数量（match_count），都可以提报
-            if not matched and not int(row["match_count"] or 0):
-                continue
-            item_ids = [str(item.get("id") or "") for item in matched if str(item.get("id") or "")]
-            # 有商机 ID 却拿不到商品 ID（历史截断数据）：不退回页面点击，直接提示重读清单
-            if str(row["opportunity_id"] or "") and not item_ids:
-                skipped.append(row["target_key"] + "（商品明细缺失，请点「接口读取清单」重读）")
-                continue
-            api_ready = bool(str(row["opportunity_id"] or "")) and bool(item_ids)
-            pool.append((row, matched, api_ready))
-        # 能走接口的（有商机 ID + 商品 ID）优先，其次才是页面通道；同档里按权益标签数、页面顺序
-        pool.sort(key=lambda entry: (0 if entry[2] else 1,
-                                     -(int(entry[0]["labels"] or 0)),
-                                     int(entry[0]["page_index"] or 0)))
-        queued = []
-        # 跨商机重复断言：不同品类的商机候选几乎完全相同 → 判定为平台的"兜底热门列表"
-        from . import opp_gate as gate_module
-        gate_switch = str(db.get_setting(connection, "opportunity_match_gate", "1")
-                          or "1").strip() not in ("0", "false", "off")
-        dup_keys = set()
-        if gate_switch:
-            item_sets, name_map = {}, {}
-            for entry, matched_rows, _api_ready in pool:
-                one_key = entry["target_key"]
-                name_map[one_key] = one_key
-                item_sets[one_key] = {str(item.get("id") or "") for item in matched_rows
-                                      if str(item.get("id") or "")}
-            for left, right, ratio, common in gate_module.cross_duplicates(item_sets, name_map):
-                dup_keys.add(left)
-                dup_keys.add(right)
-                skipped.append(f"{left} × {right}：候选 {common} 件完全相同（{int(ratio * 100)}%），"
-                               "判定为平台兜底列表")
+            if not wanted or len(rows) != len(wanted) or {row["target_key"] for row in rows} != wanted:
+                return [], ["名称不唯一或已失效"], "商机名称不唯一或已失效，请按本批记录重新选择"
         wanted_counts = {str(key): int(value) for key, value in (counts or {}).items()
                          if str(value).lstrip("-").isdigit()}
-        for row, matched, api_ready in pool:
-            if len(queued) >= cap:
-                skipped.append(row["target_key"])
+        rows.sort(key=lambda row: (-row["labels"], row["page_index"]))
+        queued, skipped = [], []
+        for row in rows:
+            sid = row["submission_id"]
+            key = row["target_key"]
+            manual = wanted_counts.get(sid, per_trend)
+            if (len(queued) >= cap or manual <= 0 or row["status"] in ("queued", "submitting")
+                    or row["queue_queued"] or row["queue_claimed"]):
+                skipped.append(key + "（已排队或超出本次上限）")
                 continue
-            manual = wanted_counts.get(str(row["submission_id"]))
-            if manual is not None and manual <= 0:
-                skipped.append(row["target_key"])
+            # 商品 ID 和标题必须来自同一条逐项核验过的记录，手填件数只用于截取配对。
+            chosen = _pending_items(row)[:min(manual, per_trend)]
+            if not chosen:
+                skipped.append(key + "（缺少归属和品类匹配的未报商品，请重新接口读取清单）")
                 continue
-            # 只提还没提报过的商品；已提报的在明细里带 reported 标记
-            pending = [item for item in matched if not item.get("reported")]
-            if matched and not pending:
-                skipped.append(row["target_key"] + "（商品都已提报）")
-                continue
-            # ---- 提报闸门（2026-12-03 复盘后改成精简口径）--------------------------
-            # 平台对「店里没有对应商品」的商机会回退成店铺热门兜底列表（桶型牛仔裤和羊毛马甲返回
-            # 同一条 T 恤打头的列表）。默认 platform 模式不做过滤 → 兜底列表被全量提交。
-            # 现在只做两件事：① 标题必须包含商机核心品类词（同义词组内互认）；
-            #              ② 不同品类的商机候选几乎完全相同（≥90%）→ 判定兜底列表，整组跳过。
-            # 关掉：设置 opportunity_match_gate=0。
-            from . import opp_gate
-            gate_on = gate_switch
-            usable = list(pending or matched)
-            gate_note = ""
-            if gate_on:
-                outcome = opp_gate.keep_items(
-                    row["target_key"],
-                    [{"id": str(item.get("id") or ""), "title": str(item.get("title") or "")}
-                     for item in usable])
-                if outcome["verdict"]["mode"] in ("style", "invalid"):
-                    # 风格型/无效商机：不自动提报（风格型留一份待确认候选）
-                    from . import opp_match
-                    suggestions = (opp_match.suggest_style(row["target_key"], usable, limit=3)
-                                   if outcome["verdict"]["mode"] == "style" else [])
-                    if suggestions:
-                        try:
-                            detail_json = json.loads(row["detail"] or "{}")
-                        except (TypeError, ValueError):
-                            detail_json = {}
-                        detail_json["style_candidates"] = [
-                            {"id": item["id"], "title": str(item["title"])[:60],
-                             "score": item["score"], "why": item.get("reason") or ""}
-                            for item in suggestions]
-                        connection.execute(
-                            "UPDATE submissions SET detail=?, updated_at=? WHERE submission_id=?",
-                            (json.dumps(detail_json, ensure_ascii=False)[:3000], now(),
-                             row["submission_id"]))
-                    skipped.append(row["target_key"] + "（"
-                                   + (f"风格型商机：已给 {len(suggestions)} 个待确认候选，需人工挑"
-                                      if suggestions else outcome["reason"]) + "）")
-                    continue
-                if not outcome["kept"]:
-                    if row["target_key"] in dup_keys:
-                        skipped.append(row["target_key"]
-                                       + "（平台兜底列表：候选与其它商机完全相同，且没有一件标题含「"
-                                       + str(outcome["verdict"]["core"]) + "」，跳过）")
-                    else:
-                        skipped.append(row["target_key"]
-                                       + "（本店无匹配商品：候选里没有标题含「"
-                                       + str(outcome["verdict"]["core"]) + "」的商品，跳过）")
-                    continue
-                usable = outcome["kept"]
-                gate_note = outcome["reason"]
-                if row["target_key"] in dup_keys:
-                    gate_note += "｜注意：该商机候选与其它商机高度重复（疑似平台兜底），已只提交标题对得上的"
-            # 每商机件数上限（手填优先，其次 opportunity_per_trend）
-            available = len(usable)
-            per_row = available if manual is None else max(1, min(available, manual))
-            per_row = min(per_row, max(1, per_trend))
-            titles = [item.get("title") or "" for item in usable][:per_row]
-            opportunity_id = str(row["opportunity_id"] or "") if "opportunity_id" in row.keys() else ""
-            item_ids = [str(item.get("id") or "") for item in usable if str(item.get("id") or "")]
-            item_ids = item_ids[:per_row]
-            # 有商机 ID + 商品 ID 时直接走平台接口（item.report），不点页面；否则退回页面点击
-            use_api = bool(opportunity_id and item_ids)
             payload = {
-                "submission_id": row["submission_id"],
-                "module": module,
-                "target_key": row["target_key"],
-                "target_label": row["target_label"],
-                "product_titles": titles,
-                "limit": per_trend,
+                "submission_id": sid, "batch_id": row["batch_id"], "module": module,
+                "target_key": key, "target_label": row["target_label"],
+                "opportunity_id": row["opportunity_id"],
+                "item_ids": [item["id"] for item in chosen],
+                "product_titles": [item["title"] for item in chosen],
+                "limit": len(chosen),
             }
-            action = "opportunity_submit"
-            if use_api:
-                action = "opportunity_api_submit"
-                payload["opportunity_id"] = opportunity_id
-                payload["item_ids"] = item_ids
+            # 选中后若清单被刷新或另一请求抢先排队，拒绝派发过期配对。
+            updated = connection.execute(
+                """UPDATE submissions SET status='queued', updated_at=?,
+                detail=json_set(CASE WHEN json_valid(detail) THEN detail ELSE '{}' END,
+                                '$.queued_item', ?, '$.channel', 'api')
+                WHERE submission_id=? AND batch_id=? AND matched_items=?
+                  AND status NOT IN ('queued','submitting')
+                  AND batch_id=(SELECT json_extract(value,'$') FROM settings WHERE key=?)""",
+                (now(), "、".join(payload["product_titles"])[:120], sid, row["batch_id"], row["matched_items"],
+                 f"opportunity_batch:{shop_id}"))
+            if not updated.rowcount:
+                skipped.append(key + "（清单已更新）")
+                continue
             connection.execute(
-                """INSERT INTO rpa_queue VALUES (?, '', ?, ?, ?, 'queued', NULL, '', '{}', ?, ?)""",
-                (uuid4().hex, shop_id, action, json.dumps(payload, ensure_ascii=False), now(), now()))
-            try:
-                detail = json.loads(row["detail"] or "{}")
-            except (TypeError, ValueError):
-                detail = {}
-            detail["queued_item"] = "、".join(titles)[:120]
-            detail["channel"] = "api" if use_api else "page"
-            if gate_note:
-                detail["match_gate"] = str(gate_note)[:400]
-            connection.execute(
-                "UPDATE submissions SET status='queued', detail=?, updated_at=? WHERE submission_id=?",
-                (json.dumps(detail, ensure_ascii=False)[:3000], now(), row["submission_id"]))
-            queued.append({"key": row["target_key"], "label": row["target_label"],
-                           "submission_id": row["submission_id"], "titles": titles,
-                           "channel": "api" if use_api else "page"})
+                """INSERT INTO rpa_queue VALUES (?, '', ?, 'opportunity_api_submit', ?, 'queued', NULL, '', '{}', ?, ?)""",
+                (uuid4().hex, shop_id, json.dumps(payload, ensure_ascii=False), now(), now()))
+            queued.append({"key": key, "label": row["target_label"], "submission_id": sid,
+                           "titles": payload["product_titles"], "channel": "api"})
+        total = sum(len(item["titles"]) for item in queued)
+        message = f"已排队 {len(queued)} 个商机（共 {total} 件）" if queued else (
+            skipped[0] if skipped else "没有可提报的商机，请重新接口读取清单")
         db.log(connection, shop_id, "rpa", f"批量{const.MODULE_LABEL.get(module, module)}", "排队",
-               detail=f"排队 {len(queued)} 个商机（手填件数优先，平台单次 50 件由扩展自动拆批，"
-                      f"每天≤{daily_max}，额度剩 {room['left'] if room['left'] is not None else '不限'}）")
-        if not queued:
-            return [], skipped, ("台账里没有可提报的商机（共 "
-                                 f"{len(rows)} 条，其中 0 条有未提报商品）。先点「接口读取清单」再提报。")
-        return queued, skipped, f"已排队 {len(queued)} 个商机（共 {sum(len(item.get('titles') or []) for item in queued) or ''} 件）".replace("（共  件）", "")
+               detail=message)
+        return queued, skipped, message
 
     rows = candidates(connection, shop_id, module, status="candidate", limit=500)
     if keys:
@@ -688,8 +597,6 @@ def finish_submission(connection, payload, result):
         "challenge": "needs_review",
     }
     status = mapping.get(state, "failed")
-    detail = json.dumps({**{k: v for k, v in (result or {}).items() if k != "facts"},
-                         "previous": json.loads(row["detail"] or "{}")}, ensure_ascii=False)[:3000]
     # 实际提交件数：优先取扩展回执里的件数（facts.submitted / facts.count）
     facts = (result or {}).get("facts") or {}
     submitted_items = 0
@@ -701,6 +608,34 @@ def finish_submission(connection, payload, result):
         if isinstance(value, str) and value.isdigit():
             submitted_items = int(value)
             break
+    if row["module"] == "opportunity" and status == "submitted":
+        # 成功回执必须对应派发时的整组商品。平台回传失败或部分成功时不猜测已提交件数。
+        ids = payload.get("item_ids")
+        if not (isinstance(facts, dict) and facts.get("verified") is True
+                and row["opportunity_id"] and facts.get("opportunityId") == payload.get("opportunity_id") == row["opportunity_id"]
+                and facts.get("targetKey") == payload.get("target_key") == row["target_label"]
+                and isinstance(ids, list) and ids and facts.get("itemIds") == ids
+                and all(isinstance(value, str) and ITEM_ID.fullmatch(value) for value in ids)
+                and len(set(ids)) == len(ids) and submitted_items in (0, len(ids))):
+            status, error_type = "needs_review", "trend_binding_failed"
+            message = "提报回执缺少核验信息，或商机、趋势和商品与派单不一致，请人工核对"
+            receipt = ""
+        else:
+            submitted_items = len(ids)
+            matched = _verified_items(json.loads(row["matched_items"] or "[]"), row["opportunity_id"])
+            for item in matched:
+                if item["id"] in ids:
+                    item["reported"] = True
+            remaining = _category_matches(row["target_label"], [item for item in matched if not item["reported"]])[0]
+            connection.execute("UPDATE submissions SET matched_items=?, match_count=? WHERE submission_id=?",
+                               (json.dumps(matched, ensure_ascii=False), len(remaining), submission_id))
+    try:
+        previous = json.loads(row["detail"] or "{}")
+    except (TypeError, ValueError):
+        previous = {}
+    detail = json.dumps({**{k: v for k, v in (result or {}).items() if k != "facts"},
+                         "state": status, "message": message, "error_type": error_type,
+                         "previous": previous}, ensure_ascii=False)
     if status == "submitted":
         connection.execute(
             "UPDATE submissions SET status=?, receipt=COALESCE(NULLIF(?,''), receipt), detail=?,"
@@ -750,13 +685,16 @@ def stats(connection, shop_id, module):
 
 def view(connection, shop_id, module):
     queue_rows = connection.execute(
-        "SELECT COUNT(*) FROM rpa_queue WHERE status IN ('queued','claimed')").fetchone()[0]
+        "SELECT COUNT(*) FROM rpa_queue WHERE shop_id=? AND status IN ('queued','claimed')", (shop_id,)).fetchone()[0]
     analyze = connection.execute(
-        """SELECT status, created_at, updated_at, claimed_at FROM rpa_queue
-        WHERE action='opportunity_analyze' ORDER BY created_at DESC LIMIT 1""").fetchone()
+        """SELECT rpa_id, status, created_at, updated_at, claimed_at FROM rpa_queue
+        WHERE shop_id=? AND action='opportunity_analyze' ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+        (shop_id,)).fetchone() if module == "opportunity" else None
     discover = connection.execute(
-        """SELECT status, created_at, updated_at, claimed_at, result FROM rpa_queue
-        WHERE action IN ('opportunity_discover','newproduct_discover') ORDER BY created_at DESC LIMIT 1""").fetchone()
+        """SELECT rpa_id, status, created_at, updated_at, claimed_at, result FROM rpa_queue
+        WHERE shop_id=? AND action IN (?,?) ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+        (shop_id, module + "_discover",
+         "opportunity_api_discover" if module == "opportunity" else "newproduct_discover")).fetchone()
     discover_job = dict(discover) if discover else None
     discover_message = ""
     if discover_job is not None:

@@ -1,0 +1,122 @@
+import json
+import sqlite3
+import unittest
+
+from contentops import db, submissions
+
+
+def card(oid, item, name="高领毛衣", title="羊毛高领毛衣"):
+    return {
+        "key": name, "opportunity_id": oid, "panel_opportunity_id": oid,
+        "panel_items": [{"opportunity_id": oid, "id": item, "title": title}],
+    }
+
+
+class OpportunityTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(db.SCHEMA)
+        for column in ("opportunity_id", "batch_id"):
+            self.conn.execute(f"ALTER TABLE submissions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        self.args = self.conn, "test-shop", "opportunity"
+
+    def read(self, *rows, batch="2026-12-23T01:02:03+00:00"):
+        submissions.upsert_candidates(*self.args, rows, batch_id=batch)
+        submissions.apply_panel_items(*self.args, rows, batch_id=batch)
+        return submissions.candidates(*self.args)
+
+    def tasks(self):
+        return [(row["action"], json.loads(row["payload"]))
+                for row in self.conn.execute("SELECT * FROM rpa_queue")]
+
+    def test_same_name_different_ids_selection_and_retry(self):
+        a, b = self.read(card("101", "100001"), card("102", "100002"))
+        self.assertEqual([a["opportunity_id"], b["opportunity_id"]], ["101", "102"])
+        self.assertEqual(json.loads(a["matched_items"])[0]["id"], "100001")
+        self.assertEqual(json.loads(b["matched_items"])[0]["id"], "100002")
+        self.assertFalse(submissions.queue_submissions(*self.args, keys=["高领毛衣"])[0])
+        self.assertFalse(self.tasks())
+        submissions.queue_submissions(*self.args, submission_ids=[b["submission_id"]])
+        [(action, payload)] = self.tasks()
+        self.assertEqual((action, payload["opportunity_id"], payload["item_ids"]),
+                         ("opportunity_api_submit", "102", ["100002"]))
+        self.assertEqual(payload["target_key"], "高领毛衣")
+        self.assertEqual(payload["product_titles"], ["羊毛高领毛衣"])
+        self.conn.execute("UPDATE submissions SET status='failed' WHERE submission_id=?", (a["submission_id"],))
+        self.assertTrue(submissions.retry_one(self.conn, a["submission_id"])[0])
+        action, retry = self.tasks()[1]
+        self.assertEqual((action, retry["opportunity_id"], retry["item_ids"]),
+                         ("opportunity_api_submit", "101", ["100001"]))
+
+    def test_latest_read_is_not_last_status_update_or_late_panel(self):
+        [old] = self.read(card("101", "100001"))
+        newer = "2026-12-23T02:02:03+00:00"
+        [current] = self.read(card("102", "100002"), batch=newer)
+        self.conn.execute("UPDATE submissions SET status='failed', updated_at='2099' WHERE submission_id=?",
+                          (old["submission_id"],))
+        self.assertFalse(submissions.retry_one(self.conn, old["submission_id"])[0])
+        self.assertFalse(self.tasks())
+        rows = self.read(card("102", "100003"))
+        self.assertEqual([row["submission_id"] for row in rows], [current["submission_id"]])
+        self.assertEqual(json.loads(rows[0]["matched_items"])[0]["id"], "100002")
+        self.assertEqual(self.read(batch="2026-12-23T03:02:03+00:00"), [])
+
+    def test_refresh_without_panel_or_name_only_analysis_never_reuses_api_items(self):
+        [first] = self.read(card("101", "100001"))
+        submissions.apply_matches(*self.args, {"targets": [
+            {"key": "高领毛衣", "items": [{"id": "100002", "title": "高领毛衣"}]}]})
+        [unchanged] = submissions.candidates(*self.args)
+        self.assertEqual(unchanged["matched_items"], first["matched_items"])
+        [refreshed] = self.read({"key": "新款毛衣", "opportunity_id": "101", "item_ids": ["100003"]},
+                                batch="2026-12-23T03:02:03+00:00")
+        self.assertEqual(refreshed["submission_id"], first["submission_id"])
+        self.assertEqual(refreshed["target_label"], "新款毛衣")
+        self.assertEqual(json.loads(refreshed["matched_items"]), [])
+        self.assertFalse(submissions.queue_submissions(*self.args)[0])
+
+    def test_mismatched_panel_or_product_ownership_and_unbound_legacy_data(self):
+        a, b, c = (card(str(i), str(100000 + i)) for i in range(101, 104))
+        a["panel_opportunity_id"] = "999"
+        b["panel_items"][0]["opportunity_id"] = "999"
+        c.pop("panel_opportunity_id")
+        c["panel_items"][0].pop("opportunity_id")
+        rows = self.read(a, b, c)
+        self.assertFalse(any(row["match_count"] for row in rows))
+        self.conn.execute("UPDATE submissions SET matched_items=?, match_count=1",
+                          (json.dumps([{"id": "100001", "title": "高领毛衣"}]),))
+        db.set_setting(self.conn, "opportunity_match_gate", "0")
+        self.assertFalse(submissions.queue_submissions(*self.args)[0])
+        self.assertFalse(self.tasks())
+
+    def test_ids_and_titles_stay_paired_after_filtering(self):
+        title = "高领毛衣" + "冬" * 90
+        row = card("101", "100001", title=title)
+        row["panel_items"] = [
+            {"id": "", "title": "高领毛衣无ID", "opportunity_id": "101"},
+            {"id": "100002", "title": "高领毛衣已报", "opportunity_id": "101", "reported": True},
+            {"id": "100003", "title": "高领毛衣禁用", "opportunity_id": "101", "disabled": True},
+            {"id": "100004", "title": "牛仔裤", "opportunity_id": "101"},
+            *row["panel_items"], *row["panel_items"],
+        ]
+        row["desc"] = "冬" * 2500
+        [stored] = self.read(row)
+        submissions.queue_submissions(*self.args, counts={stored["submission_id"]: 1})
+        [(_, payload)] = self.tasks()
+        self.assertEqual((payload["item_ids"], payload["product_titles"]), (["100001"], [title]))
+        self.assertNotIn("panel_items", json.loads(stored["detail"]))
+
+    def test_page_only_or_stale_selection_cannot_submit(self):
+        self.read({"key": "高领毛衣", "panel_count": 2, "panel_items": []}, card("101", "100001"))
+        for selection in ([], ["stale"]):
+            self.assertFalse(submissions.queue_submissions(*self.args, submission_ids=selection)[0])
+        submissions.queue_submissions(*self.args)
+        self.assertEqual([p["opportunity_id"] for _, p in self.tasks()], ["101"])
+
+    def test_new_product_path_still_enrolls_by_item_id(self):
+        args = self.conn, "test-shop", "newproduct"
+        submissions.upsert_candidates(*args, [{"key": "新品", "item_id": "100003"}])
+        submissions.queue_submissions(*args, keys=["新品"])
+        [(action, payload)] = self.tasks()
+        self.assertEqual((action, payload["item_ids"]), ("newproduct_bulk_enroll", ["100003"]))

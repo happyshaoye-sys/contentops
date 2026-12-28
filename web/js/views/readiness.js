@@ -37,17 +37,14 @@ export async function render(root, ctx) {
   if (!filter.module) filter.module = "soutui";
   if (!filter.shop) filter.shop = ctx.state.shop || "local";
 
-  const data = await ws.readiness(filter.module, filter.shop);
+  const [data, settings] = await Promise.all([
+    ws.readiness(filter.module, filter.shop), api.get("/api/settings").catch(() => ({})),
+  ]);
+  if (!root.isConnected) return;
   filter.module = data.module || filter.module;
   filter.shop = data.shop || filter.shop;
 
-  let authorized = false;
-  try {
-    const settings = await api.get("/api/settings");
-    authorized = Boolean((settings.credentials || {})[filter.shop]);
-  } catch {
-    authorized = false;
-  }
+  const authorized = Boolean((settings.credentials || {})[filter.shop]);
 
   cache = {
     checks: data.checks || [],

@@ -12,6 +12,7 @@ const view = { busy: false };
 
 export async function render(root, ctx) {
   const payload = await ws.outputs();
+  if (!root.isConnected) return;
   const outputs = Array.isArray(payload.outputs) ? payload.outputs : [];
   const checks = Array.isArray(payload.checks) ? payload.checks : [];
   const summary = payload.summary || {};

@@ -7,14 +7,6 @@ const CAPTCHA = /滑动验证|拖动滑块|完成安全验证|请完成验证|�
 const BUTTON_TEXTS = ["发布", "提交", "立即发布", "确认发布", "保存并发布", "上传", "选择文件", "选择视频",
   "添加视频", "存草稿", "保存"];
 const SUBMITTED_MARK = /已提报|已报名|已扶持|审核中|审核通过|已通过|已生效|已驳回|撤销提报/;
-// 商机列表页（读到卡片的地方）。详情页长得很像（也有一个「提报」按钮），所以必须确认自己在列表页。
-const OPPORTUNITY_LIST_URL = "https://myseller.taobao.com/home.htm/trend-product-operation/home";
-const DRAWER_SELECTORS = [
-  '.next-drawer[aria-hidden="false"]',
-  '.next-overlay-inner[role="dialog"]',
-  '[class*="drawer"][aria-hidden="false"]',
-];
-
 function visible(node) {
   if (!node || !node.getClientRects().length) return false;
   const style = getComputedStyle(node);
@@ -220,31 +212,6 @@ function scopes() {
   return list;
 }
 
-/** 在每个可访问的 document 里找一个满足条件的节点。 */
-function findInScopes(matcher) {
-  for (const scope of scopes()) {
-    try {
-      const hit = matcher(scope);
-      if (hit) return hit;
-    } catch {
-      // 该 scope 出错就跳过
-    }
-  }
-  return null;
-}
-
-function findDrawerIn(root) {
-  for (const selector of DRAWER_SELECTORS) {
-    const node = Array.from(root.querySelectorAll(selector)).find(visible);
-    if (node) return node;
-  }
-  return null;
-}
-
-function findDrawer() {
-  return findInScopes(findDrawerIn);
-}
-
 function findTrendCards() {
   // 商机列表页每张卡：商品图 + 标题 + 权益标签（首猜扶持/新品专属扶持）+ 「发新品/提报/详情」。
   // 注意 1：不能停在按钮行，必须往上找到含图片的整张卡片。
@@ -262,12 +229,6 @@ function findTrendCards() {
         const hasTitle = cardText.replace(/发新品|提报|详情|首猜扶持|新品专属扶持|关注tab|权益|\+\d+/g, "").trim().length >= 2;
         if (hasImage && hasTitle && hasRights) {
           best = container;
-          // 再往上找一层有可能包住整张卡（含图与标题的父级），但不要超出合理文本长度
-          const upper = container.parentElement;
-          if (upper && text(upper).length <= 200 && upper.querySelector("img")
-              && /首猜扶持|新品专属扶持|关注tab/.test(text(upper))) {
-            best = upper;
-          }
           break;
         }
       }
@@ -283,14 +244,16 @@ function findTrendCards() {
           .replace(/\s+/g, " ")
           .trim();
       }
-      const itemIds = [];
-      for (const match of cardText.matchAll(/ID\s*[:：]?\s*(\d{6,20})/gi)) {
-        if (!itemIds.includes(match[1])) itemIds.push(match[1]);
+      const ids = new Set();
+      for (const link of card.querySelectorAll("a[href]")) {
+        const id = new URL(link.href, location.href).searchParams.get("opportunityId");
+        if (id && /^[1-9]\d*$/.test(id)) ids.add(id);
       }
+      const opportunityId = ids.size === 1 ? [...ids][0] : "";
       const rights = (cardText.match(/首猜扶持|新品专属扶持|关注tab|权益/g) || []).length;
       // 真正能点开面板的往往是 button / a 祖先，命中的节点可能只是里面的文字 span
       const clickable = button.closest("button, a, [role='button']") || button;
-      return {button: clickable, container: card, title: title.slice(0, 60), itemIds, rights, cardText};
+      return {button: clickable, container: card, title, opportunityId, rights, cardText};
     })
     // 一张卡里「提报」可能命中多个节点（button/span/div），按卡片容器去重，避免同一商机出现 3 次
     .filter((item) => item)
@@ -301,15 +264,6 @@ function findTrendCards() {
 // 只认 input[type=checkbox] 会一行都读不到——这是之前「读到 0 条商品」的直接原因。
 const CHECKBOX_SELECTOR = 'input[type="checkbox"], [role="checkbox"], [class*="checkbox"], [class*="Checkbox"]';
 
-/** 勾选框是否可用作锚点：原生 input 可能被样式隐藏（opacity/尺寸为 0），只要它挂在可见的
- *  checkbox 包装里也算；自定义组件则要求自身可见。 */
-function isBoxAnchor(node) {
-  if (visible(node)) return true;
-  if (node.tagName !== "INPUT") return false;
-  const wrapper = node.closest('[class*="checkbox"], [class*="Checkbox"]');
-  return Boolean(wrapper && visible(wrapper));
-}
-
 /** 判断勾选框是否选中（兼容 input 与自定义组件）。 */
 function isChecked(node) {
   if (!node) return false;
@@ -317,150 +271,6 @@ function isChecked(node) {
   const aria = node.getAttribute("aria-checked");
   if (aria) return aria === "true";
   return /checked|Checked|is-checked|selected/.test(String(node.className || ""));
-}
-
-/** 勾选 / 取消勾选：先点控件本身，没生效就点它的 checkbox 包装，最后用真实鼠标点一次。
- *  tbd 组件的勾选框经常是「隐藏 input + 可见 div」，合成 click 打不动。 */
-async function toggleBox(node) {
-  const before = isChecked(node);
-  const wrapper = node.tagName === "INPUT"
-    ? node.closest('[class*="checkbox"], [class*="Checkbox"]')
-    : node.closest('[role="checkbox"], [class*="checkbox"], [class*="Checkbox"]') || node;
-  if (node.tagName === "INPUT") node.click();
-  else realClick(node);
-  await new Promise((resolve) => setTimeout(resolve, 160));
-  if (isChecked(node) !== before) return true;
-  if (wrapper && wrapper !== node) {
-    realClick(wrapper);
-    await new Promise((resolve) => setTimeout(resolve, 160));
-    if (isChecked(node) !== before) return true;
-    await trustedOrRealClick(wrapper);
-  } else {
-    await trustedOrRealClick(node);
-  }
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  return isChecked(node) !== before;
-}
-
-/** 从一行文本里抠出商品标题：去掉「首次上架时间 / 报名方式 / 报名状态」等列。 */
-function rowTitle(rowText) {
-  let value = String(rowText || "").replace(/\s+/g, " ").trim();
-  value = value.split(/\d{4}-\d{2}-\d{2}/)[0].trim();
-  value = value.split(/未提报|已提报|已报名|报名中|审核中|审核通过|已驳回/)[0].trim();
-  return value.slice(0, 80);
-}
-
-/** 等提报面板的商品行渲染稳定：面板打开后行是流式渲染的，立刻读会只读到 1 行。
- *  连续两次读到的行数相同才认为稳定（最多等 timeout）。 */
-async function waitPanelRows(scope, timeout = 9000) {
-  const started = Date.now();
-  let last = -1;
-  let stable = 0;
-  while (Date.now() - started < timeout) {
-    let count = 0;
-    try { count = eligibleRows(scope).length; } catch { count = 0; }
-    const textNow = text(scope);
-    const selected = Number((textNow.match(/您已选择\s*(\d+)\s*条/) || [])[1] || 0);
-    if (count > 0 && count === last) {
-      stable += 1;
-      if (stable >= 1 || selected > count) return {rows: count, selected};
-    } else {
-      stable = 0;
-    }
-    last = count;
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  return {rows: Math.max(0, last), selected: 0};
-}
-
-/** 提报面板里的商品行：**以复选框为锚点**向上找行容器，不依赖 table/li 这类类名。
- *  面板结构实测会变（右侧滑出面板、div 列表、虚拟滚动都遇到过），所以锚在复选框上最稳。 */
-function eligibleRows(drawer) {
-  // 原生 input 优先（最可靠），其次是 role=checkbox / 自定义 checkbox 包装
-  const all = Array.from(drawer.querySelectorAll(CHECKBOX_SELECTOR)).filter(isBoxAnchor);
-  const boxes = all.filter((node) => node.tagName === "INPUT")
-    .concat(all.filter((node) => node.tagName !== "INPUT"
-      && !node.querySelector(CHECKBOX_SELECTOR)));
-  const seen = new Set();
-  const rows = [];
-  for (const box of boxes) {
-    let row = box;
-    let best = null;
-    for (let step = 0; step < 7 && row.parentElement; step += 1) {
-      row = row.parentElement;
-      const rowText = text(row);
-      // 行容器：能看到日期 / 报名状态，说明这一层已经是“一行商品”
-      if (/\d{4}-\d{2}-\d{2}|未提报|已提报|已报名|报名中/.test(rowText) || row.tagName === "TR") {
-        best = row;
-        break;
-      }
-      if (rowText.length > 400) break; // 走太远说明不是行容器
-    }
-    const container = best || box.closest("tr, li") || box.parentElement;
-    if (!container || seen.has(container)) continue;
-    seen.add(container);
-    const rowText = (container.textContent || "").replace(/\s+/g, " ");
-    // 表头「全选」框没有商品信息，跳过
-    if (/^全选$|^$/.test(rowText.trim()) || rowText.trim().length < 4) continue;
-    const idMatch = rowText.match(/商品\s*ID\s*[:：]?\s*(\d{6,})/i);
-    let productId = idMatch ? idMatch[1] : "";
-    if (!productId) {
-      for (const link of container.querySelectorAll("a[href]")) {
-        const found = (link.getAttribute("href") || "").match(/[?&](?:id|itemId|item_id)=(\d{6,})/);
-        if (found) { productId = found[1]; break; }
-      }
-    }
-    rows.push({
-      row: container, box, productId,
-      disabled: Boolean(box.disabled) || SUBMITTED_MARK.test(rowText),
-      checked: isChecked(box),
-      title: rowTitle(rowText),
-      textSample: rowText.slice(0, 120),
-    });
-  }
-  return rows;
-}
-
-/** 提报抽屉里的商品搜索框（「请输入商品ID」/「请输入商品关键词」）。 */
-function findProductSearch(root) {
-  return Array.from(root.querySelectorAll('input[type="text"], input[type="search"], input:not([type])'))
-    .filter(visible)
-    .find((node) => /商品\s*ID|商品关键词|请输入商品/i.test(
-      `${node.getAttribute("placeholder") || ""}${node.getAttribute("aria-label") || ""}`));
-}
-
-/** 用商品 ID 搜索定位一行可提报商品，返回该行（找不到返回 null）。 */
-async function searchProductRow(drawer, box, productId) {
-  fillEditor(box, String(productId));
-  const submit = Array.from(drawer.querySelectorAll('button, [role="button"], .next-btn'))
-    .filter(visible)
-    .find((node) => /^(搜索|查询)$/.test(text(node)));
-  if (submit) {
-    realClick(submit);
-  } else {
-    box.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", keyCode: 13, bubbles: true}));
-    box.dispatchEvent(new KeyboardEvent("keyup", {key: "Enter", keyCode: 13, bubbles: true}));
-  }
-  return waitFor(() => eligibleRows(drawer).find((row) => row.productId === String(productId)), 6000);
-}
-
-function closeDrawer(drawer) {
-  const root = drawer.ownerDocument || document;
-  // 依次尝试：关闭/取消按钮 → close 类或图标的按钮 → Escape
-  const closeButton = Array.from(root.querySelectorAll("button, [role='button'], span, i, svg"))
-    .filter(visible)
-    .find((node) => {
-      const label = `${node.getAttribute("aria-label") || ""}${node.getAttribute("title") || ""}`
-        + `${node.className || ""} ${(node.textContent || "").trim()}`;
-      return /关闭|取消|close|Close|×|✕/.test(label);
-    });
-  if (closeButton) {
-    realClick(closeButton);
-    return;
-  }
-  for (const doc of new Set([root, document])) {
-    doc.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", keyCode: 27, bubbles: true}));
-  }
 }
 
 /** 商机页筛选：填关键词 + 切排序（默认需求热度），再点搜索。 */
@@ -502,10 +312,8 @@ async function applyTrendFilters({keywords = "", sortBy = ""} = {}) {
   return touched;
 }
 
-/** 读取商机清单：翻页读卡片；readProducts=true 时逐个打开该商机的提报面板，
- *  把它「可提报商品」一起读下来（平台的配对只存在于面板里，分两步读必然对不上）。 */
-async function discoverTrends({keywords = "", sortBy = "", pages = 2, readProducts = true,
-  maxCards = 12, panelWaitMs = 1200} = {}) {
+/** 筛选后只读卡片，商品由后台按商机 ID 单独核对。 */
+async function discoverTrends({keywords = "", sortBy = "", pages = 2} = {}) {
   if (detectChallenge()) return {state: "failed", error_type: "captcha", message: "页面出现安全验证，已停止。"};
   if (!(await ensureListPage())) {
     return {state: "failed", error_type: "wrong_page",
@@ -515,10 +323,6 @@ async function discoverTrends({keywords = "", sortBy = "", pages = 2, readProduc
   const seen = new Map();
   let pageCount = 0;
   let previousFirst = "";
-  let panels = 0;
-  let panelFailures = 0;
-  let stopPanels = false;
-  let lastPanelWhy = "";
   for (let page = 1; page <= Math.max(1, pages); page += 1) {
     if (page > 1) {
       const jumped = await gotoPage(page);
@@ -533,7 +337,7 @@ async function discoverTrends({keywords = "", sortBy = "", pages = 2, readProduc
     previousFirst = cards[0].title;
     pageCount += 1;
     for (const card of cards) {
-      if (seen.has(card.title)) continue;
+      if (!card.opportunityId || seen.has(card.opportunityId)) continue;
       const cardText = card.cardText || text(card.container);
       const record = {
         key: card.title,
@@ -541,59 +345,16 @@ async function discoverTrends({keywords = "", sortBy = "", pages = 2, readProduc
         submitted: SUBMITTED_MARK.test(cardText),
         labels: card.rights || 0,
         index: seen.size,
-        item_ids: card.itemIds,
+        opportunity_id: card.opportunityId,
         page,
         textSample: cardText.slice(0, 200),
       };
-      seen.set(card.title, record);
-      // 读该商机的可提报商品（只读：打开面板 → 读行 → 关掉，不勾选不提交）
-      if (readProducts && panels < maxCards && !record.submitted && !stopPanels) {
-        const panel = await openTrendPanel(card);
-        panels += 1;
-        if (!panel.scope) {
-          record.panel_issue = "点了「提报」但提报面板没有打开";
-          record.panel_why = panel.why || "";
-          record.panel_items = [];  // 显式给空数组，让中台把失败原因写进台账
-          panelFailures += 1;
-          lastPanelWhy = panel.why || "";
-          // 连续 3 个打不开就别再一个个等超时了，直接把原因带回去
-          if (panelFailures >= 3) stopPanels = true;
-        } else {
-          panelFailures = 0;
-          await new Promise((resolve) => setTimeout(resolve, Math.min(panelWaitMs, 800)));
-          const ready = await waitPanelRows(panel.scope);
-          const detail = readPanelRows(panel.scope);
-          record.panel_items = detail.items;
-          record.panel_quota = detail.quota || "";
-          // 行是流式渲染的：解析到的行数和「您已选择 N 条」取大者，避免只记 1 件
-          const selectedCount = Number(detail.selectedRaw || 0);
-          record.panel_count = Math.max(detail.items.length, selectedCount, ready.rows || 0);
-          record.panel_rows_seen = detail.items.length;
-          if (!detail.items.length && !record.panel_count) record.panel_issue = "面板里没有读到商品行";
-          await closeTrendPanel(panel, page);
-          cards = await waitCardsReady({expectPage: page, timeout: 8000});
-          if (!cards.length) break;
-        }
-      }
+      seen.set(card.opportunityId, record);
     }
   }
   const items = [...seen.values()];
-  const withProducts = items.filter((item) => (item.panel_items || []).length || item.panel_count).length;
-  const productTotal = items.reduce((sum, item) => sum + ((item.panel_items || []).length || item.panel_count || 0), 0);
-  const samples = items.slice(0, 3).map((item) => `${item.key}（权益 ${item.labels}）`).join(" / ");
-  const stoppedNote = stopPanels
-    ? `。提报面板连续 ${panelFailures} 个打不开，已停止读商品：${lastPanelWhy}`
-      + `（面板可能改了结构或在跨域 iframe 里，需要把这段贴给开发）` : "";
-  return {
-    state: "ok",
-    message: `读到 ${items.length} 个商机卡片（${pageCount} 页${touched.length ? "，" + touched.join("、") : ""}）`
-      + (readProducts ? `，其中 ${withProducts} 个商机读到可提报商品，共 ${productTotal} 条商品行` : "")
-      + (items.length ? `。样例：${samples}` : "。页面可见按钮：" + describeVisibleButtons().join("、"))
-      + stoppedNote,
-    facts: {items, url: location.href, title: document.title, pages: pageCount,
-      filters: touched, panels, read_products: Boolean(readProducts), stopped: stopPanels,
-      panel_why: lastPanelWhy},
-  };
+  return {state: "ok", message: "读到 " + items.length + " 个有唯一商机 ID 的趋势卡片",
+    facts: {items, url: location.href, title: document.title, pages: pageCount, filters: touched}};
 }
 
 // ---------------------------------------------------- 列表翻页（商机页 2071 条 / 173 页）
@@ -639,28 +400,6 @@ function currentPageNo() {
   return marker ? Number(marker[1]) : 0;
 }
 
-/** 提报面板的结构识别：找到「批量提报」按钮，往上爬到同时含商品搜索框/商品表格的容器。
- *  平台面板不一定带 drawer 类名（实测是右侧滑出面板，还可能在同源 iframe 里），按内容认比按类名认稳。 */
-function findPanelByContentIn(root) {
-  const batch = Array.from(root.querySelectorAll("button, [role='button'], .next-btn, span"))
-    .filter((node) => visible(node) && (node.textContent || "").trim() === "批量提报");
-  for (const button of batch) {
-    let node = button;
-    for (let step = 0; step < 8 && node.parentElement; step += 1) {
-      node = node.parentElement;
-      const body = text(node);
-      const hasSearch = Boolean(findProductSearch(node));
-      const hasRows = node.querySelectorAll(CHECKBOX_SELECTOR).length > 0;
-      if (hasSearch && hasRows && body.length < 20000) return node;
-    }
-  }
-  return null;
-}
-
-function findPanelByContent() {
-  return findInScopes(findPanelByContentIn);
-}
-
 /** 面板打不开时的诊断信息：iframe 情况、能不能看到「批量提报」、按钮 DOM 片段。 */
 function panelDiagnostics(card) {
   const frames = Array.from(document.querySelectorAll("iframe, frame")).map((frame) => {
@@ -692,24 +431,6 @@ async function ensureListPage() {
   return /trend-product-operation\/home/.test(location.href) || findTrendCards().length > 0;
 }
 
-/** 读提报面板里的商品行：标题、是否已勾选、是否已被提报。
- *  面板不一定能解析出每一行（结构改版/虚拟滚动），所以同时把「您已选择 N 条数据」这类现成计数读出来，
- *  至少能保证台账里有「可以报名的商品数量」。 */
-function readPanelRows(scope) {
-  const rows = eligibleRows(scope);
-  const items = rows.map((row) => ({id: row.productId, title: row.title, disabled: row.disabled}));
-  const body = text(scope);
-  const selectedRaw = (body.match(/您已选择\s*(\d+)\s*条/) || [])[1] || "";
-  return {
-    items,
-    rows: rows.length,
-    checked: rows.filter((row) => row.checked).length,
-    quota: (body.match(/今日剩余提报额度\s*[:：]?\s*(\d+)\s*件/) || [])[1] || "",
-    selectedRaw,
-    selected: selectedRaw || String(rows.filter((row) => row.checked).length),
-  };
-}
-
 /** 页面上（含可读 iframe）所有复选框数量。卡片本身没有复选框，所以点开面板后数量会变。 */
 function countCheckboxes() {
   let total = 0;
@@ -717,20 +438,6 @@ function countCheckboxes() {
     try { total += scope.querySelectorAll(CHECKBOX_SELECTOR).length; } catch { /* 跳过 */ }
   }
   return total;
-}
-
-/** 找第一个「有复选框」的可读 document（用于面板结构认不出来时的兜底）。 */
-function checkboxScope() {
-  for (const scope of scopes()) {
-    try {
-      if (scope.querySelectorAll(CHECKBOX_SELECTOR).length) {
-        return scope === document ? document : scope;
-      }
-    } catch {
-      // 跳过
-    }
-  }
-  return null;
 }
 
 /** 等列表渲染稳定：页码对上、卡片非空、首张卡标题与上一页不同，且连续两次一致。 */
@@ -754,86 +461,6 @@ async function waitCardsReady({expectPage = 0, notFirst = "", timeout = 16000} =
   return findTrendCards();
 }
 
-function findCard(cards, title) {
-  const key = String(title || "").trim();
-  if (!key) return null;
-  return cards.find((item) => item.title === key)
-    || cards.find((item) => item.title.includes(key) || (item.title.length >= 3 && key.includes(item.title)))
-    || null;
-}
-
-/** 商机页的「商机关键词」输入框。 */
-function findTrendKeywordInput() {
-  return Array.from(document.querySelectorAll('input[placeholder*="商机关键词"], input[placeholder*="关键词"]'))
-    .filter(visible)[0] || null;
-}
-
-/** 用商机关键词把某一个商机搜出来（平台按词过滤，比翻页可靠）。 */
-async function searchTrendKeyword(keyword) {
-  const box = findTrendKeywordInput();
-  if (!box) return [];
-  fillEditor(box, keyword);
-  const search = Array.from(document.querySelectorAll("button, [role='button'], .next-btn"))
-    .filter(visible)
-    .find((node) => /^搜索$/.test(text(node)));
-  if (search) realClick(search);
-  else {
-    box.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", code: "Enter", keyCode: 13, bubbles: true}));
-  }
-  return waitCardsReady({});
-}
-
-/** 在当前页找不到就翻页找（最多 maxPages 页），再不行用关键词搜索定位。 */
-async function locateCard(title, maxPages = 3) {
-  const onPage = findCard(findTrendCards(), title);
-  if (onPage) return {card: onPage, page: currentPageNo(), via: "当前页"};
-  let previousFirst = "";
-  for (let page = 1; page <= Math.max(1, maxPages); page += 1) {
-    if (!(await gotoPage(page))) break;
-    const cards = await waitCardsReady({expectPage: page, notFirst: previousFirst});
-    if (!cards.length) break;
-    previousFirst = cards[0].title;
-    const card = findCard(cards, title);
-    if (card) return {card, page, via: "翻页"};
-  }
-  // 兜底：直接按商机名搜索（平台每次加载都会重排，搜索比翻页稳）
-  const cards = await searchTrendKeyword(title);
-  const found = findCard(cards, title);
-  if (found) return {card: found, page: currentPageNo(), via: "关键词搜索"};
-  return {card: null, page: 0, via: ""};
-}
-
-/** 打开某个商机的提报面板：抽屉 / 右侧滑出面板 / iframe 里的面板 / 整页跳转，都接。
- *  平台面板加载慢且结构不固定，所以把「抽屉或面板」合成一个窗口一起等，别串行等两轮。 */
-async function openTrendPanel(card) {
-  const before = location.href;
-  const boxesBefore = countCheckboxes();
-  const detector = () => findDrawer() || findPanelByContent();
-  // 「提报」大概率是靠 window.open 打开新标签页的，必须用带用户手势的真实点击，否则被弹窗拦截
-  const clickMode = await trustedOrRealClick(card.button);
-  const panel = await waitFor(detector, 12000);
-  if (panel) return {scope: panel, drawer: panel, navigated: false, before, clickMode};
-  if (location.href !== before) {
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    return {scope: document, drawer: null, navigated: true, before};
-  }
-  // 兜底一：结构认不出来没关系——卡片本身没有复选框，点开后只要有新的复选框出现，就把它所在的文档当面板
-  const gained = await waitFor(() => (countCheckboxes() > boxesBefore ? checkboxScope() : null), 6000);
-  if (gained) return {scope: gained, drawer: gained, navigated: false, before, loose: true};
-  // 兜底二：不再点「详情」——那是整页跳转到商机详情页，对读商品没意义（会满屏乱跳）。
-  // 只在卡片带「提报」链接（target=_blank 会开新标签，脚本接不住）时改成同页打开
-  const link = Array.from(card.container.querySelectorAll("a[href]"))
-    .find((node) => (node.textContent || "").trim() === "提报");
-  const href = link ? link.getAttribute("href") : "";
-  if (href && /^https?:|^\//.test(href)) {
-    location.href = /^https?:/.test(href) ? href : new URL(href, location.origin).href;
-    await new Promise((resolve) => setTimeout(resolve, 2500));
-    return {scope: document, drawer: null, navigated: true, before};
-  }
-  return {scope: null, drawer: null, navigated: false, before,
-    why: `${panelDiagnostics(card)}；点击方式：${clickMode}`, clickMode};
-}
-
 /** 页面取证：点一次「提报」，把点击前后页面上所有能找到的证据一次性抓回来，
  *  由中台写成 JSON 文件供排查（不依赖猜测，也不再让运营截图）。 */
 async function probeSubmitFlow({targetKey = "", waitMs = 4000} = {}) {
@@ -843,7 +470,8 @@ async function probeSubmitFlow({targetKey = "", waitMs = 4000} = {}) {
       message: "当前不在商机发现列表页（可能停在商机详情页），请让扩展重新打开列表页再执行。"};
   }
   const cards = findTrendCards();
-  const card = (targetKey ? findCard(cards, targetKey) : null) || cards[0];
+  const matches = cards.filter((row) => row.title === targetKey);
+  const card = targetKey ? (matches.length === 1 ? matches[0] : null) : cards[0];
   if (!card) {
     return {state: "failed", error_type: "locate_failed",
       message: `列表页上没找到商机卡片（读到 ${cards.length} 张）。诊断：${panelDiagnostics(null)}`};
@@ -922,258 +550,6 @@ async function probeSubmitFlow({targetKey = "", waitMs = 4000} = {}) {
     facts: {targetKey: card.title, clickTarget, clickedUrl: before.url, afterUrl: after.url, before, after},
   };
 }
-/** 优先用后台的 CDP 真实点击（带用户手势，window.open 不会被弹窗拦截），失败才退回合成点击。 */
-async function trustedOrRealClick(node) {
-  try {
-    node.scrollIntoView({block: "center", inline: "center"});
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    const rect = node.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      const x = Math.round(rect.left + rect.width / 2);
-      const y = Math.round(rect.top + rect.height / 2);
-      const reply = await chrome.runtime.sendMessage({type: "dom:trusted-click", x, y});
-      if (reply && reply.ok) return "trusted";
-    }
-  } catch (error) {
-    // 后台不可用（扩展重载/权限不足）时退回合成点击
-  }
-  realClick(node);
-  return "synthetic";
-}
-
-/** 只负责「点一下某个商机的提报」，后面可能开面板、也可能开新标签页——由后台判断。 */
-async function clickTrendSubmit({targetKey} = {}) {
-  if (detectChallenge()) return {state: "failed", error_type: "captcha", message: "页面出现安全验证，已停止。"};
-  if (!(await ensureListPage())) {
-    return {state: "failed", error_type: "wrong_page",
-      message: "当前不在商机发现列表页（可能停在商机详情页），请让扩展重新打开列表页再执行。"};
-  }
-  const located = await locateCard(targetKey, 2);
-  if (!located.card) {
-    return {state: "needs_review", error_type: "locate_failed",
-      message: `找不到商机「${targetKey}」的提报按钮`};
-  }
-  const clickMode = await trustedOrRealClick(located.card.button);
-  return {state: "ok", message: `已点击「${targetKey}」的提报（${clickMode === "trusted" ? "真实鼠标事件" : "合成点击"}）`,
-    facts: {key: targetKey, clickMode}};
-}
-
-/** 关掉提报面板：关闭按钮 → Escape → 点面板外的遮罩，三级兜底，并验证真的关掉了。
- *  （面板没关掉会让下一个卡片的点击落在遮罩上，连锁失败——这是必须验证的原因。） */
-async function closeTrendPanel(panel, page) {
-  const closed = () => {
-    const scope = panel.scope && panel.scope.isConnected ? panel.scope : null;
-    if (!scope) return true;
-    return !/批量提报/.test(text(scope));
-  };
-  if (panel.drawer) {
-    closeDrawer(panel.drawer);
-    if (await waitFor(closed, 2500)) return;
-    const root = panel.drawer.ownerDocument || document;
-    for (const doc of new Set([root, document])) {
-      doc.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", keyCode: 27, bubbles: true}));
-    }
-    if (await waitFor(closed, 2500)) return;
-    // 最后手段：点面板外的左上角遮罩（用真实点击，合成点击对遮罩无效的场景也覆盖）
-    await trustedOrRealClick((panel.drawer.ownerDocument || document).body);
-    if (await waitFor(closed, 2500)) return;
-  }
-  if (panel.navigated) {
-    history.back();
-    await waitFor(() => location.href === panel.before, 8000);
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    if (page) await gotoPage(page);
-  }
-}
-
-async function readTrendCandidatesBatch({targets = [], waitMs = 900, maxPages = 3}) {
-  // 只读：逐个打开提报面板，读行内商品 ID 与标题，然后关掉；不勾选、不提交
-  if (detectChallenge()) return {state: "failed", error_type: "captcha", message: "页面出现安全验证，已停止。"};
-  if (!(await ensureListPage())) {
-    return {state: "failed", error_type: "wrong_page",
-      message: "当前不在商机发现列表页（可能停在商机详情页），请让扩展重新打开列表页再执行。"};
-  }
-  const wanted = targets.map((item) => (typeof item === "string" ? {key: item} : item))
-    .filter((item) => item && item.key);
-  const results = [];
-  const scanned = [];
-  let previousFirst = "";
-  for (let page = 1; page <= Math.max(1, maxPages); page += 1) {
-    if (page > 1 && !(await gotoPage(page))) break;
-    let cards = await waitCardsReady({expectPage: page, notFirst: page > 1 ? previousFirst : ""});
-    if (!cards.length) break;
-    previousFirst = cards[0].title;
-    scanned.push({page, titles: cards.map((card) => card.title).slice(0, 40)});
-    for (const target of wanted) {
-      if (results.some((item) => item.key === target.key)) continue;
-      const card = findCard(cards, target.key);
-      if (!card) continue;
-      const panel = await openTrendPanel(card);
-      if (!panel.scope) {
-        results.push({key: target.key, items: [], page, issue: "点了「提报」但提报面板没有打开"});
-        continue;
-      }
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-      const detail = readPanelRows(panel.scope);
-      const via = panel.drawer ? "面板" : "提报页";
-      results.push({key: target.key, items: detail.items, page, via, quota: detail.quota,
-        issue: detail.items.length ? "" : `${via}里没有读到商品行`});
-      await closeTrendPanel(panel, page);
-      // 面板开关会让列表重绘，重新取一次卡片节点再继续
-      cards = await waitCardsReady({expectPage: page, timeout: 8000});
-      if (!cards.length) break;
-    }
-    if (results.length >= wanted.length) break;
-  }
-  for (const target of wanted) {
-    if (!results.some((item) => item.key === target.key)) {
-      results.push({key: target.key, items: [], page: 0,
-        issue: `翻了 ${Math.max(1, maxPages)} 页也没找到这个商机卡片：候选是上一次读取的，页面内容可能已经变了，请先重新「读取清单」`});
-    }
-  }
-  const found = results.reduce((sum, item) => sum + item.items.length, 0);
-  const viaPages = scanned.length;
-  return {
-    state: "ok",
-    message: `翻了 ${viaPages} 页，读了 ${results.length} 个商机，共 ${found} 条可提报商品行`,
-    facts: {targets: results, scanned},
-  };
-}
-
-/** 提报一个商机：定位卡片 → 打开提报面板 → 勾选要提报的商品 → 点一次「批量提报」。
- *  业务口径以平台为准：面板里列出的就是该商机可提报的商品，按 titles 认（面板常常不显示商品ID），
- *  认不到 titles 就取前 limit 行；面板默认可能已全选，超量的要取消勾选。 */
-async function submitTrend({targetKey, titles = [], limit = 5, confirmSubmit = true, maxPages = 3}) {
-  if (detectChallenge()) return {state: "failed", error_type: "captcha", message: "页面出现安全验证，已停止。"};
-  if (!(await ensureListPage())) {
-    return {state: "failed", error_type: "wrong_page",
-      message: "当前不在商机发现列表页（可能停在商机详情页），请让扩展重新打开列表页再执行。"};
-  }
-  const located = await locateCard(targetKey, maxPages);
-  const card = located.card;
-  if (!card) {
-    return {state: "needs_review", error_type: "locate_failed",
-      message: `当前页 / 翻页 / 关键词搜索都没找到商机「${targetKey}」：可能已下架或已被提报，请重新「读取清单」核对。`};
-  }
-  if (SUBMITTED_MARK.test(card.container.textContent || "")) {
-    return {state: "submitted", message: `商机「${targetKey}」显示已提报，跳过重复提报。`};
-  }
-  const panel = await openTrendPanel(card);
-  if (!panel.scope) {
-    return {state: "needs_review", error_type: "locate_failed",
-      message: "点了「提报」但提报面板没有打开，未提交。"};
-  }
-  const scope = panel.scope;
-  const pageNo = located.page || currentPageNo();
-  const cap = Math.max(1, Number(limit) || 5);
-  await waitPanelRows(scope, 9000); // 等行渲染稳定再动手，否则会“勾了 0 行”
-  const all = eligibleRows(scope);
-  const usable = all.filter((row) => !row.disabled);
-  const panelDetail = readPanelRows(scope);
-  if (!all.length) {
-    // 面板结构解析不出来也没关系：平台默认已经把可提报商品勾上了，直接按默认选中提报，
-    // 并把「您已选择 N 条数据」这个现成计数写进回执。
-    const preSelected = Number(panelDetail.selectedRaw || 0);
-    const looseBatch = Array.from(scope.querySelectorAll("button, [role='button'], .next-btn, span"))
-      .find((node) => visible(node) && (node.textContent || "").trim() === "批量提报");
-    if (!looseBatch) {
-      await closeTrendPanel(panel, pageNo);
-      return {state: "needs_review", error_type: "locate_failed",
-        message: `提报面板已打开，但里面既没有复选框也没有「批量提报」按钮，读不到商品数量：${panelDiagnostics()}`};
-    }
-    if (!confirmSubmit) {
-      return {state: "needs_review",
-        message: `面板已打开，平台默认已选 ${preSelected || "若干"} 条，等待运营确认提交。`};
-    }
-    looseBatch.click();
-    const looseOutcome = await waitFor(() => {
-      const body = text(document.body);
-      const hit = body.match(/[^。\n]{0,40}(提报成功|提交成功|已提交|操作成功|提报失败|提交失败|提报商品数超过|超出额度|额度不足)[^。\n]{0,40}/);
-      return hit ? hit[0].trim() : null;
-    }, 15000);
-    const looseFailed = looseOutcome && /失败|超过|超出|不足/.test(looseOutcome);
-    await closeTrendPanel(panel, pageNo);
-    return {
-      state: looseFailed ? "failed" : looseOutcome ? "submitted" : "needs_review",
-      error_type: looseFailed ? "readback_failed" : "",
-      message: (looseOutcome ? `提报成功（按面板默认勾选）：${looseOutcome.slice(0, 120)}`
-        : "已点「批量提报」（按面板默认勾选），未抓到结果提示，请在页面核对。")
-        + `；面板显示已选 ${preSelected || "未知"} 条`
-        + (panelDetail.quota ? `；提交前额度剩余 ${panelDetail.quota} 件` : ""),
-      count: preSelected,
-    };
-  }
-  // 先按台账里读到的商品标题认，认不到就按顺序取前 limit 行
-  const wanted = [];
-  for (const title of titles) {
-    const key = String(title || "").trim();
-    if (!key) continue;
-    const hit = usable.find((row) => !wanted.includes(row) && row.title
-      && (row.title.includes(key) || key.includes(row.title)));
-    if (hit) wanted.push(hit);
-    if (wanted.length >= cap) break;
-  }
-  for (const row of usable) {
-    if (wanted.length >= cap) break;
-    if (!wanted.includes(row)) wanted.push(row);
-  }
-  if (!usable.length) {
-    // 行都在但都已提报：不必再点
-    await closeTrendPanel(panel, pageNo);
-    return {state: "needs_review", error_type: "locate_failed",
-      message: `面板里 ${all.length} 行商品都显示已提报/不可选，本次跳过。`};
-  }
-  const targets = wanted.slice(0, cap);
-  // 面板默认可能已全选：目标之外的行要取消，否则会多提
-  let unchecked = 0;
-  for (const row of all) {
-    if (targets.includes(row) || !row.checked) continue;
-    await toggleBox(row.box);
-    unchecked += 1;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  let checked = 0;
-  for (const row of targets) {
-    if (!isChecked(row.box)) await toggleBox(row.box);
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    if (isChecked(row.box)) checked += 1;
-  }
-  const detail = readPanelRows(scope);
-  const label = `已勾选 ${checked}/${targets.length} 个商品（面板共 ${all.length} 行`
-    + `${unchecked ? `，取消多选 ${unchecked} 行` : ""}）`;
-  if (!checked) {
-    await closeTrendPanel(panel, pageNo);
-    return {state: "failed", error_type: "locate_failed",
-      message: `${label}：勾选框点不动，可能在页面重绘中，未提交。`};
-  }
-  const batchButton = Array.from(scope.querySelectorAll("button, [role='button'], .next-btn"))
-    .find((node) => visible(node) && (node.textContent || "").trim() === "批量提报");
-  if (!batchButton) {
-    await closeTrendPanel(panel, pageNo);
-    return {state: "needs_review", error_type: "locate_failed",
-      message: `${label}，但没找到「批量提报」按钮，未提交。`};
-  }
-  if (!confirmSubmit) {
-    return {state: "needs_review", message: `${label}，等待运营在页面上确认提交。`};
-  }
-  const quotaNote = detail.quota ? `；提交前额度剩余 ${detail.quota} 件` : "";
-  batchButton.click();
-  const outcome = await waitFor(() => {
-    const body = text(document.body);
-    const hit = body.match(/[^。\n]{0,40}(提报成功|提交成功|已提交|操作成功|提报失败|提交失败|提报商品数超过|超出额度|额度不足)[^。\n]{0,40}/);
-    return hit ? hit[0].trim() : null;
-  }, 15000);
-  const failed = outcome && /失败|超过|超出|不足/.test(outcome);
-  await closeTrendPanel(panel, pageNo);
-  return {
-    state: failed ? "failed" : outcome ? "submitted" : "needs_review",
-    error_type: failed ? "readback_failed" : "",
-    message: (outcome ? `提报 ${checked} 个商品：${outcome.slice(0, 120)}`
-      : `已点击批量提报，未抓到结果提示，请在页面核对 ${checked} 个商品。`) + label + quotaNote,
-    receipt: "",
-  };
-}
-
 function findSignupEntries() {
   const ENTRY_TEXTS = ["去报名", "重新报名"];
   return Array.from(document.querySelectorAll("a, span, button, div"))
@@ -1692,8 +1068,8 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
   if (!message || typeof message.type !== "string") return false;
   const handlers = {
     inspect, attachMedia, fillCaption, submit, probePage,
-    discoverTrends, readTrendCandidatesBatch, submitTrend, discoverNewProducts,
-    enrollNewProduct, bulkEnroll, clickTrendSubmit, probeSubmitFlow,
+    discoverTrends, discoverNewProducts,
+    enrollNewProduct, bulkEnroll, probeSubmitFlow,
   };
   const handler = handlers[message.type];
   if (!handler) return false;

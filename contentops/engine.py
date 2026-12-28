@@ -639,7 +639,7 @@ def rpa_info():
 
 
 def claim_rpa(connection, client="extension", shop_id=None, lane=None, exclude_products=(),
-              exact_images=False):
+              exact_images=False, trend_binding=False):
     rpa_heartbeat(client)
     # 被中断的任务不要马上重新派：执行端可能还卡在里面，重复派只会反复卡死。
     stale = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat(timespec="seconds")
@@ -672,6 +672,10 @@ def claim_rpa(connection, client="extension", shop_id=None, lane=None, exclude_p
                     + ",".join("?" * len(products)) + ")")
         excl_args = products
     capability_sql = "" if exact_images else " AND NOT COALESCE(json_extract(payload,'$.require_exact_images'),0)"
+    # 心跳版本属于最后一个连接的浏览器。分派时还要检查实际领单端。
+    if not trend_binding:
+        capability_sql += (" AND action NOT IN ('opportunity_api_submit','opportunity_submit',"
+                           "'opportunity_api_discover','opportunity_discover','opportunity_analyze')")
     row = connection.execute(
         # 任务的默认店铺是 local（中台没指定店铺时），任何执行端都能领，否则这些任务会一直排队
         "SELECT * FROM rpa_queue WHERE (status='queued' OR (status='waiting_review'"
@@ -747,10 +751,11 @@ def enqueue_discover(connection, shop_id, module, keywords="", sort_by="", pages
     return rpa_id
 
 
-def enqueue_analyze(connection, shop_id, module, keys, max_pages=3):
-    """让扩展逐个趋势打开提报抽屉读出可提报商品（只读，不勾选不提交），供中台做标题匹配。"""
+def enqueue_analyze(connection, shop_id, module, keys, max_pages=3, *, batch_id):
+    """只读复查当前批次指定商机的商品。"""
     rpa_id = uuid4().hex
-    payload = {"module": module, "shop_id": shop_id, "targets": keys[:40], "max_pages": max(1, min(10, int(max_pages or 3)))}
+    payload = {"module": module, "shop_id": shop_id, "targets": keys[:40], "batch_id": batch_id,
+               "max_pages": max(1, min(10, int(max_pages or 3)))}
     connection.execute(
         "INSERT INTO rpa_queue VALUES (?, '', ?, 'opportunity_analyze', ?, 'queued', NULL, '', '{}', ?, ?)",
         (rpa_id, shop_id, json.dumps(payload, ensure_ascii=False), db.now(), db.now()))
@@ -2892,7 +2897,7 @@ def _finish_main_video(connection, row, result):
 
 
 def finish_rpa(connection, rpa_id, result):
-    row = connection.execute("SELECT * FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone()
+    row = connection.execute("SELECT rowid AS queue_seq, * FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone()
     if row is None:
         return False, "找不到该 RPA 任务"
     if row["action"] == "probe_module":
@@ -2968,9 +2973,11 @@ def finish_rpa(connection, rpa_id, result):
         connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
                            ("done" if state != "failed" else "failed",
                             json.dumps(_trim_result(result), ensure_ascii=False)[:12000], db.now(), rpa_id))
+        if state != "ok" or not payload.get("batch_id"):
+            return True, "匹配未成功或批次信息缺失，未更新商品。"
         matched_trends, total, missing = submissions.apply_matches(
             connection, row["shop_id"], payload.get("module") or "opportunity",
-            (result or {}).get("facts") or result or {})
+            (result or {}).get("facts") or {}, batch_id=payload["batch_id"])
         message = str((result or {}).get("message") or "")
         db.log(connection, row["shop_id"], "rpa", "匹配候选商品", "成功" if state != "failed" else "失败",
                detail=f"{matched_trends} 个商机有可提报商品，共 {total} 件；{missing} 个没读到。{message}"[:400])
@@ -3010,22 +3017,29 @@ def finish_rpa(connection, rpa_id, result):
         return ok, message
     if row["action"] in ("opportunity_discover", "newproduct_discover", "opportunity_api_discover"):
         module = "opportunity" if row["action"] != "newproduct_discover" else "newproduct"
-        state = str((result or {}).get("state") or "failed")
-        connection.execute("UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
-                           ("done" if state != "failed" else "failed",
-                            json.dumps(_trim_result(result), ensure_ascii=False)[:12000], db.now(), rpa_id))
-        rows = (result or {}).get("facts", {}).get("items") or []
-        added, updated = submissions.upsert_candidates(connection, row["shop_id"], module, rows,
-                                                       batch_id=row["created_at"])
-        # 读取清单时顺带把每个商机面板里的商品一起读回来了，直接写成匹配结果（平台配对，不再二次筛）
-        matched_trends, matched_items, missing = submissions.apply_panel_items(
-            connection, row["shop_id"], module, rows)
+        rows = ((result or {}).get("facts") or {}).get("items")
+        ok = (result or {}).get("state") == "ok" and isinstance(rows, list)
+        # 存摘要，避免截断大清单后 result 变成非法 JSON。商品明细在 submissions。
+        summary = {**(result or {}), "facts": {"count": len(rows) if ok else 0}}
+        changed = connection.execute(
+            "UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=? AND status IN ('queued','claimed')",
+            ("done" if ok else "failed", json.dumps(summary, ensure_ascii=False), db.now(), rpa_id)).rowcount
+        if not changed:
+            return True, "已处理或已取消的读取任务"
         message = str((result or {}).get("message") or "")
+        if not ok:
+            db.log(connection, row["shop_id"], "rpa", "读取清单", "失败", detail=message[:400])
+            return True, "读取失败，未更新清单。" + message[:180]
+        batch_id = f"{row['created_at']}#{row['queue_seq']:012d}"
+        added, updated = submissions.upsert_candidates(connection, row["shop_id"], module, rows,
+                                                       batch_id=batch_id)
+        matched_trends, matched_items, missing = submissions.apply_panel_items(
+            connection, row["shop_id"], module, rows, batch_id=batch_id)
         detail = f"新增 {added} 条，已知 {updated} 条。{message}"
         if matched_trends or missing:
             detail += f" 面板配对：{matched_trends} 个商机共 {matched_items} 件商品，{missing} 个没有商品。"
         db.log(connection, row["shop_id"], "rpa", f"读取清单 · {const.MODULE_LABEL.get(module, module)}",
-               "成功" if state != "failed" else "失败", detail=detail[:400])
+               "成功", detail=detail[:400])
         return True, (f"读取完成：新增 {added} 条候选，已知 {updated} 条"
                       + (f"，{matched_trends} 个商机读到 {matched_items} 件可提报商品" if matched_trends else "")
                       + f"。{message}")[:220]

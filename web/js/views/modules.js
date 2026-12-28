@@ -21,6 +21,7 @@ let handler = null;
 
 export async function render(root, ctx) {
   const data = await ws.modules();
+  if (!root.isConnected) return;
   cache = {
     modules: data.modules || [],
     metrics: data.metrics || [],
@@ -334,6 +335,7 @@ function batchShop(ctx) {
 }
 
 async function openSubmitPanel(module, label, ctx) {
+  if (!ctx.state.shop && !ctx.state.overview) await ctx.refreshShell();
   const shop = batchShop(ctx);
   const selected = new Set();
   let pollTimer = null;
@@ -346,10 +348,18 @@ async function openSubmitPanel(module, label, ctx) {
   const manualCounts = {};   // 运营手填的「本次提报件数」，key=submission_id
   // 打开面板不展示上一次的历史台账：必须手动点「接口读取清单」重新读一遍
   let loaded = false;
-  const panel = drawer.open({title: `${label} · 提报面板`, subtitle: "读取中…", body: '<div class="skeleton" style="height:200px"></div>'});
+  const panel = drawer.open({title: `${label} · 提报面板`, subtitle: "读取中…",
+    body: '<div><div class="skeleton" style="height:200px"></div></div>'}).firstElementChild;
+  const active = () => panel.isConnected && !document.getElementById("drawer").hidden;
+  let refreshSeq = 0;
+  let displayedBatch = "";
+  let reading = false;
 
   const refresh = async () => {
+    if (!active() || reading) return;
+    const seq = ++refreshSeq;
     const data = await ws.submissions(module, shop);
+    if (!active() || seq !== refreshSeq) return;
     const defaults = data.filter_defaults || {};
     if (keyword === null) keyword = String(defaults.keywords || "");
     if (!sortBy) sortBy = String(defaults.sort_by || "需求热度");
@@ -358,14 +368,27 @@ async function openSubmitPanel(module, label, ctx) {
     const stats = data.stats || {};
     const quota = stats.quota || {};
     const limits = data.limits || {};
+    const job = data.discover_job;
+    if (module === "opportunity" && job && job.status !== "done") loaded = false;
     const rows = loaded ? (data.rows || []) : [];
+    const batch = rows[0]?.batch_id || "";
+    if (batch !== displayedBatch) {
+      selected.clear();
+      Object.keys(manualCounts).forEach((id) => delete manualCounts[id]);
+      displayedBatch = batch;
+    }
     const platformQuota = data.platform_quota || {};
     const needle = module === "opportunity" ? keyword.trim().toLowerCase() : "";
     const visibleRows = needle
       ? rows.filter((row) => [row.target_label, row.target_key, row.item_id]
         .some((value) => String(value || "").toLowerCase().includes(needle)))
       : rows;
-    const candidates = visibleRows.filter((row) => row.status === "candidate");
+    const selectable = (row) => Number(row.match_count) > 0 && !["queued", "submitting"].includes(row.status)
+      && (module !== "opportunity" || (row.opportunity_id && batch && row.batch_id === batch));
+    const eligible = new Set(visibleRows.filter(selectable).map((row) => row.submission_id));
+    for (const id of selected) if (!eligible.has(id)) selected.delete(id);
+    const candidates = visibleRows.filter((row) => row.status === "candidate"
+      && (module !== "opportunity" || selectable(row)));
     const waiting = visibleRows.filter((row) => row.status === "queued");
     const running = visibleRows.filter((row) => row.status === "submitting");
     document.getElementById("drawer-subtitle").textContent =
@@ -392,7 +415,7 @@ async function openSubmitPanel(module, label, ctx) {
       ${module === "opportunity" ? `<div class="notice">商机与商品直接走平台接口读取（<span class="mono">opportunity.list.query</span> /
         <span class="mono">related.item.list.query</span>），提报走 <span class="mono">item.report</span>，不再点页面。
         <strong>每次打开面板都不显示上一次的台账，点「接口读取清单」重新读一遍</strong>；
-        「可提报」= 该商机当前还能报的商品数（已扣掉已提报的）；
+        「可提报」只计入已核对商机 ID 和商品匹配关系的商品，提交前会再次向平台核对；
         「本次提报」可以逐行手填，或用上面的「本次提报数量」批量设，想报多少填多少
         （平台单次调用上限 50 件，超出的由后台自动拆成多批）。
         今日已提报按真实提交时间统计，商机额度按商机个数算。</div>
@@ -442,9 +465,7 @@ async function openSubmitPanel(module, label, ctx) {
           label: "",
           render: (row) => {
             // 只要有可提报商品就能再勾选提报（已提报的商机可能还有剩余商品）
-            const selectable = Number(row.match_count) > 0
-              && !["queued", "submitting"].includes(row.status);
-            if (!selectable) return '<span class="dim">—</span>';
+            if (!selectable(row)) return '<span class="dim">—</span>';
             return `<input type="checkbox" data-pick="${esc(row.submission_id)}" ${selected.has(row.submission_id) ? "checked" : ""}>`;
           },
         },
@@ -466,7 +487,7 @@ async function openSubmitPanel(module, label, ctx) {
             align: "right",
             render: (row) => {
               const max = Math.max(0, Number(row.match_count) || 0);
-              if (!max) return '<span class="dim">—</span>';
+              if (!selectable(row)) return '<span class="dim">—</span>';
               const preset = manualCounts[row.submission_id];
               const value = preset === undefined
                 ? Math.min(Number(limits.opportunity_per_trend || 10), max)
@@ -601,6 +622,16 @@ async function openSubmitPanel(module, label, ctx) {
       }
     };
     panel.onchange = async (event) => {
+      const pick = event.target.closest("[data-pick]");
+      if (pick) {
+        if (pick.checked) selected.add(pick.dataset.pick);
+        else selected.delete(pick.dataset.pick);
+        refreshSelLabel();
+        const submitButton = panel.querySelector('[data-panel="submit"]');
+        submitButton.disabled = selected.size === 0;
+        submitButton.classList.toggle("btn-primary", selected.size > 0);
+        return;
+      }
       if (event.target.id === "trend-sort") sortBy = event.target.value;
       else if (event.target.id === "trend-pages") pages = Number(event.target.value) || 2;
       else if (event.target.id === "trend-read-products") {
@@ -612,32 +643,9 @@ async function openSubmitPanel(module, label, ctx) {
 
     // Shift+点击区间多选（2026-12-22）：和视频仓库那套一致；区间里的其它框由 shiftRange 改
     // checked 并补发 change，所以选中集合要挂在 change 上收（onclick 只管被点的那一个）。
-    panel.addEventListener("change", (event) => {
-      const pick = event.target.closest("[data-pick]");
-      if (!pick) return;
-      if (pick.checked) selected.add(pick.dataset.pick);
-      else selected.delete(pick.dataset.pick);
-      refreshSelLabel();
-      const submitButton = panel.querySelector('[data-panel="submit"]');
-      if (submitButton) {
-        submitButton.disabled = selected.size === 0;
-        submitButton.classList.toggle("btn-primary", selected.size > 0);
-      }
-    });
     shiftRange(panel, "[data-pick]");
     panel.onclick = async (event) => {
-      const pick = event.target.closest("[data-pick]");
-      if (pick) {
-        if (pick.checked) selected.add(pick.dataset.pick);
-        else selected.delete(pick.dataset.pick);
-        refreshSelLabel();
-        const submitButton = panel.querySelector('[data-panel="submit"]');
-        if (submitButton) {
-          submitButton.disabled = selected.size === 0;
-          submitButton.classList.toggle("btn-primary", selected.size > 0);
-        }
-        return;
-      }
+      if (reading || event.target.closest("[data-pick]")) return;
       const review = event.target.closest("[data-review]");
       if (review) {
         try {
@@ -779,7 +787,12 @@ async function openSubmitPanel(module, label, ctx) {
           if (!finished && state) state.textContent = "回查还没回来，点「执行日志」看任务状态";
         } else if (button.dataset.panel === "api") {
           // 手动重读：读完才展示台账（打开面板时不显示历史）
-          loaded = true;
+          reading = true;
+          loaded = false;
+          ++refreshSeq;
+          clearTimeout(pollTimer);
+          clearTimeout(keywordTimer);
+          panel.querySelectorAll("input,button").forEach((el) => { el.disabled = true; });
           selected.clear();
           Object.keys(manualCounts).forEach((key) => delete manualCounts[key]);
           if (state) state.textContent = "接口读取中：后台直连平台接口（列表翻 3 页 + 每个商机的商品，约 30 秒）…";
@@ -788,14 +801,19 @@ async function openSubmitPanel(module, label, ctx) {
           let done = false;
           for (let attempt = 0; attempt < 120 && !done; attempt += 1) {
             await new Promise((resolve) => setTimeout(resolve, 1500));
+            if (!active()) return;
             let latest = null;
             try {
               latest = await ws.submissions(module, shop);
             } catch { continue; }
+            if (!active()) return;
+            const job = latest.discover_job || {};
+            if (job.rpa_id !== created.probe_id) throw new Error("读取任务已变化，请刷新台账核对最新批次。");
+            if (job.status === "cancelled") throw new Error("本次读取已取消。");
+            if (job.status !== "done" && job.status !== "failed") continue;
             const rowsNow = latest.rows || [];
             const matchedNow = rowsNow.filter((row) => Number(row.match_count) > 0).length;
-            const job = latest.discover_job || {};
-            if (state) state.textContent = `接口读取中… 候选 ${rowsNow.length} 条，有商品的商机 ${matchedNow} 个`;
+            loaded = job.status === "done";
             if (job.status === "done" || job.status === "failed") {
               done = true;
               const why = String(latest.discover_message || "").slice(0, 220);
@@ -809,6 +827,8 @@ async function openSubmitPanel(module, label, ctx) {
                 : `接口读取失败：${why}`, job.status === "done" && matchedNow ? "ok" : "warn");
             }
           }
+          if (!done) toast("读取尚未完成，稍后刷新台账查看。", "warn");
+          reading = false;
         } else if (button.dataset.panel === "refresh") {
           // 「刷新」也算一次手动读取：允许看当前台账
           loaded = true;
@@ -967,10 +987,12 @@ async function openSubmitPanel(module, label, ctx) {
             toast("先勾选要提报的商机", "warn");
             return;
           }
-          const count = keys ? keys.length : candidates.length;
-          // 运营手填的「本次提报件数」优先；没填的按每商机上限
           const counts = collectCounts();
-          const pickedCounts = keys ? Object.fromEntries(Object.entries(counts).filter(([id]) => keys.includes(id))) : counts;
+          const ids = (keys || candidates.map((row) => row.submission_id))
+            .filter((id) => module !== "opportunity" || (eligible.has(id) && counts[id] > 0));
+          if (!ids.length) return toast("没有可提报的选中商品，请检查本次提报件数", "warn");
+          const count = ids.length;
+          const pickedCounts = Object.fromEntries(Object.entries(counts).filter(([id]) => ids.includes(id)));
           const totalItems = Object.values(pickedCounts).reduce((sum, value) => sum + Number(value || 0), 0);
           if (button.dataset.panel === "all") {
             const ok = await confirmAction(
@@ -983,7 +1005,11 @@ async function openSubmitPanel(module, label, ctx) {
             if (!ok) return;
           }
           const payload = {module, shop, limit: module === "opportunity" ? 50 : 200, counts: pickedCounts};
-          if (keys) {
+          if (!active() || batch !== displayedBatch || reading) return;
+          if (module === "opportunity") {
+            payload.submission_ids = ids;
+            payload.batch_id = batch;
+          } else if (keys) {
             payload.keys = rows.filter((row) => keys.includes(row.submission_id)).map((row) => row.target_key);
           } else if (needle) {
             // 「全部候选提报」也遵守关键词筛选，只提现在看得到的这些
@@ -1001,6 +1027,10 @@ async function openSubmitPanel(module, label, ctx) {
         if (state) state.textContent = "";
       } finally {
         button.disabled = false;
+        if (button.dataset.panel === "api" && reading) {
+          reading = false;
+          await refresh().catch(() => { panel.innerHTML = notice("读取异常，请重新打开提报面板。", "warn"); });
+        }
       }
     };
   };

@@ -14,6 +14,7 @@ let cache = {
 
 export async function render(root, ctx) {
   const data = await ws.insights();
+  if (!root.isConnected) return;
   cache = {
     daily: data.daily || [],
     by_model: data.by_model || [],

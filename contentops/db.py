@@ -268,6 +268,12 @@ CREATE TABLE IF NOT EXISTS rpa_queue (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS rpa_status ON rpa_queue(status, created_at);
+CREATE INDEX IF NOT EXISTS rpa_action_created ON rpa_queue(action, created_at);
+CREATE INDEX IF NOT EXISTS rpa_soutui_run ON rpa_queue(json_extract(payload,'$.buyershow.run_id'), updated_at)
+    WHERE action='soutui_image' AND status IN ('failed','done') AND json_valid(payload);
+-- 商机每行要查最近的派单/接单，避免逐行解析整个历史队列的 JSON。
+CREATE INDEX IF NOT EXISTS rpa_submission ON rpa_queue(json_extract(payload,'$.submission_id'), updated_at DESC)
+    WHERE json_valid(payload) AND json_extract(payload,'$.submission_id') IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS alerts (
     alert_id TEXT PRIMARY KEY,
