@@ -124,30 +124,26 @@ def match_trend_items(trend_title: str, items, mode: str = "strict", threshold: 
 
 
 def pick_precise(items: list, *, limit: int, per_trend: int) -> list:
-    """按标签数降序轮转分配：每个趋势一轮取 1 个商品，直到每趋势上限或总量上限。"""
-    ordered = sorted(
-        [item for item in items if item.get("matched")],
-        key=lambda item: (-(int(item.get("labels") or 0)), int(item.get("index") or 0)),
-    )
-    used, round_of, picked = set(), {}, []
+    """逐轮分配，每轮先处理最高分；若前一件已被占用，按候补分数重新排序。"""
+    used, picked = set(), []
     for round_index in range(per_trend):
-        progressed = False
-        for trend in ordered:
-            if len(picked) >= limit:
+        waiting = [t for t in items if round_index < t.get("cap", per_trend)]
+        before = len(picked)
+        while waiting and len(picked) < limit:
+            options = []
+            for index, trend in enumerate(waiting):
+                candidate = next((row for row in trend["matched"] if row["id"] not in used), None)
+                if candidate:
+                    options.append((-candidate.get("score", 0), -int(trend.get("labels") or 0),
+                                    int(trend.get("index") or 0), index, candidate))
+            if not options:
                 break
-            if round_of.get(trend["key"], 0) != round_index:
-                continue
-            candidate = next((row for row in trend["matched"] if row["id"] not in used), None)
-            if not candidate:
-                continue
+            _, _, _, index, candidate = min(options)
+            trend = waiting.pop(index)
             used.add(candidate["id"])
-            round_of[trend["key"]] = round_index + 1
-            progressed = True
-            picked.append({
-                "key": trend["key"], "label": trend.get("label") or trend["key"],
-                "item_id": candidate["id"], "item_title": candidate["title"],
-            })
-        if not progressed:
+            picked.append({"key": trend["key"], "label": trend.get("label") or trend["key"],
+                           "item_id": candidate["id"], "item_title": candidate["title"]})
+        if len(picked) == before or len(picked) >= limit:
             break
     return picked
 

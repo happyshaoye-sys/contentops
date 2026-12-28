@@ -21,6 +21,8 @@ const calls = [];
 const trend = "白鸭绒短款排骨羽绒服";
 const owner = {opportunityId: "167726277", opportunityTitle: trend, opportunityType: 14};
 let candidates = null;
+const submitted = new Set();
+let quotaData = {quota: 200, used: 67, remaining: 133};
 globalThis.chrome = {
   cookies: {get: async () => ({name: "_m_h5_tk", value: "abcdef123456_1795600000000"})},
 };
@@ -46,10 +48,13 @@ globalThis.fetch = async (url) => {
   }
   if (api === "mtop.alibaba.spo.opportunity.related.item.list.query") {
     const start = (data.pageNo - 1) * data.pageSize;
+    if (data.itemId) return reply({data: {data: candidates.filter((row) => row.itemId === data.itemId)
+      .map((row) => ({...row, reportStatusName: submitted.has(row.itemId) ? "审核中" : "未提报"}))}});
     if (candidates) return reply({ret: ["SUCCESS::调用成功"], data: {
       success: true, data: {data: candidates.slice(start, start + data.pageSize)}}});
     return reply({ret: ["SUCCESS::调用成功"], data: {data: [
-      {...owner, itemId: 1090506359491, itemTitle: "百家好撞色拼接羽绒服", reportStatus: 0, reportStatusName: "未提报", operations: []},
+      {...owner, itemId: 1090506359491, itemTitle: "百家好撞色拼接羽绒服", itemPic: "//img.alicdn.com/item.jpg",
+        reportStatus: -1, reportStatusName: "未提报", operations: []},
       {...owner, itemId: 1085430147946, itemTitle: "百家好轻薄排骨羽绒服", reportStatus: 1, reportStatusName: "审核中",
         operations: [{url: "CANCEL_REPORT", name: "撤销提报"}]},
     ]}});
@@ -62,10 +67,11 @@ globalThis.fetch = async (url) => {
         headers: {}, httpStatusCode: 200,
         msgCode: "OPPORTUNITY_REPORT_QUOTA_EXCEEDED", msgInfo: "本次提报超过今日额度", success: false}});
     }
+    data.itemIds.split(",").forEach((id) => submitted.add(id));
     return reply({ret: ["SUCCESS::调用成功"], data: {data: true, success: true, count}});
   }
   if (api === "mtop.alibaba.spo.opportunity.seller.report.quota.query") {
-    return reply({ret: ["SUCCESS::调用成功"], data: {quota: 200, used: 67, remaining: 133}});
+    return reply({ret: ["SUCCESS::调用成功"], data: {success: true, data: quotaData}});
   }
   return reply({ret: ["FAIL_SYS_API_NOT_FOUNDED::API 不存在"], data: null});
 };
@@ -91,28 +97,44 @@ const detail = await itemsOf("167726277");
 check(detail.items.length === 2, "读到 2 个商品", `${detail.items.length} 个`);
 check(detail.items[0].reported === false, "未提报商品 reported=false");
 check(detail.items[1].reported === true, "有撤销操作的商品视为已提报", detail.items[1].operations.join(","));
+check(detail.items[0].image_url === "https://img.alicdn.com/item.jpg" && !detail.items[1].image_url,
+  "只保留平台商品主图，不补造图片");
 
 // 5) 提报：120 件拆 3 批
 const ids = Array.from({length: 120}, (_, index) => String(1800000000000 + index));
 candidates = ids.map((itemId) => ({...owner, itemId, itemTitle: "羽绒服" + itemId, reportStatusName: "未提报"}));
-const report = await reportItems("167726277", ids, trend, candidates.map((row) => row.itemTitle));
+const report = await reportItems("167726277", ids, trend, candidates.map((row) => row.itemTitle), 200);
 check(report.batches === 3, "120 件拆成 3 批", `${report.batches} 批`);
 check(JSON.stringify(report.results.map((row) => row.count)) === JSON.stringify([50, 50, 20]),
   "每批不超过 50 件", JSON.stringify(report.results.map((row) => row.count)));
 check(report.ok === true, "汇总结果成功");
+check(calls.some(({data}) => data.pageNo === 2 && data.pageSize === 100 && data.itemTitle === "白鸭绒短款排骨"
+  && data.opportunityId === owner.opportunityId), "按商机 ID 和特征词翻页");
+check(calls.filter(({data}) => data.itemId).length === 120 && report.verifiedItemIds.join() === ids.join(),
+  "逐件按 ID 回查提交结果");
 
 // 6) 额度
 const quota = await quotaOf();
 check(quota.remaining === 133 && quota.limit === 200, "读到平台额度", JSON.stringify(quota));
 
 // 7) 业务层失败必须判失败：今日额度超了（mtop ret 仍是 SUCCESS）
+submitted.clear();
+const submitOne = (dailyMax = 150) => reportItems("167726277", ["1800000000001"], trend, ["羽绒服1800000000001"], dailyMax);
+const writes = () => calls.filter(({api}) => api.endsWith(".item.report")).length;
+const before = writes();
+check(!(await submitOne(67)).ok && writes() === before, "本地上限扣除平台已用额度后不够，零写入");
+quotaData = {quota: 200, used: 200, remaining: 0};
+check(!(await submitOne(300)).ok && writes() === before, "最新平台剩余额度为零，零写入");
+quotaData = {quota: 200, remaining: 30};
+check(!(await submitOne()).ok && writes() === before, "平台已用额度缺失，零写入");
+quotaData = {quota: 200, used: 67, remaining: 133};
 globalThis.__quotaExceeded = true;
-const rejected = await reportItems("167726277", ["1800000000001"], trend, ["羽绒服1800000000001"]);
+const rejected = await submitOne();
 check(rejected.ok === false, "额度超了要判失败（不能因为 ret=SUCCESS 就当成成功）",
   `${rejected.msgCode} / ${rejected.msgInfo}`);
 check(rejected.msgCode === "OPPORTUNITY_REPORT_QUOTA_EXCEEDED", "带回平台的 msgCode", rejected.msgCode);
 globalThis.__quotaExceeded = false;
-const okAgain = await reportItems("167726277", ["1800000000001"], trend, ["羽绒服1800000000001"]);
+const okAgain = await submitOne();
 check(okAgain.ok === true, "正常情况仍判成功", JSON.stringify(okAgain.results?.[0]?.data || {}));
 
 console.log();

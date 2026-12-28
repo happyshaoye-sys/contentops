@@ -179,20 +179,16 @@ export function listOpportunities({pageSize = 20, pages = 3} = {}) {
   return pageOpportunityApi({mode: "list", pageSize, pages}, mtopRequest);
 }
 
-export function itemsOf(opportunityId, pageSize = 50, targetKey = "") {
+export function itemsOf(opportunityId, pageSize = 100, targetKey = "") {
   return pageOpportunityApi({mode: "items", opportunityId, pageSize, targetKey}, mtopRequest);
 }
 
-export function reportItems(opportunityId, itemIds, targetKey, productTitles) {
-  return pageOpportunityApi({mode: "report", opportunityId, itemIds, targetKey, productTitles}, mtopRequest);
+export function reportItems(opportunityId, itemIds, targetKey, productTitles, dailyMax) {
+  return pageOpportunityApi({mode: "report", opportunityId, itemIds, targetKey, productTitles,
+    daily_max: dailyMax}, mtopRequest);
 }
 
-const QUOTA_API = "mtop.alibaba.spo.opportunity.seller.report.quota.query";
-
 export async function quotaOf() {
-  const reply = await mtopRequest(QUOTA_API, {opportunityType: OPPORTUNITY_TYPE});
-  const data = (reply.result && reply.result.data) || {};
-  return {limit: Number(data.quota || 0), used: Number(data.used || 0),
-    remaining: Number(data.remaining || 0)};
+  return (await pageOpportunityApi({mode: "quota"}, mtopRequest)).quota;
 }
 

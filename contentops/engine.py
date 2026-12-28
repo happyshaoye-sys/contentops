@@ -639,7 +639,7 @@ def rpa_info():
 
 
 def claim_rpa(connection, client="extension", shop_id=None, lane=None, exclude_products=(),
-              exact_images=False, trend_binding=False):
+              exact_images=False, trend_binding=False, trend_precise=False):
     rpa_heartbeat(client)
     # 被中断的任务不要马上重新派：执行端可能还卡在里面，重复派只会反复卡死。
     stale = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat(timespec="seconds")
@@ -674,6 +674,11 @@ def claim_rpa(connection, client="extension", shop_id=None, lane=None, exclude_p
     capability_sql = "" if exact_images else " AND NOT COALESCE(json_extract(payload,'$.require_exact_images'),0)"
     # 心跳版本属于最后一个连接的浏览器。分派时还要检查实际领单端。
     if not trend_binding:
+        capability_sql += (" AND action NOT IN ('opportunity_api_submit','opportunity_submit',"
+                           "'opportunity_api_discover','opportunity_discover','opportunity_analyze')")
+    # 2026-12-28：领单端还要带 trend_precise=1（3.78.74 起：提报回执逐条按 ID 复核、分页读 100、
+    # 带 daily_max 额度校验）。旧扩展只会用旧协议 → 不让它领商机类任务。
+    if not trend_precise:
         capability_sql += (" AND action NOT IN ('opportunity_api_submit','opportunity_submit',"
                            "'opportunity_api_discover','opportunity_discover','opportunity_analyze')")
     row = connection.execute(

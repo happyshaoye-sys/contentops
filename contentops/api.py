@@ -4449,7 +4449,8 @@ def rpa_next():
     with db.connect() as connection:
         item = engine.claim_rpa(connection, client, shop, lane=lane, exclude_products=exclude,
                                exact_images=request.args.get("exact_images") == "1",
-                               trend_binding=request.args.get("trend_binding") == "1")
+                               trend_binding=request.args.get("trend_binding") == "1",
+                               trend_precise=request.args.get("trend_precise") == "1")
         if item is None:
             return jsonify(item=None, queued=0)
     base = request.host_url.rstrip("/")

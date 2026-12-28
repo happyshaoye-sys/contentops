@@ -14536,6 +14536,7 @@ async function runDiscover(item, config, payload) {
           Object.assign(row, await readOpportunityPanel(row, tab.id));
         }
       }
+      result.facts.quota = await quotaOf() || (await runPageApi(tab.id, {mode: "quota"})).quota;
     }
     await report(config, item.rpa_id, {
       state: result.state === "failed" ? "failed" : "ok",
@@ -14554,9 +14555,10 @@ async function runDiscover(item, config, payload) {
 function opportunityPanel(detail) {
   const rows = (detail.items || []).map((entry) => ({
     id: entry.itemId, title: entry.title, opportunity_id: entry.opportunityId,
-    disabled: false, reported: Boolean(entry.reported), status: entry.reportStatusName || "",
+    image_url: entry.image_url || "", disabled: Boolean(entry.disabled),
+    reported: Boolean(entry.reported), status: entry.reportStatusName || "",
   }));
-  const pending = rows.filter((row) => !row.reported).length;
+  const pending = rows.filter((row) => !row.reported && !row.disabled).length;
   return {
     panel_opportunity_id: detail.panelOpportunityId || detail.opportunityId || "",
     panel_items: rows, panel_total: rows.length, panel_count: pending,
@@ -14567,7 +14569,7 @@ function opportunityPanel(detail) {
 // 页面筛选和台账补读均按商机 ID 请求，禁止从默认勾选、其他标签页或近似标题推断商品。
 async function readOpportunityPanel(row, tabId) {
   if (!row.key || !row.opportunity_id) return opportunityPanel({error: "缺少趋势名或商机 ID"});
-  let detail = await itemsOf(row.opportunity_id, 50, row.key);
+  let detail = await itemsOf(row.opportunity_id, 100, row.key);
   if (detail.unavailable) {
     const id = tabId || (await ensureTab(PAGE_URLS.opportunity)).id;
     detail = await runPageApi(id, {mode: "items", opportunityId: row.opportunity_id, targetKey: row.key});
@@ -14636,7 +14638,7 @@ async function runApiStatus(item, config, payload) {
     let source = "bg";
     try {
       for (const opportunityId of ids) {
-        const detail = await itemsOf(opportunityId);
+        const detail = await itemsOf(opportunityId, 50);
         if (detail.error) throw new Error(detail.error);
         const counts = {};
         const reasons = [];
@@ -14662,7 +14664,7 @@ async function runApiStatus(item, config, payload) {
       source = "page";
       const outcome = await runPageApi(tab.id, {mode: "status", opportunityIds: ids});
       rows = outcome.rows || [];
-      quota = outcome.quota || {};
+      quota = outcome.quota;
     }
     const summary = rows.map((row) => {
       const text = Object.entries(row.counts || {}).map(([name, count]) => `${name}${count}`).join("/");
@@ -14671,7 +14673,8 @@ async function runApiStatus(item, config, payload) {
     await report(config, item.rpa_id, {
       state: "ok",
       message: `审核状态回查完成（${source === "bg" ? "后台直连" : "页面注入"}）：${rows.length} 个商机；`
-        + `平台额度 已用 ${quota.used || 0}/${quota.limit || 0}，剩余 ${quota.remaining || 0} 件。${summary.slice(0, 260)}`,
+        + (quota ? `平台额度 已用 ${quota.used}/${quota.limit}，剩余 ${quota.remaining} 件。` : "未读取到平台额度。")
+        + summary.slice(0, 260),
       facts: {rows, quota},
     });
   } catch (error) {
@@ -14697,7 +14700,7 @@ async function runApiDiscover(item, config, payload) {
       bgTried = listed.tried || [];
       if (listed.rows.length) {
         for (const row of listed.rows.slice(0, maxCards)) {
-          const detail = readProducts ? await itemsOf(row.opportunityId, 50, row.name) : {items: [], error: ""};
+          const detail = readProducts ? await itemsOf(row.opportunityId, 100, row.name) : {items: [], error: ""};
           bgRows.push({key: row.name, opportunityId: row.opportunityId, labels: row.labels,
             panelOpportunityId: detail.opportunityId || "", page: row.page,
             cover: row.cover || "", pics: row.pics || [], desc: row.desc || "",
@@ -14752,7 +14755,8 @@ async function runApiDiscover(item, config, payload) {
         + `读到 ${items.length} 个商机，共 ${total} 件未提报商品`
         + (outcome.moduleType ? `（moduleType=${outcome.moduleType}）` : "")
         + (bgRows.length ? "" : `；后台直连失败原因：${bgError}`),
-      facts: {items, api: outcome.api, tried: outcome.tried, log: outcome.log, source},
+      facts: {items, api: outcome.api, tried: outcome.tried, log: outcome.log, source,
+        quota: source === "bg" ? await quotaOf() : outcome.quota},
     });
   } catch (error) {
     await report(config, item.rpa_id, {
@@ -14776,7 +14780,7 @@ async function runApiSubmit(item, config, payload) {
     let outcome = null;
     let source = "bg";
     try {
-      outcome = await reportItems(payload.opportunity_id, itemIds, payload.target_key, payload.product_titles);
+      outcome = await reportItems(payload.opportunity_id, itemIds, payload.target_key, payload.product_titles, payload.daily_max);
     } catch (error) {
       outcome = {ok: false, error: String(error && error.message || error).slice(0, 120)};
     }
@@ -14787,34 +14791,34 @@ async function runApiSubmit(item, config, payload) {
       await new Promise((resolve) => setTimeout(resolve, 1500));
       source = "page";
       outcome = await runPageApi(tab.id, {mode: "report",
-        opportunityId: payload.opportunity_id, itemIds, targetKey: payload.target_key, productTitles: payload.product_titles});
+        opportunityId: payload.opportunity_id, itemIds, targetKey: payload.target_key, productTitles: payload.product_titles,
+        daily_max: payload.daily_max});
     }
-    const success = outcome.ok === true && outcome.verified === true && outcome.total === itemIds.length;
-    let quota = {limit: 0, used: 0, remaining: 0};
-    if (outcome.verified) {
-      try { quota = await quotaOf(); } catch { /* 额度查不到不影响回执 */ }
-    }
-    const reason = outcome.msgInfo || outcome.msgCode || outcome.error || "未收到经核验的完整回执";
+    const verifiedItemIds = outcome.verifiedItemIds || [];
+    const success = outcome.ok === true && outcome.verified === true && outcome.total === itemIds.length
+      && verifiedItemIds.length === itemIds.length && itemIds.every((id, i) => id === verifiedItemIds[i]);
+    const quota = outcome.quota || null;
+    const reason = outcome.error || outcome.msgInfo || outcome.msgCode || "未收到经核验的完整回执";
     const message = success
       ? `接口提报成功：${outcome.total || itemIds.length} 个商品 → 商机 ${payload.target_key || payload.opportunity_id}`
         + (Number(outcome.batches) > 1 ? `（平台单次上限 50 件，已自动拆成 ${outcome.batches} 批）` : "")
         + `（${source === "bg" ? "后台直连" : "页面注入"}）`
-        + (quota.limit ? `；平台额度剩余 ${quota.remaining}/${quota.limit} 件` : "")
+        + (quota ? `；平台额度剩余 ${quota.remaining}/${quota.limit} 件` : "")
       : `接口提报失败：${reason}`
         + `（本次计划 ${itemIds.length} 件，未确认全部成功`
-        + (quota.limit ? `；平台额度剩余 ${quota.remaining}/${quota.limit} 件` : "") + `）`;
+        + (quota ? `；平台额度剩余 ${quota.remaining}/${quota.limit} 件` : "") + `）`;
+    const exhausted = outcome.msgCode === "OPPORTUNITY_REPORT_QUOTA_EXCEEDED";
     await report(config, item.rpa_id, {
-      state: success ? "submitted" : outcome.verified ? "failed" : "needs_review",
-      error_type: success ? "" : !outcome.verified ? "trend_binding_failed" : (outcome.msgCode === "OPPORTUNITY_REPORT_QUOTA_EXCEEDED"
-        ? "quota_exceeded" : "api_report_failed"),
+      state: success ? "submitted" : exhausted && !verifiedItemIds.length ? "failed" : "needs_review",
+      error_type: success ? "" : exhausted ? "quota_exceeded" : outcome.batches ? "receipt_unconfirmed" : "trend_binding_failed",
       message,
-      facts: {response: outcome.results || outcome.result || null, itemIds,
-        targetKey: payload.target_key, verified: outcome.verified === true,
+      facts: {response: outcome.results || outcome.result || null, itemIds, verifiedItemIds,
+        targetKey: payload.target_key, verified: success,
         opportunityId: payload.opportunity_id, source, msgCode: outcome.msgCode || "", quota},
     });
   } catch (error) {
     await report(config, item.rpa_id, {
-      state: "failed", error_type: "api_failed",
+      state: "needs_review", error_type: "receipt_unconfirmed",
       message: `接口提报异常：${String(error.message || error).slice(0, 200)}`,
     });
   }
@@ -14850,7 +14854,7 @@ async function runAnalyze(item, config, payload) {
       state: count ? "ok" : "failed",
       error_type: count ? "" : "trend_binding_failed",
       message: "已核对 " + count + "/" + targets.length + " 个商机，未核对的商品不回填",
-      facts: {targets, batch_id: payload.batch_id},
+      facts: {targets, batch_id: payload.batch_id, quota: await quotaOf()},
     });
   } catch (error) {
     await report(config, item.rpa_id, {
@@ -14923,7 +14927,7 @@ async function pollLane(lane, force = false) {
     if (!config.autoRun && !force) return {busy: false, lane, disabled: true};
     const others = otherProducts(lane);
     const payload = await request(config,
-      `/api/rpa/next?shop_id=${encodeURIComponent(config.shopId)}&client=extension&lane=${lane}&exact_images=1&trend_binding=1`
+      `/api/rpa/next?shop_id=${encodeURIComponent(config.shopId)}&client=extension&lane=${lane}&exact_images=1&trend_binding=1&trend_precise=1`
       + (others.length ? `&exclude_products=${encodeURIComponent(others.join(","))}` : ""));
     if (!payload.item) return {busy: false, lane, item: null};
     claimed = payload.item;

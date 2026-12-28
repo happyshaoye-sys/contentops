@@ -185,6 +185,7 @@ export function pageOpportunityApi(payload, directRequest) {
   const listApi = "mtop.alibaba.spo.opportunity.list.query";
   const itemApi = "mtop.alibaba.spo.opportunity.related.item.list.query";
   const reportApi = "mtop.alibaba.spo.opportunity.item.report";
+  const quotaApi = "mtop.alibaba.spo.opportunity.seller.report.quota.query";
   const clean = (value) => typeof value === "string" ? value.trim() : "";
   const idOf = (value) => (typeof value === "string" || Number.isSafeInteger(value))
     && /^[1-9]\d*$/.test(String(value)) ? String(value) : "";
@@ -273,9 +274,14 @@ export function pageOpportunityApi(payload, directRequest) {
       const reportStatusName = clean(node.reportStatusName);
       const reason = ["auditReason", "rejectReason", "reportReason", "reason", "feedbackRemark",
         "statusDesc", "failReason", "auditMsg", "itemAuditDesc"].map((key) => clean(node[key])).find(Boolean) || "";
+      const disabled = Boolean(node.disabled) || node.canReport === false;
       const reported = Boolean(node.reported) || operations.some((op) => /CANCEL_REPORT|撤销/.test(op))
-        || (reportStatusName ? reportStatusName !== "未提报" : !operations.some((op) => /^(REPORT|提报)$/.test(op)));
-      items.set(itemId, {opportunityId: ownerId(node), itemId, title, operations, reported,
+        || (reportStatusName ? reportStatusName !== "未提报"
+          : String(node.reportStatus) !== "-1" && !operations.some((op) => /^(REPORT|提报)$/.test(op)));
+      const picture = [node.itemPic, node.itemPicUrl, node.mainPicUrl, node.itemImageUrl, node.picUrl]
+        .map(clean).find((url) => /^(?:https?:)?\/\/[^/\s]+\/\S+$/i.test(url)) || "";
+      items.set(itemId, {opportunityId: ownerId(node), itemId, title, operations, reported, disabled,
+        image_url: picture.startsWith("//") ? "https:" + picture : picture,
         reportStatus: node.reportStatus ?? null, reportStatusName, reason: reason.slice(0, 120)});
     }
     if (![body, data, data.data, data.result].every((node) => sameOwner(node, opportunityId, name))) {
@@ -283,12 +289,66 @@ export function pageOpportunityApi(payload, directRequest) {
     }
     return {items: [...items.values()], opportunityId, error: ""};
   };
-  const itemsOf = async (opportunityId, pageSize = 50, targetKey = "", pageNo = 1) => {
+  // 只做检索词拆分，品类、同义词及风格匹配由中台统一判定。
+  const searchFeature = (title) => {
+    const name = clean(title).toLowerCase().replace(/\s+/g, "");
+    const noun = name.match(/(?:保暖内衣|肌底衣|塑身衣|三角裤|平角裤|家居服|家居裤|打底衫|连衣裙|半身裙|牛仔裤|阔腿裤|羽绒服|针织衫|羊毛衫|文胸|内衣|胸贴|抹胸|内裤|睡衣|睡裙|睡袍|棉服|大衣|风衣|外套|夹克|卫衣|毛衣|衬衫|t恤|马甲|西装|套装|背心|吊带|开衫|上衣|袜|裙|裤|鞋|靴|包|帽)$/);
+    return noun ? name.slice(0, noun.index) || name : "";
+  };
+  const itemsOf = async (opportunityId, pageSize = 100, targetKey = "", itemId = "") => {
     if (!idOf(opportunityId)) return {items: [], error: "商机 ID 无效"};
-    const reply = await callMtop(itemApi, {opportunityType: OPTYPE, opportunityId, pageNo, pageSize});
-    const error = reply.error || responseError(reply.result);
-    if (error) return {items: [], error, unavailable: true};
-    return {...extractDetail(reply.result, opportunityId, targetKey), via: reply.via};
+    const rows = new Map();
+    let itemTitle = itemId ? "" : searchFeature(targetKey);
+    let pageNo = 1;
+    pageSize = itemId ? 10 : Math.min(100, Math.max(1, Math.floor(pageSize) || 100));
+    for (let request = 0; request < 3; request++) {
+      const query = {opportunityType: OPTYPE, opportunityId, pageNo, pageSize};
+      if (itemTitle) query.itemTitle = itemTitle;
+      if (itemId) query.itemId = itemId;
+      const reply = await callMtop(itemApi, query);
+      const error = reply.error || responseError(reply.result);
+      if (error) {
+        if (pageNo === 1 && pageSize > 50 && /page.?size|每页|分页大小/i.test(error)) {
+          pageSize = 50;
+          continue;
+        }
+        return {items: [], error, unavailable: true};
+      }
+      const detail = extractDetail(reply.result, opportunityId, targetKey);
+      if (detail.error || itemId || !targetKey) return {...detail, via: reply.via};
+      if (!detail.items.length && pageNo === 1 && itemTitle) {
+        itemTitle = "";
+        continue;
+      }
+      for (const row of detail.items) {
+        const previous = rows.get(row.itemId);
+        if (previous && (previous.title !== row.title || previous.reported !== row.reported
+            || previous.disabled !== row.disabled || previous.reportStatusName !== row.reportStatusName)) {
+          return {items: [], error: "同一商品在不同页的标题或提报状态冲突，请重新读取"};
+        }
+        rows.set(row.itemId, row);
+      }
+      const data = reply.result.data;
+      const meta = data.data || data.result || data;
+      const size = Number(meta.pageSize || data.pageSize || pageSize);
+      const total = Number(meta.total ?? data.total);
+      if (!detail.items.length || meta.hasNext === false || rows.size >= total
+          || (detail.items.length < size && !(total > rows.size || meta.hasNext === true))) break;
+      if (size > 0 && size < pageSize) pageSize = size;
+      pageNo++;
+      if (request < 2) await sleep(120);
+    }
+    return {items: [...rows.values()], opportunityId, error: ""};
+  };
+  const quotaOf = async () => {
+    const reply = await callMtop(quotaApi, {opportunityType: OPTYPE});
+    if (reply.error || responseError(reply.result)) return null;
+    const data = reply.result.data;
+    const node = data.data ?? data.result ?? data;
+    const values = [node.quota ?? node.limit, node.used, node.remaining];
+    if (!values.every((v) => /^\d+$/.test(String(v)) && Number.isSafeInteger(Number(v)))) return null;
+    const [limit, used, remaining] = values.map(Number);
+    return used + remaining <= limit ? {limit, used, remaining} : null;
   };
 
   // 3b) 审核状态汇总 + 平台额度（用于回查，不需要再人工点通过/驳回）
@@ -308,13 +368,7 @@ export function pageOpportunityApi(payload, directRequest) {
         sample: (detail.items || []).slice(0, 5).map((item) => `${item.itemId}:${item.reportStatusName || "-"}`)});
       await sleep(120);
     }
-    const quotaReply = await callMtop("mtop.alibaba.spo.opportunity.seller.report.quota.query",
-      {opportunityType: OPTYPE});
-    const quotaData = (quotaReply.result && quotaReply.result.data) || {};
-    return {rows: out, quota: {
-      limit: Number(quotaData.quota || 0), used: Number(quotaData.used || 0),
-      remaining: Number(quotaData.remaining || 0),
-    }};
+    return {rows: out, quota: await quotaOf()};
   };
 
   const verdict = (body) => {
@@ -325,6 +379,7 @@ export function pageOpportunityApi(payload, directRequest) {
   };
   const reportItems = async () => {
     const {itemIds, productTitles} = payload;
+    const dailyMax = Number(payload.daily_max);
     const opportunityId = idOf(payload.opportunityId);
     const targetKey = clean(payload.targetKey);
     const stop = (error, unavailable = false) => ({ok: false, verified: false, error, unavailable});
@@ -334,28 +389,33 @@ export function pageOpportunityApi(payload, directRequest) {
         || itemIds.some((id, i) => typeof id !== "string" || idOf(id).length < 6 || !clean(productTitles[i]))) {
       return stop("缺少准确的趋势名、商机 ID 或一一对应的商品 ID 和标题，请重新读取清单后提报");
     }
+    if (!Number.isSafeInteger(dailyMax) || dailyMax <= 0) return stop("缺少有效的每日提报上限");
     // 先核对完整计划，全部通过后才拆批，避免前一批已写入，后一批才发现串错。
     const listed = await listOpportunities(20, 10);
     if (listed.error) return stop(listed.error, listed.unavailable);
     if (!listed.rows.some((row) => row.opportunityId === opportunityId && row.name === targetKey)) {
       return stop("当前商机列表中未找到完全对应的趋势名和商机 ID，请重新读取清单");
     }
-    const pending = new Map(itemIds.map((id, i) => [id, clean(productTitles[i])]));
-    for (let page = 1; page <= Math.ceil(itemIds.length / 50); page++) {
-      const detail = await itemsOf(opportunityId, 50, targetKey, page);
-      if (detail.error) return stop(detail.error, detail.unavailable);
-      for (const row of detail.items) {
-        if (!itemIds.includes(row.itemId)) continue;
-        if (row.reported || pending.get(row.itemId) !== row.title) {
-          return stop("商品 " + row.itemId + " 已提报、不可提报或标题与任务不一致，请重新读取");
-        }
-        pending.delete(row.itemId);
+    const detail = await itemsOf(opportunityId, 100, targetKey);
+    if (detail.error) return stop(detail.error, detail.unavailable);
+    const candidates = new Map(detail.items.map((row) => [row.itemId, row]));
+    for (const [i, id] of itemIds.entries()) {
+      const row = candidates.get(id);
+      if (!row || row.disabled || row.reported || clean(productTitles[i]) !== row.title) {
+        return stop("商品 " + id + " 未找到、不可提报或标题与任务不一致，请重新读取");
       }
-      if (!pending.size || detail.items.length < 50) break;
     }
-    if (pending.size) return stop("当前趋势中找不到任务商品 " + [...pending.keys()].slice(0, 3).join("、"));
     const results = [];
+    const verifiedItemIds = [];
+    const failed = (error, extra = {}) => ({...stop(error), results, verifiedItemIds,
+      batches: results.length, total: verifiedItemIds.length, ...extra});
     for (let i = 0; i < itemIds.length; i += 50) {
+      const quota = await quotaOf();
+      if (!quota) return failed("未取得有效的平台额度，已停止提报", {unavailable: i === 0});
+      if (Math.min(quota.remaining, dailyMax - quota.used) < itemIds.length - i) {
+        return failed("平台剩余额度或每日上限不足，已停止提报",
+          {quota, msgCode: "OPPORTUNITY_REPORT_QUOTA_EXCEEDED"});
+      }
       const chunk = itemIds.slice(i, i + 50);
       const reply = await callMtop(reportApi,
         {itemIds: chunk.join(","), opportunityIds: opportunityId, opportunityType: OPTYPE}, 25000);
@@ -363,11 +423,23 @@ export function pageOpportunityApi(payload, directRequest) {
       const status = verdict(body);
       results.push({...status, count: chunk.length, ok: Boolean(reply.ok) && status.ok,
         ret: String(body.ret?.[0] || ""), error: reply.error || "", data: body.data || null});
-      if (!results.at(-1).ok) break;
+      if (!results.at(-1).ok) {
+        return failed(reply.error || status.msgInfo, {msgCode: status.msgCode, msgInfo: reply.error || status.msgInfo});
+      }
+      // 写入仅执行一次。每个商品都须由同一趋势的按 ID 查询确认，不能从批次总数推断成功。
+      for (const id of chunk) {
+        const checked = await itemsOf(opportunityId, 10, targetKey, id);
+        const row = checked.items.find((entry) => entry.itemId === id);
+        if (!row || row.title !== candidates.get(id).title
+            || !/^(已提报|审核中|待审核|已通过|未通过|审核通过|审核未通过|已驳回)$/.test(row.reportStatusName)) {
+          return failed("商品 " + id + " 提报后未能按 ID 确认，请人工核对，勿重复提报");
+        }
+        verifiedItemIds.push(id);
+      }
     }
     const last = results.at(-1);
-    return {...last, verified: true, results, batches: results.length, result: last.data,
-      total: results.reduce((sum, row) => sum + row.count, 0)};
+    return {...last, verified: true, verifiedItemIds, results, batches: results.length,
+      result: last.data, quota: await quotaOf(), total: verifiedItemIds.length};
   };
 
   // 纯解析入口供后台复用，保证序列化到页面的函数不依赖外部闭包。
@@ -382,17 +454,18 @@ export function pageOpportunityApi(payload, directRequest) {
       if (mode === "list" || listed.error) return listed;
       const rows = [];
       for (const row of listed.rows.slice(0, Number(payload.maxCards || 12))) {
-        const detail = payload.readProducts ? await itemsOf(row.opportunityId, 50, row.name) : {items: []};
+        const detail = payload.readProducts ? await itemsOf(row.opportunityId, 100, row.name) : {items: []};
         rows.push({...row, key: row.name, items: detail.items, error: detail.error || "",
           panelOpportunityId: detail.opportunityId || ""});
         await sleep(120);
       }
-      return {...listed, rows, ok: true, total: listed.rows.length, log};
+      return {...listed, rows, ok: true, total: listed.rows.length, quota: await quotaOf(), log};
     }
     if (mode === "items") {
-      const detail = await itemsOf(payload.opportunityId, Number(payload.pageSize || 50), payload.targetKey);
+      const detail = await itemsOf(payload.opportunityId, Number(payload.pageSize || 100), payload.targetKey);
       return {...detail, ok: !detail.error};
     }
+    if (mode === "quota") return {quota: await quotaOf()};
     if (mode === "status") return {ok: true, ...await statusOf(payload.opportunityIds || [])};
     if (mode === "report") return reportItems();
     // 通用探索：payload.calls = [{api, data, label}]，逐个调用并把平台原始返回带回来。
