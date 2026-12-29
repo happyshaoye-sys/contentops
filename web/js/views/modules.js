@@ -18,10 +18,12 @@ const KIND = {
 const wired = new WeakSet();
 let cache = { modules: [], metrics: [], limits: {} };
 let handler = null;
+let reloadView = null;
 
 export async function render(root, ctx) {
   const data = await ws.modules();
   if (!root.isConnected) return;
+  reloadView = ctx.reload;
   cache = {
     modules: data.modules || [],
     metrics: data.metrics || [],
@@ -952,7 +954,7 @@ async function openSubmitPanel(module, label, ctx) {
             cleanup();
             const backHost = drawer.open({title: previousTitle, subtitle: previousSubtitle, body: ""});
             backHost.appendChild(panel);
-            Promise.resolve(ctx.reload()).catch(() => {});
+            Promise.resolve((reloadView || ctx.reload)()).catch(() => {});
             await refresh().catch(() => {});
           };
           const intercept = (event) => {
@@ -1095,7 +1097,7 @@ async function openSubmitPanel(module, label, ctx) {
           selected.clear();
           Object.keys(manualCounts).forEach((key) => delete manualCounts[key]);
           // 状态分布按当前批统计；提交入队后顺手刷新背后的看板，关掉面板时不再看到旧数字。
-          Promise.resolve(ctx.reload()).catch(() => {});
+          Promise.resolve((reloadView || ctx.reload)()).catch(() => {});
           await new Promise((resolve) => setTimeout(resolve, 2500));
         }
         await refresh();
