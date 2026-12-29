@@ -141,7 +141,7 @@ function moduleCard(item) {
 
         <div class="section-label mt-12">状态分布</div>
         ${item.code === "opportunity"
-          ? '<div class="hint" style="margin-bottom:6px">按最近一次读取的当前批统计；执行日志是历次操作记录（同一商机可能分多次提交）。</div>'
+          ? '<div class="hint" style="margin-bottom:6px">状态分布按当前批统计；今日成功提报按今天的成功提报任务回执统计（同一商机可分多次提交）；执行日志是历次操作记录。</div>'
           : ""}
         ${rows.length ? bars(rows, { format: (value) => `${fmt.n(value)}` }) : '<div class="empty-row">该模块还没有记录。</div>'}
 
@@ -414,7 +414,7 @@ async function openSubmitPanel(module, label, ctx) {
         ? `候选 ${candidates.length} 条 · 排队 ${waiting.length} 条 · 执行中 ${running.length} 条 · `
         : "尚未读取（点「接口读取清单」）· ")
       + `待审核 ${fmt.n(stats.awaiting_review)} 条`
-      + ` · 今日已提报 ${fmt.n(stats.today_submitted)} 条 / ${fmt.n(stats.today_items || 0)} 件`
+        + ` · 今日成功提报 ${fmt.n(stats.today_submitted)} 个 / ${fmt.n(stats.today_items || 0)} 件`
       + (quota.limit ? ` · 商机额度 ${fmt.n(quota.used)}/${fmt.n(quota.limit)}` : "")
       + (platformQuota.limit ? ` · 平台额度 剩 ${fmt.n(platformQuota.remaining)}/${fmt.n(platformQuota.limit)}` : "")
       + (loaded && needle ? ` · 关键词「${keyword}」筛出 ${visibleRows.length}/${rows.length} 条` : "")

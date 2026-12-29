@@ -107,6 +107,25 @@ class OpportunityTests(unittest.TestCase):
         self.assertEqual(counts, {"ready": 1})
         self.assertEqual(submissions.stats(*self.args)["counts"], {"candidate": 1})
 
+    def test_today_successes_counts_distinct_themes_and_verified_items(self):
+        """今日成功提报按成功的提报任务回执统计：同商机多次提交只算一个商机，件数累加。"""
+        def add(task_id, submission_id, ids, at, state="submitted"):
+            payload = json.dumps({"submission_id": submission_id})
+            result = json.dumps({"state": state, "facts": {"verified": state == "submitted",
+                                                           "verifiedItemIds": ids}})
+            self.conn.execute(
+                "INSERT INTO rpa_queue VALUES (?, '', 'test-shop', 'opportunity_api_submit', ?,"
+                " 'done', NULL, '', ?, ?, ?)", (task_id, payload, result, at, at))
+
+        since = "2026-12-23T00:00:00+00:00"
+        add("t1", "s1", ["100001", "100002"], "2026-12-23T01:00:00+00:00")
+        add("t2", "s1", ["100003"], "2026-12-23T02:00:00+00:00")
+        add("t3", "s2", ["100004"], "2026-12-23T03:00:00+00:00")
+        add("t4", "s3", ["100005"], "2026-12-23T04:00:00+00:00", state="needs_review")
+        add("t5", "s4", ["100006"], "2026-12-22T04:00:00+00:00")
+        themes, items = submissions.today_successes(self.conn, "test-shop", "opportunity", since)
+        self.assertEqual((themes, items), (2, 4))
+
     def test_refresh_without_panel_or_name_only_analysis_never_reuses_api_items(self):
         [first] = self.read(card("101", "100001"))
         submissions.apply_matches(*self.args, {"targets": [

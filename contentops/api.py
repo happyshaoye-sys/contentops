@@ -3668,7 +3668,7 @@ BOARD_TODAY = {
     "guanghe": "今日发布",
     "soutui": "今日发布",
     "main_video": "今日挂载",
-    "opportunity": "今日已提报商机",
+    "opportunity": "今日成功提报",
 }
 BOARD_LABELS = {
     "piece": {"generating": "生成中", "ready": "已出图待发布", "review": "待自检",
@@ -3788,10 +3788,7 @@ def board_counts(connection, code, since):
                     " WHERE module='opportunity' AND shop_id=? AND batch_id=? GROUP BY 1",
                     (shop_id, batch)):
                 add(state_map.get(str(row["status"] or ""), "unknown"), row["total"])
-        today = connection.execute(
-            "SELECT COUNT(*) FROM submissions WHERE module='opportunity'"
-            " AND status IN ('submitted','approved') AND COALESCE(submitted_at, updated_at)>=?",
-            (since,)).fetchone()[0]
+        today = submissions.today_successes(connection, None, "opportunity", since)[0]
     return counts, today
 
 
@@ -3805,10 +3802,7 @@ def modules_view():
             counts, today = board_counts(connection, code, since)
             today_items = None
             if code == "opportunity":
-                today_items = connection.execute(
-                    "SELECT COALESCE(SUM(item_count),0) FROM submissions WHERE module='opportunity'"
-                    " AND status IN ('submitted','approved') AND COALESCE(submitted_at, updated_at)>=?",
-                    (since,)).fetchone()[0]
+                today_items = submissions.today_successes(connection, None, "opportunity", since)[1]
             readiness = None
             if code in const.MODULE_CODES:
                 checks = rows(connection.execute(

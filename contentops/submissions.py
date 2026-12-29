@@ -707,6 +707,42 @@ def mark_reviewed(connection, submission_id, status, note=""):
     return True
 
 
+def today_successes(connection, shop_id, module, since):
+    """商机今日成功提报：按成功任务回执统计，同一商机分多次提交只算一个商机，件数累加。
+
+    2026-12-29：原来的「今日提报」按 submissions 当前状态 + submitted_at 统计，
+    已提报的商机当天再重试失败就会从今日数里掉出去，而且同商机多次提交只算最后一次的
+    item_count。这里改为数今天完成、state=submitted 且回执 verifiedItemIds 的任务：
+    条数 = 去重后的商机任务数，件数 = 已核验成功的商品件数。
+    """
+    if module != "opportunity":
+        return 0, 0
+    statement = (
+        "SELECT payload, result FROM rpa_queue WHERE status='done'"
+        " AND action IN ('opportunity_api_submit','opportunity_submit')"
+        " AND updated_at>=? AND json_valid(payload) AND json_valid(result)"
+        " AND json_extract(result,'$.state')='submitted'"
+        " AND json_extract(result,'$.facts.verified')=1")
+    params = [since]
+    if shop_id:
+        statement += " AND shop_id=?"
+        params.append(shop_id)
+    themes, items = set(), 0
+    for row in connection.execute(statement, params):
+        try:
+            payload = json.loads(row["payload"] or "{}")
+            result = json.loads(row["result"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        submission_id = str(payload.get("submission_id") or "")
+        verified = (result.get("facts") or {}).get("verifiedItemIds")
+        if not submission_id or not isinstance(verified, list):
+            continue
+        themes.add(submission_id)
+        items += len(verified)
+    return len(themes), items
+
+
 def stats(connection, shop_id, module):
     if module == "opportunity":
         # 2026-12-29：商机概览/面板统计跟当前批对齐，避免把历史批的旧行算进「待提报/失败」。
@@ -720,17 +756,21 @@ def stats(connection, shop_id, module):
             "SELECT status, COUNT(*) AS total FROM submissions WHERE shop_id=? AND module=? GROUP BY status",
             (shop_id, module)).fetchall()
     counts = {row["status"]: row["total"] for row in rows}
-    # 今日已提报：按真正提交时间算（submitted_at），件数按回执里记的 item_count 累加
-    today = connection.execute(
-        """SELECT COUNT(*) AS rows_, COALESCE(SUM(item_count),0) AS items FROM submissions
-        WHERE shop_id=? AND module=? AND submitted_at>=?
-        AND status IN ('submitting','submitted','approved','rejected')""",
-        (shop_id, module, _day_start())).fetchone()
+    if module == "opportunity":
+        today_submitted, today_items = today_successes(connection, shop_id, module, _day_start())
+    else:
+        today = connection.execute(
+            """SELECT COUNT(*) AS rows_, COALESCE(SUM(item_count),0) AS items FROM submissions
+            WHERE shop_id=? AND module=? AND submitted_at>=?
+            AND status IN ('submitting','submitted','approved','rejected')""",
+            (shop_id, module, _day_start())).fetchone()
+        today_submitted = today["rows_"] if today else 0
+        today_items = today["items"] if today else 0
     return {
         "counts": counts,
         "total": sum(counts.values()),
-        "today_submitted": today["rows_"] if today else 0,
-        "today_items": today["items"] if today else 0,
+        "today_submitted": today_submitted,
+        "today_items": today_items,
         "awaiting_review": counts.get("submitted", 0),
         "quota": quota(connection, shop_id, module),
     }
