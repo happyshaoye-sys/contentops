@@ -25,8 +25,8 @@ import workflow as flow
 
 from . import buyershow_client
 from . import (auth, bootstrap, buyershow, channels, const, copywriting, db, dedupe, engine, flywheel,
-               flywheel_inputs, media, soutui_reports, specs, style_catalog, submissions, variants,
-               video_flywheel, videos)
+               flywheel_inputs, media, opportunity_auto, soutui_reports, specs, style_catalog, submissions,
+               variants, video_flywheel, videos)
 
 LOGGER = logging.getLogger("contentops.api")
 bp = Blueprint("contentops", __name__)
@@ -3323,6 +3323,7 @@ def submissions_view():
         return jsonify(error="店铺无效。"), 400
     with db.connect() as connection:
         payload = submissions.view(connection, shop, module)
+        payload["auto_run"] = opportunity_auto.status(connection, shop)
         # 2026-12-29：放开读趋势后候选行会到 200 条，整份台账（含 matched_items/matches/detail）
         # 会很大；提报面板轮询只需要计数、状态和展示字段，用 lite=1 去掉它不用的明细。
         if request.args.get("lite") in ("1", "true", "yes"):
@@ -4175,6 +4176,10 @@ def save_settings():
                     value = int(value)
                 except (TypeError, ValueError):
                     return jsonify(error=f"{key} 必须是整数。"), 400
+                if key == "opportunity_auto" and value not in (0, 1):
+                    return jsonify(error="商机自动提报开关只能是 0 或 1。"), 400
+                if key == "opportunity_auto_hour" and not 0 <= value <= 23:
+                    return jsonify(error="商机自动提报时间必须是 0–23 的整点。"), 400
             elif isinstance(default, float):
                 try:
                     value = float(value)

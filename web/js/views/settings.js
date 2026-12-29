@@ -25,6 +25,8 @@ const SETTING_FIELDS = [
   ["opportunity_daily_quota", "商机每日提报配额", "商机发现模块每日可提报条数", "int"],
   ["opportunity_per_trend", "每商机默认提报件数", "未逐行手填时的默认件数；页面现在按每行可提报件数预填，可手改", "int"],
   ["opportunity_batch_max", "单批最多提报件数", "平台接口单批上限 50 件，一批累计不超过该值", "int"],
+  ["opportunity_auto", "商机自动提报开关", "1=每天自动读 200 个趋势并提交「候选」商机，0=关闭；失败/需人工核对不会自动重提", "int"],
+  ["opportunity_auto_hour", "商机自动提报时间（北京时间，整点）", "0–23，例如 9 = 每天 09:00；到点自动读一次清单，读完自动排候选", "int"],
   ["follow_cooldown_days", "关注触达冷却天数", "同一人群在该天数内不重复触达", "int"],
   ["flywheel_min_gmv", "图文飞轮 GMV 门槛（元）", "滚动窗口内 GMV 超过该值的商品才排图，默认 500", "float"],
   ["flywheel_gmv_days", "图文飞轮 GMV 滚动天数", "1 = 只看当天；7 = 近 7 日累计（默认）", "int"],
@@ -377,6 +379,14 @@ async function act(action, target, ctx, root) {
     }
     if (payload.dedupe_warn > payload.dedupe_block) {
       toast("查重预警阈值不能大于拦截阈值", "warn");
+      return;
+    }
+    if (![0, 1].includes(payload.opportunity_auto)) {
+      toast("商机自动提报开关只能是 0 或 1", "warn");
+      return;
+    }
+    if (payload.opportunity_auto_hour > 23) {
+      toast("商机自动提报时间必须是 0–23 的整点", "warn");
       return;
     }
     await ws.saveSettings(payload);

@@ -1,8 +1,9 @@
 import json
 import sqlite3
 import unittest
+from datetime import datetime
 
-from contentops import api, db, engine, submissions
+from contentops import api, db, engine, opportunity_auto, submissions
 
 
 def card(oid, item, name="高领毛衣", title="羊毛高领毛衣"):
@@ -134,6 +135,56 @@ class OpportunityTests(unittest.TestCase):
             *self.args, submission_ids=list(counts), counts=counts)
         self.assertEqual(sum(len(item["titles"]) for item in queued), 1)
         self.assertIn("同一商品命中多个商机", message)
+
+    def test_auto_schedule_only_enqueues_one_discover_per_day(self):
+        """商机自动提报到点排一次读取，等待期间不重复排。"""
+        db.set_setting(self.conn, "opportunity_auto", 1)
+        db.set_setting(self.conn, "opportunity_auto_hour", 9)
+        before = datetime(2026, 12, 29, 8, 59, tzinfo=opportunity_auto.CHINA_TZ)
+        after = datetime(2026, 12, 29, 9, 0, tzinfo=opportunity_auto.CHINA_TZ)
+        self.assertFalse(opportunity_auto.due(self.conn, "test-shop", before))
+        self.assertFalse(opportunity_auto._process_shop(self.conn, "test-shop", before))
+        self.assertTrue(opportunity_auto.due(self.conn, "test-shop", after))
+        self.assertTrue(opportunity_auto._process_shop(self.conn, "test-shop", after))
+        job = self.conn.execute(
+            "SELECT payload FROM rpa_queue WHERE action='opportunity_api_discover'").fetchone()
+        payload = json.loads(job["payload"])
+        self.assertEqual((payload["max_cards"], payload["pages"], payload["read_products"]),
+                         (200, 10, True))
+        run = self.conn.execute("SELECT * FROM opportunity_auto_runs WHERE day='2026-12-29'").fetchone()
+        self.assertEqual(run["phase"], "discovering")
+        self.assertFalse(opportunity_auto._process_shop(self.conn, "test-shop", after))
+        count = self.conn.execute(
+            "SELECT COUNT(*) FROM rpa_queue WHERE action='opportunity_api_discover'").fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_auto_submits_candidate_rows_after_discover(self):
+        """读取完成后只自动排「候选」，按可提报件数提交受额度约束。"""
+        [stored] = self.read(card("101", "100001"))
+        discover_id = "auto-discover-test"
+        result = json.dumps({"state": "ok", "message": "读取完成", "facts": {"count": 1}})
+        self.conn.execute(
+            "INSERT INTO rpa_queue VALUES (?, '', 'test-shop', 'opportunity_api_discover', ?,"
+            " 'done', NULL, '', ?, '2026-12-29T02:00:00+00:00', '2026-12-29T02:00:00+00:00')",
+            (discover_id, json.dumps({"module": "opportunity", "shop_id": "test-shop"}), result))
+        opportunity_auto.ensure_tables(self.conn)
+        self.conn.execute(
+            "INSERT INTO opportunity_auto_runs (shop_id, day, phase, discover_id, created_at, updated_at)"
+            " VALUES ('test-shop', '2026-12-29', 'discovering', ?,"
+            " '2026-12-29T02:00:00+00:00', '2026-12-29T02:00:00+00:00')", (discover_id,))
+        db.set_setting(self.conn, "opportunity_auto", 1)
+        db.set_setting(self.conn, "opportunity_auto_hour", 9)
+        db.set_setting(self.conn, "platform_quota_limit", 200)
+        db.set_setting(self.conn, "platform_quota_remaining", 50)
+        now = datetime(2026, 12, 29, 10, 0, tzinfo=opportunity_auto.CHINA_TZ)
+        self.assertTrue(opportunity_auto._process_shop(self.conn, "test-shop", now))
+        job = self.conn.execute(
+            "SELECT payload FROM rpa_queue WHERE action='opportunity_api_submit'").fetchone()
+        payload = json.loads(job["payload"])
+        self.assertEqual(payload["item_ids"], ["100001"])
+        self.assertEqual(payload["submission_id"], stored["submission_id"])
+        run = self.conn.execute("SELECT * FROM opportunity_auto_runs WHERE day='2026-12-29'").fetchone()
+        self.assertEqual((run["phase"], run["queued_rows"], run["queued_items"]), ("done", 1, 1))
 
     def test_refresh_without_panel_or_name_only_analysis_never_reuses_api_items(self):
         [first] = self.read(card("101", "100001"))

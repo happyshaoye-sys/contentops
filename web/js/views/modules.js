@@ -436,7 +436,9 @@ async function openSubmitPanel(module, label, ctx) {
         「可提报」只计入已核对商机 ID 和商品匹配关系的商品，提交前会再次向平台核对；
         「本次提报」可以逐行手填，或用上面的「本次提报数量」批量设，想报多少填多少
         （平台单次调用上限 50 件，超出的由后台自动拆成多批）。
-        今日已提报按真实提交时间统计，商机额度按商机个数算。</div>
+        今日已提报按真实提交时间统计，商机额度按商机个数算。
+        <div class="hint" style="margin-top:6px">自动提报：${esc(data.auto_run?.text || "未开启")}
+          （开关和时间在「系统设置 → 阈值与预算」里改）</div></div>
       <details class="steps">
         <summary>使用顺序（3 步，点开看）</summary>
         <ol>

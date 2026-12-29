@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import workflow as flow
 
-from . import buyershow, channels, const, copy_guard, db, dedupe, flywheel, media, rules, specs, submissions, variants, video_flywheel
+from . import buyershow, channels, const, copy_guard, db, dedupe, flywheel, media, opportunity_auto, rules, specs, submissions, variants, video_flywheel
 
 LOGGER = logging.getLogger("contentops.engine")
 WAKE = threading.Event()
@@ -3034,6 +3034,9 @@ def finish_rpa(connection, rpa_id, result):
         module = "opportunity" if row["action"] != "newproduct_discover" else "newproduct"
         rows = ((result or {}).get("facts") or {}).get("items")
         ok = (result or {}).get("state") == "ok" and isinstance(rows, list)
+        # 读清单回执里带平台最新额度；之前只用于提示、没落设置，导致自动提报可能拿旧额度。
+        if module == "opportunity":
+            submissions.record_platform_quota(connection, (result or {}).get("facts") or {})
         # 存摘要，避免截断大清单后 result 变成非法 JSON。商品明细在 submissions。
         summary = {**(result or {}), "facts": {"count": len(rows) if ok else 0}}
         changed = connection.execute(
@@ -3236,6 +3239,11 @@ def worker(stop_event=None):
             busy = video_flywheel.tick() or busy
         except Exception:  # noqa: BLE001
             LOGGER.error("视频飞轮异常\n%s", traceback.format_exc())
+        try:
+            # 商机发现自动提报：每天到点自动读 200 个趋势，读完自动排「候选」商机。
+            busy = opportunity_auto.tick() or busy
+        except Exception:  # noqa: BLE001
+            LOGGER.error("商机自动提报异常\n%s", traceback.format_exc())
         try:
             # 图文飞轮 GMV：从生意参谋「商品-整体」补最近几天的支付金额（2026-12-22 从接口里挪到这里）。
             # 放在调度循环里而不是页面请求里：读共享盘 + 写几千行要十几秒，放在 GET 里会把
