@@ -345,6 +345,9 @@ async function openSubmitPanel(module, label, ctx) {
   let pages = 0;
   let readProducts = null;
   let keyword = null;
+  // 2026-12-29 运营：「筛选出来这么多但是能用的不多，加一道门槛，只显示能提报的商机趋势」——
+  // 默认只看「可提报 > 0」的商机；取消勾选可看全部（含无商品的）。
+  let onlyMatched = true;
   const manualCounts = {};   // 运营手填的「本次提报件数」，key=submission_id
   // 打开面板不展示上一次的历史台账：必须手动点「接口读取清单」重新读一遍
   let loaded = false;
@@ -379,12 +382,15 @@ async function openSubmitPanel(module, label, ctx) {
     }
     const platformQuota = data.platform_quota || {};
     const needle = module === "opportunity" ? keyword.trim().toLowerCase() : "";
-    const visibleRows = needle
+    const keywordRows = needle
       ? rows.filter((row) => [row.target_label, row.target_key, row.item_id]
         .some((value) => String(value || "").toLowerCase().includes(needle)))
       : rows;
     const selectable = (row) => Number(row.match_count) > 0 && !["queued", "submitting"].includes(row.status)
       && (module !== "opportunity" || (row.opportunity_id && batch && row.batch_id === batch));
+    const visibleRows = module === "opportunity" && onlyMatched
+      ? keywordRows.filter((row) => Number(row.match_count) > 0)
+      : keywordRows;
     const eligible = new Set(visibleRows.filter(selectable).map((row) => row.submission_id));
     for (const id of selected) if (!eligible.has(id)) selected.delete(id);
     const candidates = visibleRows.filter((row) => row.status === "candidate"
@@ -434,6 +440,10 @@ async function openSubmitPanel(module, label, ctx) {
         <label for="trend-kw">关键词</label>
         <input type="text" id="trend-kw" placeholder="筛选商机，如 羽绒服（回车即筛）" value="${esc(keyword)}">
         <button class="btn btn-sm" data-panel="clear-kw" ${keyword ? "" : "disabled"}>清除</button>
+        ${module === "opportunity" ? `<label class="hint" style="display:flex;align-items:center;gap:6px;margin-left:8px"
+          title="只显示「可提报」数量大于 0 的商机；取消勾选可看全部（含无商品）">
+          <input type="checkbox" id="trend-only" ${onlyMatched ? "checked" : ""}> 只看可提报
+        </label>` : ""}
         <span class="grow"></span>
         <span class="hint">关键词只筛台账，不影响平台数据</span>
       </div>` : ""}
@@ -458,7 +468,9 @@ async function openSubmitPanel(module, label, ctx) {
         <span class="hint">勾选后这里统一设件数；也可以逐行改，合计受「可提报」限制</span>
       </div>` : ""}
       <div class="section-label mt-12">候选与台账（${loaded
-        ? `最近一次读取：${fmt.n(visibleRows.length)} 条${needle ? `，按「${esc(keyword)}」筛选` : ""}`
+        ? `最近一次读取：${fmt.n(rows.length)} 条`
+          + (module === "opportunity" && onlyMatched ? `，只看可提报 ${fmt.n(visibleRows.length)} 条` : `，显示 ${fmt.n(visibleRows.length)} 条`)
+          + (needle ? `，按「${esc(keyword)}」筛选` : "")
         : "尚未读取"}）</div>
       ${table([
         {
@@ -630,6 +642,11 @@ async function openSubmitPanel(module, label, ctx) {
         const submitButton = panel.querySelector('[data-panel="submit"]');
         submitButton.disabled = selected.size === 0;
         submitButton.classList.toggle("btn-primary", selected.size > 0);
+        return;
+      }
+      if (event.target.id === "trend-only") {
+        onlyMatched = Boolean(event.target.checked);
+        await refresh().catch(() => {});
         return;
       }
       if (event.target.id === "trend-sort") sortBy = event.target.value;
