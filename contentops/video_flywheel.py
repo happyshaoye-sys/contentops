@@ -55,6 +55,13 @@ class VideoFlywheelError(ValueError):
 # localfiles.scan 允许传 limit（上限 5000），这里显式要 5000，并在截断时写进 problems。
 SCAN_LIMIT = 5000
 
+# 2026-12-29 运营：
+#  · 文件名含「女装 / 女装店 / 天猫女装」的视频不发（飞轮只发光合，不推这些）；
+#  · 光合每天最多 80 条：本次可发的按近 7 日 GMV（销售）降序，只取前 N（N = 80 − 今天已排队/已发）；
+#  · 已发布/已排队一律屏蔽（见 published_state），重复扫描不会重复发。
+SKIP_NAME_WORDS = ("女装", "女装店", "天猫女装")
+DAILY_LIMIT = 80
+
 
 # ---------------------------------------------------------------- 表
 def ensure_tables(connection):
@@ -392,6 +399,10 @@ def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
                   "mtime_text": datetime.fromtimestamp(row["mtime"], CHINA_TZ).strftime("%m-%d %H:%M"),
                   "style_code": code, "product_id": "", "gmv": "", "candidates": [],
                   "title": "", "has_title": False, "action": "skip", "reason": ""}
+        if any(word in row["name"] for word in SKIP_NAME_WORDS):
+            record["reason"] = "文件名含「" + next(word for word in SKIP_NAME_WORDS if word in row["name"]) + "」→ 不发光合（跳过）"
+            items.append(record)
+            continue
         if not code:
             guess = guess_style_code(row["name"])
             record["reason"] = (f"款号 {guess} 不在款号映射里（先补款号，忽略）" if guess
@@ -434,6 +445,29 @@ def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
             record["reason"] = reason + "；**商品缺标题**：文案用通用稿，照发"
         record["action"] = "publish"
         items.append(record)
+    # 2026-12-29：每日 80 条上限。先扣掉今天已经排队/已发布/已填的（video_flywheel_files.day=今天），
+    # 剩余名额给本次的 publish 候选，按近 7 日 GMV（销售）降序取前 N，超出部分标 skip。
+    daily_limit = int(db.get_setting(connection, "video_flywheel_daily_limit", DAILY_LIMIT) or DAILY_LIMIT)
+    already = connection.execute(
+        "SELECT COUNT(*) FROM video_flywheel_files WHERE shop_id=? AND day=?"
+        " AND status IN ('queued','published','checked')", (shop, day)).fetchone()[0]
+    waiting = [item for item in items if item["action"] == "publish"]
+    room = max(0, daily_limit - int(already))
+    capped = 0
+
+    def _sales(item):
+        try:
+            return float(item.get("gmv") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    if len(waiting) > room:
+        waiting.sort(key=lambda item: (-_sales(item), item.get("mtime") or 0, item.get("path") or ""))
+        for rank, item in enumerate(waiting[room:], start=room + 1):
+            item["action"] = "skip"
+            item["reason"] = (f"超出每日 {daily_limit} 条上限：按近7日GMV降序第 {rank} 名"
+                              f"（{item.get('gmv') or '0'} 元）")
+            capped += 1
     newest = newest_file(folders) if not files else None
     if newest is not None:
         # 扫到 0 个时给一条能照着做的提示：最新那条是什么时候的、回溯几天才扫得到
@@ -448,6 +482,8 @@ def plan(connection, shop, day, *, lookback_days=None, dirs=None, rescan=False):
         "no_title": sum(1 for item in items if item["action"] == "publish" and not item["has_title"]),
         "published": sum(1 for item in items if item.get("published")),
         "pending": sum(1 for item in items if item.get("pending")),
+        "capped": capped, "daily_limit": daily_limit, "daily_used": int(already),
+        "daily_room": room,
         "gmv_window": window,
         "newest": newest,
         "catalog": catalog,
@@ -556,7 +592,8 @@ def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, r
     db.log(connection, shop, "local", "视频飞轮 · 扫目录发光合", "完成" if not failed else "部分失败",
            detail=(f"业务日 {day}｜扫到 {summary['scanned']} 个视频｜匹配 {summary['matched']} 个｜"
                    f"{'只填不发' if dry_run else '已发光合'} {len(queued)} 条｜跳过 {summary['skipped']}｜"
-                   f"失败 {len(failed)}｜缺标题 {summary['no_title']}｜{'自动' if automatic else '手动'}"))
+                   f"失败 {len(failed)}｜缺标题 {summary['no_title']}｜{'自动' if automatic else '手动'}"
+                   + (f"｜超每日{summary.get('daily_limit')}条上限跳过 {summary.get('capped', 0)} 条" if summary.get('capped') else "")))
     if summary["no_title"]:
         db.alert(connection, "warning", "video_flywheel_title_missing",
                  f"视频飞轮：{summary['no_title']} 条视频对应的商品缺标题，已用通用文案照发"
@@ -670,6 +707,7 @@ def _record_run(connection, shop, day, summary, *, manual=False):
          ("只填不发" if summary.get("dry_run") else "已发光合")
          + ("｜手动" if manual else "｜自动")
          + f"｜缺标题 {summary.get('no_title', 0)}"
+         + (f"｜超每日{summary.get('daily_limit')}条上限 {summary.get('capped', 0)} 条" if summary.get("capped") else "")
          + (f"｜目录问题 {len(summary['problems'])}" if summary.get("problems") else "")))
 
 

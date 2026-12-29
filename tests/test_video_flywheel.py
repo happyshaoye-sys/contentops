@@ -231,6 +231,58 @@ class PlanTest(unittest.TestCase):
             video_flywheel.set_policy(self.connection, SHOP, {"auto": "yes"})
 
 
+    def test_filename_with_nvzhuang_is_skipped(self):
+        """2026-12-29 运营：文件名里带「女装 / 女装店 / 天猫女装」的视频不发光合。"""
+        for name in ("女装B1476H55642抖音AI12月19日.mp4", "天猫女装B1476H55642切片.mp4"):
+            (self.folder / name).write_bytes(b"x")
+        summary = video_flywheel.plan(self.connection, SHOP, DAY, lookback_days=1,
+                                      dirs=[str(self.root)], rescan=True)
+        for name in ("女装B1476H55642抖音AI12月19日.mp4", "天猫女装B1476H55642切片.mp4"):
+            row = next(item for item in summary["files"] if item["name"] == name)
+            self.assertEqual(row["action"], "skip", name)
+            self.assertIn("女装", row["reason"])
+
+    def test_daily_cap_80_keeps_highest_sales_only(self):
+        """每天最多 80 条：超过的按近7日 GMV 降序，只留前 80。"""
+        bulk = self.root / "bulk"
+        bulk.mkdir()
+        for i in range(60):
+            (bulk / f"高B1476F56262切片{i:02d}.mp4").write_bytes(b"x")   # GMV 20911.32
+        for i in range(40):
+            (bulk / f"低B1476H55642切片{i:02d}.mp4").write_bytes(b"x")   # GMV 1500.00
+        summary = video_flywheel.plan(self.connection, SHOP, DAY, lookback_days=1,
+                                      dirs=[str(bulk)], rescan=True)
+        self.assertEqual(summary["scanned"], 100)
+        self.assertEqual(summary["matched"], 80)
+        self.assertEqual(summary["capped"], 20)
+        self.assertEqual(summary["daily_limit"], 80)
+        pub = [item for item in summary["files"] if item["action"] == "publish"]
+        self.assertEqual(len(pub), 80)
+        self.assertEqual(sum(1 for item in pub if item["gmv"] == "20911.32"), 60, "高销售的先占满名额")
+        self.assertEqual(sum(1 for item in pub if item["gmv"] == "1500.00"), 20)
+        capped = [item for item in summary["files"] if "超出每日" in item["reason"]]
+        self.assertEqual(len(capped), 20)
+        self.assertTrue(all("GMV" in item["reason"] for item in capped))
+
+    def test_daily_cap_counts_already_queued_today(self):
+        bulk = self.root / "bulk2"
+        bulk.mkdir()
+        for i in range(20):
+            (bulk / f"高B1476F56262切片{i:02d}.mp4").write_bytes(b"x")
+        first = video_flywheel.plan(self.connection, SHOP, DAY, lookback_days=1,
+                                    dirs=[str(bulk)], rescan=True)
+        publishable = [item for item in first["files"] if item["action"] == "publish"]
+        for item in publishable[:15]:
+            video_flywheel._record_file(self.connection, SHOP, DAY, item, "vid-" + item["name"], "queued", "已发")
+        again = video_flywheel.plan(self.connection, SHOP, DAY, lookback_days=1,
+                                     dirs=[str(bulk)], rescan=True)
+        self.assertEqual(again["daily_used"], 15)
+        self.assertEqual(again["daily_room"], 65)
+        self.assertEqual(again["matched"], 5, "今天已排 15 条，剩 65 个名额；本次只剩 5 条可发")
+
+    # 已发布屏蔽：既有 test_published_file_stays_marked_even_when_rescanning 已经锁住（rescan=True 也不放行）
+
+
 class RunTest(unittest.TestCase):
     """跑一次：真的登记进视频仓库、真的排光合任务（扩展那边领取 content_publish）。"""
 
