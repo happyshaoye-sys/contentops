@@ -72,7 +72,10 @@ def create_app():
     hosts = [item.strip() for item in
              str(os.environ.get("CONTENTOPS_HOSTS") or "").split(",") if item.strip()]
     api_key = _api_key()
-    app.config.update(MAX_CONTENT_LENGTH=4 * 1024 * 1024,
+    app.config.update(# 2026-12-29：商机读取回执 pageSize 50→100 后变大（60 商机 × 最多 ~300 件），
+                      # 4MB 的 result 回传被 413 拒收 → 任务 forever claimed（16:48 的 25a0db92…）。
+                      # 本地接口放宽到 32MB；正常结果约几 MB。
+                      MAX_CONTENT_LENGTH=32 * 1024 * 1024,
                       TRUSTED_HOSTS=hosts or ["127.0.0.1", "localhost"],
                       SECRET_KEY=_secret_key(),
                       SESSION_COOKIE_NAME="contentops_session",
