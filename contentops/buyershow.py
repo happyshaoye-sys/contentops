@@ -1289,6 +1289,59 @@ MODEL_LOOKS = (
 )
 
 
+# 2026-12-29：Look 和场景光线/机位是两条独立的池子（Look 用 run|product 的 hash 选，光/机位由排期轴定），
+# 12-23 把 MODEL_LOOKS 从 6 条扩到 18 条时没有再过一遍「光/机位冲突」（12-15 只审过老的 6 条）→
+# 出现「场景：阴天漫射光 / Look：卡片机闪光灯直闪，硬光，夜街颗粒」这种自相矛盾。
+# 这里给带强场景假设的几条 Look 做兼容检查；选 Look 时从 hash 起点往后顺延到第一条兼容的。
+_LOOK_BACK_CAMERAS = ("over-the-shoulder angle", "three-quarter view from behind")
+
+
+def _light_scene_tags(light_en):
+    """英文光线 → (scene_planner.light_sky 天色标签, 是否室内光)。认不出的光线用英文关键字兜底。"""
+    from . import scene_planner as sp
+
+    key = str(light_en or "").strip().lower()
+    if not key:
+        return set(), False, False
+    pairs = list(sp.LIGHTS) + [pair for rows in sp.SEASON_LIGHTS.values() for pair in rows]
+    for zh, en in pairs:
+        if str(en).strip().lower() == key:
+            return sp.light_sky(zh), zh in sp.INDOOR_LIGHTS, True
+    tags = set()
+    if any(w in key for w in ("overcast", "grey", "rain", "snow")):
+        tags.add("overcast")
+    if any(w in key for w in ("sunlight", "sun", "daylight", "midday", "morning light", "dappled", "golden")):
+        tags.add("sun")
+    if any(w in key for w in ("dusk", "twilight", "neon", "night", "evening")):
+        tags.add("dusk")
+    indoor = any(w in key for w in ("indoor", "tungsten", "fluorescent", "lamp", "mirror light",
+                                     "under-cabinet", "air-conditioner", "screen", "corridor",
+                                     "window", "curtain"))
+    return tags, indoor, bool(tags or indoor)
+
+
+def look_fits_scene(look, light_en="", camera_en=""):
+    """这条 Look 的强场景假设和当篇的光线/机位是否互相打架（没信息时不拦）。"""
+    text = str(look or "")
+    camera = str(camera_en or "").strip().lower()
+    tags, indoor, known = _light_scene_tags(light_en)
+    if known:
+        if "卡片机闪光灯直闪" in text and "dusk" not in tags:
+            return False                       # 夜街硬光 ≠ 白天/阴天/室内白天
+        if "阳光高光微溢" in text and "sun" not in tags:
+            return False                       # 说要阳光 ≠ 阴天/雨天/室内/黄昏后
+        if "阴天手机直出" in text and "overcast" not in tags:
+            return False                       # 说阴天 ≠ 晴天/室内灯/夜景
+        if "前置室内灯下" in text and not indoor:
+            return False                       # 室内灯下 ≠ 户外光
+    if camera:
+        if ("前置自拍" in text or "前置室内灯下" in text) and camera in _LOOK_BACK_CAMERAS:
+            return False                       # 前置自拍不可能同时是过肩/侧后方（背对镜头）
+        if "0.5 倍超广角" in text and camera == "long-lens shot with compressed background":
+            return False                       # 0.5× 超广角 ≠ 长焦压缩
+    return True
+
+
 # 商品锁定段（2026-12-15 从生图实验台搬到产线）：参考图换成白底平铺后，模型对「这件衣服长什么样」
 # 更依赖文字，所以把商品特征显式写进去，并要求颜色/图案位置/版型/细节和参考图逐项一致。
 # 特征来源：buyershow_items.product_meta.features（本地规划器 = 按标题解析；素材大师 = 看图写的）。
@@ -1622,7 +1675,35 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     if style == "model":
         # 质感词：和静物款同一套稳定散列，同一篇重启前后抽到同一条
         look_seed = hashlib.sha256(f"{run_id}|{product_id}".encode("utf-8")).hexdigest()
-        look = MODEL_LOOKS[(int(look_seed[:8], 16) + max(0, idx - 1)) % len(MODEL_LOOKS)]
+        look_index = (int(look_seed[:8], 16) + max(0, idx - 1)) % len(MODEL_LOOKS)
+        # 2026-12-29：按当篇的光线/机位跳过会打架的 Look（从 hash 起点往后找第一条兼容的，仍然确定性）
+        axes = ((scene or {}).get("axes") or {}) if isinstance(scene, dict) else {}
+        light_en = str(axes.get("light") or "")
+        camera_en = str(axes.get("camera") or "")
+        if not light_en:
+            for zh, en in scene_planner.LIGHTS:
+                if en in prompt:
+                    light_en = en
+                    break
+            else:
+                for rows in scene_planner.SEASON_LIGHTS.values():
+                    for zh, en in rows:
+                        if en in prompt:
+                            light_en = en
+                            break
+                    if light_en:
+                        break
+        if not camera_en:
+            for zh, en in scene_planner.CAMERAS:
+                if en in prompt:
+                    camera_en = en
+                    break
+        look = MODEL_LOOKS[look_index]
+        for step in range(len(MODEL_LOOKS)):
+            candidate = MODEL_LOOKS[(look_index + step) % len(MODEL_LOOKS)]
+            if look_fits_scene(candidate, light_en, camera_en):
+                look = candidate
+                break
         persona_zh, persona_en = PERSONA_SENTENCE[
             "from_reference" if person_from_reference else (persona if persona in PERSONA_SENTENCE else "cn")]
         reference_line = ""
