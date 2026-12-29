@@ -3323,6 +3323,13 @@ def submissions_view():
         return jsonify(error="店铺无效。"), 400
     with db.connect() as connection:
         payload = submissions.view(connection, shop, module)
+        # 2026-12-29：放开读趋势后候选行会到 200 条，整份台账（含 matched_items/matches/detail）
+        # 会很大；提报面板轮询只需要计数、状态和展示字段，用 lite=1 去掉它不用的明细。
+        if request.args.get("lite") in ("1", "true", "yes"):
+            for item in payload.get("rows") or []:
+                item.pop("matched_items", None)
+                item.pop("matches", None)
+                item.pop("detail", None)
         payload["rpa_online"] = engine.rpa_online()
         payload["rpa"] = engine.rpa_info()
         payload["shops"] = rows(connection.execute("SELECT shop_id, label FROM shops ORDER BY created_at"))
@@ -3388,13 +3395,13 @@ def submissions_api_discover():
     if blocked:
         return blocked
     try:
-        max_cards = int(payload.get("max_cards") or 60)
+        max_cards = int(payload.get("max_cards") or engine.API_DISCOVER_MAX_TRENDS)
     except (TypeError, ValueError):
-        max_cards = 60
+        max_cards = engine.API_DISCOVER_MAX_TRENDS
     try:
-        pages = int(payload.get("pages") or 3)
+        pages = int(payload.get("pages") or engine.API_DISCOVER_MAX_PAGES)
     except (TypeError, ValueError):
-        pages = 3
+        pages = engine.API_DISCOVER_MAX_PAGES
     with db.connect() as connection:
         probe_id = engine.enqueue_api_discover(connection, shop, max_cards,
                                                payload.get("read_products") is not False, pages)
@@ -4465,6 +4472,9 @@ def rpa_next():
 
 @bp.post("/api/rpa/<rpa_id>/result")
 def rpa_result(rpa_id):
+    if (request.content_length or 0) > 1024 * 1024:
+        LOGGER.info("RPA 结果回传 %s：%.1f MB", rpa_id[:10],
+                    request.content_length / 1024 / 1024)
     payload = json_payload(allow_any_origin=True)
     with db.connect() as connection:
         ok, message = engine.finish_rpa(connection, rpa_id, payload)

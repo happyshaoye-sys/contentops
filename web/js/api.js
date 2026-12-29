@@ -80,7 +80,7 @@ export const ws = {
   channels: () => api.get("/api/channels"),
   channelAction: (shop, channel, body) => api.post(`/api/channels/${shop}/${channel}`, body),
   modules: () => api.get("/api/modules"),
-  submissions: (module, shop) => api.get(`/api/submissions?module=${module}&shop=${shop}`),
+  submissions: (module, shop) => api.get(`/api/submissions?module=${module}&shop=${shop}&lite=1`),
   submissionsDiscover: (body) => api.post("/api/submissions/discover", body),
   submissionsApiDiscover: (body) => api.post("/api/submissions/api-discover", body),
   submissionsProbe: (body) => api.post("/api/submissions/probe", body),

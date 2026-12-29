@@ -2,7 +2,7 @@ import json
 import sqlite3
 import unittest
 
-from contentops import db, submissions
+from contentops import db, engine, submissions
 
 
 def card(oid, item, name="高领毛衣", title="羊毛高领毛衣"):
@@ -30,6 +30,14 @@ class OpportunityTests(unittest.TestCase):
     def tasks(self):
         return [(row["action"], json.loads(row["payload"]))
                 for row in self.conn.execute("SELECT * FROM rpa_queue")]
+
+    def test_api_discover_reads_200_trends_by_default(self):
+        """2026-12-29：不放宽匹配，放开读趋势（60→200 个，10 页×20）。"""
+        rpa_id = engine.enqueue_api_discover(self.conn, "test-shop")
+        row = self.conn.execute("SELECT action, payload FROM rpa_queue WHERE rpa_id=?", (rpa_id,)).fetchone()
+        payload = json.loads(row["payload"])
+        self.assertEqual(row["action"], "opportunity_api_discover")
+        self.assertEqual((payload["max_cards"], payload["pages"], payload["read_products"]), (200, 10, True))
 
     def test_same_name_different_ids_selection_and_retry(self):
         a, b = self.read(card("101", "100001"), card("102", "100002"))

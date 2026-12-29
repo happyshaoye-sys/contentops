@@ -429,7 +429,7 @@ async function openSubmitPanel(module, label, ctx) {
         <summary>使用顺序（3 步，点开看）</summary>
         <ol>
           <li><strong>接口读取清单</strong>：调平台接口拿最近可提报的商机与每个商机的商品。
-            一次约 30 秒，读完台账里只有这一批商机（历史台账不再展示）。</li>
+            默认读 10 页共 200 个趋势（按当前可提报商品逐个核对），约 1–4 分钟；读完台账里只有这一批商机（历史台账不再展示）。</li>
           <li><strong>勾选 → 批量提报选中</strong>：勾几个商机，按钮上会显示「N 个 · 合计 M 件」；
             也可以用「本次提报数量」一次把所有勾选行的件数设成同一个值。</li>
           <li><strong>回查审核</strong>：状态到「已提报待审核」后，平台审完在台账点「通过 / 驳回」留档。
@@ -812,11 +812,13 @@ async function openSubmitPanel(module, label, ctx) {
           panel.querySelectorAll("input,button").forEach((el) => { el.disabled = true; });
           selected.clear();
           Object.keys(manualCounts).forEach((key) => delete manualCounts[key]);
-          if (state) state.textContent = "接口读取中：后台直连平台接口（列表翻 3 页 + 每个商机的商品，约 30 秒）…";
-          const created = await ws.submissionsApiDiscover({shop, max_cards: 60, pages: 3, read_products: true});
+          if (state) state.textContent = "接口读取中：后台直连平台接口（列表翻 10 页共 200 个趋势 + 每个商机的商品，约 1–4 分钟）…";
+          // 2026-12-29：匹配口径不动，放开读取量（60→200 个趋势，等于扩展 10 页×20）。
+          const created = await ws.submissionsApiDiscover({shop, max_cards: 200, pages: 10, read_products: true});
           toast(created.message || "已排队接口读取", "ok");
           let done = false;
-          for (let attempt = 0; attempt < 120 && !done; attempt += 1) {
+          // 200 个趋势每个都要回读商品，轮询上限从 3 分钟放宽到 10 分钟，避免读完前就误报“尚未完成”。
+          for (let attempt = 0; attempt < 400 && !done; attempt += 1) {
             await new Promise((resolve) => setTimeout(resolve, 1500));
             if (!active()) return;
             let latest = null;

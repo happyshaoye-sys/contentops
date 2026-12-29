@@ -2642,12 +2642,22 @@ def finish_api_status(connection, row, result):
     return True, f"审核状态已同步：更新 {updated} 个商机。{message}"[:220]
 
 
-def enqueue_api_discover(connection, shop_id, max_cards=60, read_products=True, pages=3):
-    """接口版读取：让扩展调平台接口拿商机列表 + 可提报商品（后台直连，不点 DOM）。"""
+API_DISCOVER_MAX_TRENDS = 200
+API_DISCOVER_MAX_PAGES = 10
+
+
+def enqueue_api_discover(connection, shop_id, max_cards=API_DISCOVER_MAX_TRENDS,
+                         read_products=True, pages=API_DISCOVER_MAX_PAGES):
+    """接口版读取：让扩展调平台接口拿商机列表 + 可提报商品（后台直连，不点 DOM）。
+
+    2026-12-29 运营：「可提报数量太少，但不想牺牲精确性，把读趋势放开」。
+    匹配口径（opp_precision ≥80）不动，只把一次读取从 3 页 60 个趋势放大到
+    10 页 200 个趋势（扩展 listOpportunities 每页 20 个）。
+    """
     payload = {"module": "opportunity", "shop_id": shop_id,
-               "max_cards": max(1, min(200, int(max_cards))),
+               "max_cards": max(1, min(API_DISCOVER_MAX_TRENDS, int(max_cards))),
                "read_products": bool(read_products),
-               "pages": max(1, min(10, int(pages)))}
+               "pages": max(1, min(API_DISCOVER_MAX_PAGES, int(pages)))}
     rpa_id = uuid4().hex
     connection.execute(
         "INSERT INTO rpa_queue VALUES (?, '', ?, 'opportunity_api_discover', ?, 'queued', NULL, '', '{}', ?, ?)",
