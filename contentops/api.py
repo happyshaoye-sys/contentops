@@ -3777,9 +3777,17 @@ def board_counts(connection, code, since):
         state_map = {"candidate": "ready", "queued": "publishing", "submitting": "publishing",
                      "submitted": "submitted", "approved": "submitted", "rejected": "submitted",
                      "needs_review": "needs_attention", "failed": "failed"}
-        for row in connection.execute(
-                "SELECT status, COUNT(*) AS total FROM submissions WHERE module='opportunity' GROUP BY 1"):
-            add(state_map.get(str(row["status"] or ""), "unknown"), row["total"])
+        # 2026-12-29：只统计每个店铺「最近一次读取」的当前批。旧批的行还在库里用于追溯，
+        # 但不能再混进商机发现的总数/状态分布（会出现总数 235 而当前批只有 200 的矛盾）。
+        shops = [row["shop_id"] for row in connection.execute(
+            "SELECT DISTINCT shop_id FROM submissions WHERE module='opportunity'")]
+        for shop_id in shops:
+            batch = submissions._current_batch(connection, shop_id, "opportunity")
+            for row in connection.execute(
+                    "SELECT status, COUNT(*) AS total FROM submissions"
+                    " WHERE module='opportunity' AND shop_id=? AND batch_id=? GROUP BY 1",
+                    (shop_id, batch)):
+                add(state_map.get(str(row["status"] or ""), "unknown"), row["total"])
         today = connection.execute(
             "SELECT COUNT(*) FROM submissions WHERE module='opportunity'"
             " AND status IN ('submitted','approved') AND COALESCE(submitted_at, updated_at)>=?",

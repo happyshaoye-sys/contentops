@@ -23,7 +23,7 @@ const SETTING_FIELDS = [
   ["rpa_heartbeat_timeout", "扩展心跳超时（秒）", "超过该时长未收到心跳即判定 RPA 通道离线", "int"],
   ["publish_daily_cap", "单商品每日发布上限", "同商品跨位置每日发布条数上限", "int"],
   ["opportunity_daily_quota", "商机每日提报配额", "商机发现模块每日可提报条数", "int"],
-  ["opportunity_per_trend", "每商机最多提报件数", "单个商机一次最多提报几个商品（面板默认勾 10 条）", "int"],
+  ["opportunity_per_trend", "每商机默认提报件数", "未逐行手填时的默认件数；页面现在按每行可提报件数预填，可手改", "int"],
   ["opportunity_batch_max", "单批最多提报件数", "平台接口单批上限 50 件，一批累计不超过该值", "int"],
   ["follow_cooldown_days", "关注触达冷却天数", "同一人群在该天数内不重复触达", "int"],
   ["flywheel_min_gmv", "图文飞轮 GMV 门槛（元）", "滚动窗口内 GMV 超过该值的商品才排图，默认 500", "float"],

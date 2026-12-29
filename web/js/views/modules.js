@@ -130,12 +130,15 @@ function moduleCard(item) {
           读取与提报都直接调平台接口（商机列表 / 可提报商品 / item.report），中台负责候选、额度、去重与台账。</div>` : ""}
         <dl class="kv">
           <dt>${esc(item.today_label || "今日提交")}</dt><dd>${fmt.n(item.published_today)} 条</dd>
-          <dt>在册总数</dt><dd>${fmt.n(total)} 条</dd>
+          <dt>${item.code === "opportunity" ? "当前批总数" : "在册总数"}</dt><dd>${fmt.n(total)} 条</dd>
           <dt>口径</dt><dd class="hint">${esc(item.metric || "—")}</dd>
           ${positions ? `<dt>覆盖位置</dt><dd class="hint">${esc(positions)}</dd>` : ""}
         </dl>
 
         <div class="section-label mt-12">状态分布</div>
+        ${item.code === "opportunity"
+          ? '<div class="hint" style="margin-bottom:6px">按最近一次读取的当前批统计；执行日志是历次操作记录（同一商机可能分多次提交）。</div>'
+          : ""}
         ${rows.length ? bars(rows, { format: (value) => `${fmt.n(value)}` }) : '<div class="empty-row">该模块还没有记录。</div>'}
 
         ${readiness ? `
@@ -397,6 +400,11 @@ async function openSubmitPanel(module, label, ctx) {
       && (module !== "opportunity" || selectable(row)));
     const waiting = visibleRows.filter((row) => row.status === "queued");
     const running = visibleRows.filter((row) => row.status === "submitting");
+    // 2026-12-29：每行「本次提报」默认填满可提报；上面的批量输入也默认取本屏最大可提报，
+    // 点「应用到勾选的商机」时各行仍按自己的可提报上限自动压低。
+    const maxMatchCount = visibleRows.reduce((peak, row) =>
+      (selectable(row) ? Math.max(peak, Number(row.match_count) || 0) : peak), 0);
+    const bulkCount = maxMatchCount || Number(limits.opportunity_per_trend || 10);
     document.getElementById("drawer-subtitle").textContent =
       (loaded
         ? `候选 ${candidates.length} 条 · 排队 ${waiting.length} 条 · 执行中 ${running.length} 条 · `
@@ -453,7 +461,8 @@ async function openSubmitPanel(module, label, ctx) {
           : `<button class="btn btn-primary btn-sm" ${data.rpa_online ? "" : "disabled"} data-panel="discover">读取清单</button>`}
         <button class="btn ${selected.size ? "btn-primary" : ""} btn-sm" data-panel="submit"
           ${selected.size ? "" : "disabled"}>批量提报选中（<span id="sel-count">0</span>）</button>
-        <button class="btn btn-sm" data-panel="all" ${candidates.length ? "" : "disabled"}>全部候选提报</button>
+        <button class="btn btn-sm" data-panel="all" ${candidates.length ? "" : "disabled"}
+          title="只提交当前列表里状态为「候选」的商机；已提报、失败、需人工核对不会自动重提">全部候选提报</button>
         <button class="btn btn-sm" data-panel="refresh">刷新</button>
         <button class="btn btn-sm" data-panel="logs">执行日志</button>
         <span class="hint" id="count-state"></span>
@@ -461,11 +470,11 @@ async function openSubmitPanel(module, label, ctx) {
       </div>
       ${module === "opportunity" ? `<div class="filter-bar">
         <label for="bulk-count">本次提报数量</label>
-        <input type="number" id="bulk-count" min="1" max="${limits.opportunity_per_trend ? Math.max(1, Number(limits.opportunity_per_trend)) : 50}"
-          value="${limits.opportunity_per_trend || 10}" style="width:88px">
+        <input type="number" id="bulk-count" min="1" max="${Math.max(1, Number(bulkCount) || 1)}"
+          value="${Number(bulkCount) || 1}" style="width:88px">
         <button class="btn btn-sm" data-panel="apply-count" ${selected.size || rows.length ? "" : "disabled"}>应用到勾选的商机</button>
         <span class="grow"></span>
-        <span class="hint">勾选后这里统一设件数；也可以逐行改，合计受「可提报」限制</span>
+        <span class="hint">默认已填满各行「可提报」；这里统一改件数时各行仍受自己的可提报上限限制</span>
       </div>` : ""}
       <div class="section-label mt-12">候选与台账（${loaded
         ? `最近一次读取：${fmt.n(rows.length)} 条`
@@ -502,7 +511,7 @@ async function openSubmitPanel(module, label, ctx) {
               if (!selectable(row)) return '<span class="dim">—</span>';
               const preset = manualCounts[row.submission_id];
               const value = preset === undefined
-                ? Math.min(Number(limits.opportunity_per_trend || 10), max)
+                ? max
                 : Math.min(preset, max);
               return `<input type="number" min="0" max="${max}" value="${value}"
                 data-count="${esc(row.submission_id)}" data-max="${max}"
@@ -546,8 +555,8 @@ async function openSubmitPanel(module, label, ctx) {
         { label: "入队", render: (row) => `<span class="dim">${esc(fmt.ago(row.created_at))}</span>` },
       ], (data.queue || []), { onEmpty: "队列为空：没有等待扩展执行的任务。" })}
       <div class="hint mt-12">状态含义：候选（待提报）→ 已排队（等扩展领取）→ 提报中（调用平台接口）→ 已提报。
-        「本次提报」可以按商机手填件数（默认每商机 ${fmt.n(limits.opportunity_per_trend || 10)} 件，最多填到「可提报」的剩余件数）。
-        已提报的商机如果还有剩余商品，可以再勾选继续报。
+        「本次提报」默认填满每行「可提报」的剩余件数（可手改，最多到「可提报」）。
+        「只看可提报」按剩余件数筛：已提报但仍有剩余商品的商机会保留；本次填满可提报并全部提交后，可提报变成 0 就会自动消失。
         一直停在「已排队」说明扩展没在线：到「通道与风控」确认 RPA 是否 CLOSED，并打开扩展侧栏看心跳。</div>
     `;
 
@@ -912,20 +921,52 @@ async function openSubmitPanel(module, label, ctx) {
           }
         } else if (button.dataset.panel === "logs") {
           const logs = (await ws.submissionsLogs(module, shop)).logs || [];
-          drawer.open({
+          const previousTitle = document.getElementById("drawer-title").textContent || `${label} · 提报面板`;
+          const previousSubtitle = document.getElementById("drawer-subtitle").textContent || "";
+          const timeline = logs.length ? `<div class="timeline">${logs.map((log) => `
+            <div class="timeline-item">
+              <span class="timeline-dot ${log.status === "失败" || log.status === "已驳回" ? "red" : log.status === "成功" || log.status === "已提报待审核" ? "green" : "gray"}"></span>
+              <div class="timeline-body">
+                <div>${esc(log.action)} · ${esc(log.status)} <span class="tag gray">${esc(log.channel)}</span>
+                  ${log.error_type ? `<span class="chip block">${esc(log.error_type)}</span>` : ""}</div>
+                ${log.detail ? `<div class="sub">${esc(log.detail)}</div>` : ""}
+                <div class="when">${esc(fmt.time(log.created_at))}</div>
+              </div>
+            </div>`).join("")}</div>` : '<div class="empty-row">还没有执行记录</div>';
+          const host = drawer.open({
             title: `${label} · 执行日志`,
-            subtitle: `${logs.length} 条 · 含读取清单/分析匹配/提报的队列与执行记录`,
-            body: logs.length ? `<div class="timeline">${logs.map((log) => `
-              <div class="timeline-item">
-                <span class="timeline-dot ${log.status === "失败" || log.status === "已驳回" ? "red" : log.status === "成功" || log.status === "已提报待审核" ? "green" : "gray"}"></span>
-                <div class="timeline-body">
-                  <div>${esc(log.action)} · ${esc(log.status)} <span class="tag gray">${esc(log.channel)}</span>
-                    ${log.error_type ? `<span class="chip block">${esc(log.error_type)}</span>` : ""}</div>
-                  ${log.detail ? `<div class="sub">${esc(log.detail)}</div>` : ""}
-                  <div class="when">${esc(fmt.time(log.created_at))}</div>
-                </div>
-              </div>`).join("")}</div>` : '<div class="empty-row">还没有执行记录</div>',
+            subtitle: `${logs.length} 条 · 历次读取/匹配/提报记录`
+              + (module === "opportunity" ? "（历史操作，不等于当前批状态分布）" : ""),
+            body: `<div id="logs-view">
+              <div class="inline-actions" style="margin-bottom:12px">
+                <button class="btn btn-sm" type="button" data-logs-back>← 返回提报面板</button>
+                <span class="hint">点这里或右上角 ✕ 都会回到提报面板</span>
+              </div>
+              ${timeline}
+            </div>`,
           });
+          // 执行日志是同一个抽屉里的子页：关闭（X/遮罩）先退回提报面板，不把面板状态丢掉。
+          const cleanup = () => document.removeEventListener("click", intercept, true);
+          const back = async () => {
+            if (!host.querySelector("#logs-view")) return;
+            cleanup();
+            const backHost = drawer.open({title: previousTitle, subtitle: previousSubtitle, body: ""});
+            backHost.appendChild(panel);
+            Promise.resolve(ctx.reload()).catch(() => {});
+            await refresh().catch(() => {});
+          };
+          const intercept = (event) => {
+            if (!host.querySelector("#logs-view")) {
+              cleanup();
+              return;
+            }
+            if (!event.target.closest?.("[data-close-drawer]")) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            back();
+          };
+          document.addEventListener("click", intercept, true);
+          host.querySelector("[data-logs-back]")?.addEventListener("click", back);
           return;
         } else if (button.dataset.panel === "simulate") {
           modal.open({
@@ -1013,17 +1054,32 @@ async function openSubmitPanel(module, label, ctx) {
           const count = ids.length;
           const pickedCounts = Object.fromEntries(Object.entries(counts).filter(([id]) => ids.includes(id)));
           const totalItems = Object.values(pickedCounts).reduce((sum, value) => sum + Number(value || 0), 0);
+          // 商机一次提交最多按平台当日剩余额度和中台每日上限排队；扩展内部再按 50 件拆批。
+          const platformRemaining = Number(platformQuota.limit)
+            ? Math.max(0, Number(platformQuota.remaining) || 0) : null;
+          const dailyCap = Math.max(1, Math.min(200, Number(limits.opportunity_daily_max) || 200));
+          const submitLimit = Math.max(1, Math.min(dailyCap,
+            platformRemaining === null ? dailyCap : platformRemaining));
+          if (module === "opportunity" && platformRemaining !== null && platformRemaining <= 0) {
+            return toast("平台今日商机额度已用完，明天再提", "warn");
+          }
+          const chosenRows = ids.map((id) => rows.find((row) => row.submission_id === id)).filter(Boolean);
+          const chosenText = chosenRows.slice(0, 6).map((row) =>
+            `${row.target_label}（${pickedCounts[row.submission_id]} 件）`).join("、")
+            + (chosenRows.length > 6 ? ` 等 ${chosenRows.length} 个` : "");
           if (button.dataset.panel === "all") {
             const ok = await confirmAction(
               module === "opportunity"
-                ? `把台账里 ${count} 个商机提报？按每行「本次提报」件数提交，合计 ${totalItems} 件`
-                  + `（单批上限 ${limits.opportunity_batch_max || 50} 件，超出会被跳过）。`
+                ? `当前列表里状态为「候选」的 ${count} 个商机：${chosenText}。`
+                  + `按每行「本次提报」件数提交，合计 ${totalItems} 件；本次最多排队 ${submitLimit} 件，`
+                  + `超出或平台额度不足的部分会留在列表里。`
+                  + `已提报、失败、需人工核对的行不会自动重提（要一起提请勾选后点「批量提报选中」）。`
                 : `把 ${count} 个新品全部排队报名？今日上限 ${limits.newproduct_daily_max || 50} 条，超出的顺延到明天。`,
               { okText: "全部提报" },
             );
             if (!ok) return;
           }
-          const payload = {module, shop, limit: module === "opportunity" ? 50 : 200, counts: pickedCounts};
+          const payload = {module, shop, limit: module === "opportunity" ? submitLimit : 200, counts: pickedCounts};
           if (!active() || batch !== displayedBatch || reading) return;
           if (module === "opportunity") {
             payload.submission_ids = ids;
@@ -1038,6 +1094,8 @@ async function openSubmitPanel(module, label, ctx) {
           toast(result.message || "已排队", "ok");
           selected.clear();
           Object.keys(manualCounts).forEach((key) => delete manualCounts[key]);
+          // 状态分布按当前批统计；提交入队后顺手刷新背后的看板，关掉面板时不再看到旧数字。
+          Promise.resolve(ctx.reload()).catch(() => {});
           await new Promise((resolve) => setTimeout(resolve, 2500));
         }
         await refresh();

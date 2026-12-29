@@ -197,7 +197,7 @@ DEFAULTS = {
     "publish_daily_cap": 5,
     "opportunity_daily_quota": 200,
     "opportunity_daily_max": 150,        # 自己设定的每日提报件数上限（低于平台额度）
-    "opportunity_per_trend": 10,         # 每个商机最多提报几个商品（平台面板默认勾 10 条）
+    "opportunity_per_trend": 10,         # 未逐行手填时的默认件数（页面默认填满可提报，可手改）
     "opportunity_batch_max": 50,         # 平台接口单批最多提报50 件
     "opportunity_match_mode": "platform",  # platform=直接采用平台抽屉给出的配对；strict/loose=按标题再筛一遍
     "opportunity_loose_threshold": 0.7,  # 宽松模式下要求的字组命中比例

@@ -2,7 +2,7 @@ import json
 import sqlite3
 import unittest
 
-from contentops import db, engine, submissions
+from contentops import api, db, engine, submissions
 
 
 def card(oid, item, name="高领毛衣", title="羊毛高领毛衣"):
@@ -85,6 +85,27 @@ class OpportunityTests(unittest.TestCase):
         [reread] = self.read(card("101", "100002"), batch="2026-12-24T01:02:03+00:00")
         self.assertEqual(reread["status"], "failed")
         self.assertIn("每日上限不足", reread["note"])
+
+    def test_row_count_above_per_trend_is_honored(self):
+        """手填 5 件不能因为每商机默认 3 件被截成 3 件（提交后商机才会真正消失）。"""
+        db.set_setting(self.conn, "opportunity_per_trend", 3)
+        row = card("101", "100001")
+        row["panel_items"] = [{"opportunity_id": "101", "id": f"10000{i}",
+                               "title": "羊毛高领毛衣"} for i in range(1, 6)]
+        [stored] = self.read(row)
+        submissions.queue_submissions(*self.args, submission_ids=[stored["submission_id"]],
+                                      counts={stored["submission_id"]: 5})
+        [(action, payload)] = self.tasks()
+        self.assertEqual(action, "opportunity_api_submit")
+        self.assertEqual(len(payload["item_ids"]), 5)
+
+    def test_overview_counts_only_the_current_batch(self):
+        """商机发现状态分布与当前批对齐，不把旧批（上一轮读取）的行算进去。"""
+        self.read(card("101", "100001"))
+        self.read(card("102", "100002"), batch="2026-12-24T01:02:03+00:00")
+        counts, _ = api.board_counts(self.conn, "opportunity", "2026-12-23T00:00:00+00:00")
+        self.assertEqual(counts, {"ready": 1})
+        self.assertEqual(submissions.stats(*self.args)["counts"], {"candidate": 1})
 
     def test_refresh_without_panel_or_name_only_analysis_never_reuses_api_items(self):
         [first] = self.read(card("101", "100001"))

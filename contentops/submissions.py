@@ -243,12 +243,18 @@ def allocate(rows, *, limit, per_trend, counts=None, exclude=()):
         if row["status"] in ("queued", "submitting") or row["queue_queued"] or row["queue_claimed"]:
             continue
         count = (counts or {}).get(sid, per_trend)
-        cap = min(per_trend, int(count)) if str(count).isdigit() else 0
+        # 2026-12-29：页面「本次提报」现在默认填满可提报件数，逐行手填的数量必须被尊重；
+        # per_trend 只作为未显式传 counts 时的默认值，不再把已填的数量截成 3 件。
+        try:
+            cap = int(count)
+        except (TypeError, ValueError):
+            cap = 0
         if cap > 0:
             pool.append({"key": sid, "label": row["target_label"], "labels": row["labels"],
                          "index": row["page_index"], "cap": cap,
                          "matched": [i for i in row["matches"] if i["id"] not in blocked]})
-    picked = rules.pick_precise(pool, limit=limit, per_trend=per_trend)
+    rounds = max((item["cap"] for item in pool), default=per_trend)
+    picked = rules.pick_precise(pool, limit=limit, per_trend=rounds)
     return [{**item, "submission_id": item["key"], "key": item["label"]} for item in picked]
 
 
@@ -702,9 +708,17 @@ def mark_reviewed(connection, submission_id, status, note=""):
 
 
 def stats(connection, shop_id, module):
-    rows = connection.execute(
-        "SELECT status, COUNT(*) AS total FROM submissions WHERE shop_id=? AND module=? GROUP BY status",
-        (shop_id, module)).fetchall()
+    if module == "opportunity":
+        # 2026-12-29：商机概览/面板统计跟当前批对齐，避免把历史批的旧行算进「待提报/失败」。
+        batch = _current_batch(connection, shop_id, module)
+        rows = connection.execute(
+            "SELECT status, COUNT(*) AS total FROM submissions"
+            " WHERE shop_id=? AND module=? AND batch_id=? GROUP BY status",
+            (shop_id, module, batch)).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT status, COUNT(*) AS total FROM submissions WHERE shop_id=? AND module=? GROUP BY status",
+            (shop_id, module)).fetchall()
     counts = {row["status"]: row["total"] for row in rows}
     # 今日已提报：按真正提交时间算（submitted_at），件数按回执里记的 item_count 累加
     today = connection.execute(
