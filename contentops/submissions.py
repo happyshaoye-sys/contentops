@@ -89,7 +89,7 @@ def upsert_candidates(connection, shop_id, module, rows, batch_id=""):
         # 首次以 ID 读取时沿用同一商机的历史台账，不继承同名商机的状态或商品。
         if module == "opportunity" and opportunity_id:
             existing = connection.execute(
-                """SELECT submission_id FROM submissions
+                """SELECT submission_id, detail FROM submissions
                 WHERE shop_id=? AND module=? AND opportunity_id=? AND item_id=''
                 ORDER BY target_key=? DESC, updated_at DESC LIMIT 1""",
                 (shop_id, module, opportunity_id, key)).fetchone()
@@ -99,9 +99,18 @@ def upsert_candidates(connection, shop_id, module, rows, batch_id=""):
                 WHERE shop_id=? AND module=? AND target_key=? AND item_id=?""",
                 (shop_id, module, key, item_id)).fetchone()
         # 面板商品单独存 matched_items。不要截断 JSON，也不要用趋势名伪造商品标题。
-        detail = json.dumps({k: v for k, v in row.items()
-                             if k not in ("key", "label", "item_id", "labels", "item_ids", "panel_items")},
-                            ensure_ascii=False)
+        detail_data = {k: v for k, v in row.items()
+                       if k not in ("key", "label", "item_id", "labels", "item_ids", "panel_items")}
+        if existing and module == "opportunity":
+            # 2026-12-29：失败原因要跨「重新读取清单」保留。趋势字段会重建 detail，
+            # 不合并的话说明栏会只剩匹配统计，看不到上次为什么失败。
+            try:
+                old_detail = json.loads(existing["detail"] or "{}")
+            except (TypeError, ValueError):
+                old_detail = {}
+            if isinstance(old_detail, dict) and isinstance(old_detail.get("last_error"), dict):
+                detail_data["last_error"] = old_detail["last_error"]
+        detail = json.dumps(detail_data, ensure_ascii=False)
         if existing:
             connection.execute(
                 """UPDATE submissions SET target_key=?, target_label=?, labels=?, page_index=?, detail=?,
@@ -287,7 +296,12 @@ def candidates(connection, shop_id, module, *, status=None, limit=200, latest_ba
                 record["match_count"] = 0
                 record["matched_items"] = "[]"
                 detail["message"] = "缺少已核验的商机和商品 ID，请重新接口读取清单"
-        record["note"] = str(detail.get("message") or detail.get("previous", {}).get("message") or "")[:160]
+        last_error = detail.get("last_error") if isinstance(detail.get("last_error"), dict) else {}
+        if record["status"] in ("failed", "needs_review") and last_error.get("message"):
+            # 失败/待核对行优先显示最近一次失败原因；重新读取清单后的匹配统计不再盖住它。
+            record["note"] = str(last_error.get("message"))[:160]
+        else:
+            record["note"] = str(detail.get("message") or detail.get("previous", {}).get("message") or "")[:160]
         record["status_label"] = STATUS_LABEL.get(record["status"], record["status"])
         record["queue_state"] = ("执行中" if record.get("queue_claimed") else
                                  "排队等待扩展" if record.get("queue_queued") else "")
@@ -652,9 +666,15 @@ def finish_submission(connection, payload, result):
         previous = json.loads(row["detail"] or "{}")
     except (TypeError, ValueError):
         previous = {}
-    detail = json.dumps({**{k: v for k, v in (result or {}).items() if k != "facts"},
-                         "state": status, "message": message, "error_type": error_type,
-                         "previous": previous}, ensure_ascii=False)
+    detail_data = {**{k: v for k, v in (result or {}).items() if k != "facts"},
+                   "state": status, "message": message, "error_type": error_type,
+                   "previous": previous}
+    if status in ("failed", "needs_review"):
+        detail_data["last_error"] = {"state": status, "error_type": error_type,
+                                     "message": message, "at": now()}
+    else:
+        detail_data.pop("last_error", None)
+    detail = json.dumps(detail_data, ensure_ascii=False)
     if status == "submitted":
         connection.execute(
             "UPDATE submissions SET status=?, receipt=COALESCE(NULLIF(?,''), receipt), detail=?,"

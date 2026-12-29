@@ -71,6 +71,21 @@ class OpportunityTests(unittest.TestCase):
         self.assertEqual(json.loads(rows[0]["matched_items"])[0]["id"], "100002")
         self.assertEqual(self.read(batch="2026-12-23T03:02:03+00:00"), [])
 
+    def test_failure_reason_survives_a_reread(self):
+        """2026-12-29：重新读取清单不能把「上次为什么失败」覆盖成匹配统计。"""
+        [stored] = self.read(card("101", "100001"))
+        message = ("接口提报失败：平台剩余额度或每日上限不足，已停止提报"
+                   "（本次计划 3 件，未确认全部成功；平台额度剩余 171/200 件）")
+        submissions.finish_submission(
+            self.conn, {"submission_id": stored["submission_id"]},
+            {"state": "failed", "error_type": "quota_exceeded", "message": message})
+        [failed] = submissions.candidates(*self.args)
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("每日上限不足", failed["note"])
+        [reread] = self.read(card("101", "100002"), batch="2026-12-24T01:02:03+00:00")
+        self.assertEqual(reread["status"], "failed")
+        self.assertIn("每日上限不足", reread["note"])
+
     def test_refresh_without_panel_or_name_only_analysis_never_reuses_api_items(self):
         [first] = self.read(card("101", "100001"))
         submissions.apply_matches(*self.args, {"targets": [
