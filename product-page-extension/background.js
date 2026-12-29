@@ -8130,6 +8130,8 @@ async function runSoutuiVideo(item, config, payload) {
     // 商品搜推坑位已满（平台在商品卡片上标「坑位已满」）时，勾选框根本选不动，
     // 这不是我们的 bug，得把话说清楚，别让人以为勾选逻辑坏了。
     let slotFull = false;
+    // 2026-12-29：搜到的商品卡标「已下架」→ 勾选框点不动（不是勾选逻辑的问题）。
+    let delisted = false;
     if (productId && skipLink) {
       record("关联商品", false, "skip_link=true：这次不动关联商品");
     }
@@ -8241,6 +8243,10 @@ async function runSoutuiVideo(item, config, payload) {
           record("关联商品-搜索", Boolean(typed), `搜索框回读「${String(typed).slice(0, 26)}」`
             + `｜卡片 ${(dialog.boxes || []).length}｜已勾 ${dialog.checkedCount || 0}`
             + `｜首卡「${String((dialog.boxes || [])[0]?.text || "-").slice(0, 40)}」`);
+          const cardTexts = (dialog.boxes || []).map((row) => String(row.text || "")).join(" ");
+          delisted = /已下架/.test(cardTexts);
+          if (delisted) record("关联商品-下架", false,
+            `商品 ${productId} 在平台已下架（卡片标「已下架」），无法勾选关联 → 不能提报`);
           // 平台把「坑位已满」直接印在商品卡片上：这种卡片勾不动（不是勾选逻辑的问题）
           slotFull = /坑位已满|已达上限|无可发坑位|不可选择/
             .test((dialog.boxes || []).map((row) => String(row.text || "")).join(" "));
@@ -8533,7 +8539,10 @@ async function runSoutuiVideo(item, config, payload) {
           : (confirm
             ? (qualityBlocked
               ? `搜推素材：${qualityProblemText(quality)}，已停止提交（请删除或换图后重发）`
-              : (submitted ? `搜推素材：${thing}已上传并点「确认」` : `搜推素材：${thing}已上传，但「确认」没点成`))
+              : (submitted ? `搜推素材：${thing}已上传并点「确认」`
+                : (delisted ? `搜推素材：${thing}已上传，但商品 ${productId} 已在平台下架，关联不了商品，没有提交`
+                  : (!linked ? `搜推素材：${thing}已上传，但关联商品没成功，没有提交`
+                    : `搜推素材：${thing}已上传，但「确认」没点成`))))
             : `搜推素材：抽屉已填好（confirm=false，未提交）`
               + (hasQualityProblem(quality)
                 ? `｜质量预检：${qualityProblemText(quality)}`
