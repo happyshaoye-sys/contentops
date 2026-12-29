@@ -70,7 +70,9 @@ class BottomSceneTest(unittest.TestCase):
             wardrobe=buyershow.wardrobe_rule(TOPS), product_title=TOPS)
         self.assertIn("领口/门襟/纽扣/袖口/下摆", prompt)
         self.assertNotIn("必须全身入镜", prompt)
-        self.assertIn("over-the-shoulder", prompt)          # 上衣照旧能排过肩视角
+        # 2026-12-29：全款禁背身机位 → 上衣的老过肩机位也换成正面
+        self.assertNotIn("over-the-shoulder", prompt)
+        self.assertIn("straight-on eye-level shot", prompt)
         self.assertIn(buyershow.WARDROBE_TOP_ZH, prompt)
 
 

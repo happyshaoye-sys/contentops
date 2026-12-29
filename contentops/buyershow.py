@@ -1385,10 +1385,10 @@ NO_EXTRA_PARTS_EN = ("Keep every placket, button, zip, pocket or embroidery the 
 # 小羊铺满后背（机位是过肩视角、地点是衣柜前的镜子，画面主体就是后背）。
 # 所以图案款的提示词再加一句**短的、说清结果的**：背面是素面、不要复制正面的图案；
 # 放在尾部否定清单旁边（模型对尾部的中文否定句跟随更稳）。
-ONLY_FRONT_PLAIN_ZH = ("参考图只拍到正面：背面是素面、同色同面料，"
+ONLY_FRONT_PLAIN_ZH = ("参考图没拍到背面时：背面是素面、同色同面料，"
                         "不要把正面的刺绣、提花、印花、卡通或字母图案铺到后背。")
-ONLY_FRONT_PLAIN_EN = ("If the reference only shows the front, keep the back plain — "
-                       "never repeat the front embroidery, jacquard or print motifs. ")
+ONLY_FRONT_PLAIN_EN = ("If the back is not shown, keep it plain — "
+                       "never copy front embroidery, jacquard or print motifs. ")
 # 2026-12-23：蹲下/坐下这类动作会让下半身入镜；没写清楚，模型就画光腿
 #（1089832261643 中长款毛呢大衣蹲下系鞋带 → 出来是光腿）
 LEGS_COVERED_ZH = "下身穿长裤，不要露腿、不要露大腿。"
@@ -1666,7 +1666,9 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
                   and any(word in prompt for word in ("蹲下", "坐下整理", "坐在", "落座", "台阶上坐",
                                                       "crouch", "sits down", "takes a seat", "squat")))
     prompt = scene_planner.sanitize_actions(prompt, product_title)
-    motif = scene_planner.has_motif(product_title)
+    # 2026-12-29：不只是标题带图案词的款 → 所有模特款都加「没拍到背面就素面」的尾部约束（标题不可靠，
+    # 1097360813803「简约圆领毛衣」实物正面有雏菊+字母印花却不在图案词表里）。
+    motif = scene_planner.has_motif(product_title) or style == "model"
     if vest:
         prompt = drop_sleeveless(prompt) or prompt
         style_extra = drop_sleeveless(style_extra)

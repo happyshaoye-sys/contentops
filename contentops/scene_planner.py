@@ -806,10 +806,15 @@ def has_motif(title: str) -> bool:
     return any(word in str(title or "") for word in MOTIF_TITLE_WORDS)
 
 
-def sanitize_backview(text: str, title: str) -> str:
-    """图案款：老场景里的「过肩视角 / 镜面自拍 / 镜子地点」换成正面机位（别对着看不到的背面）。"""
+def sanitize_backview(text: str, title: str = "") -> str:
+    """老场景里的「过肩视角 / 镜面自拍 / 镜子地点」换成正面机位（别对着看不到的背面）。
+
+    2026-12-29：原来是「只有标题带图案词的款才换」。1097360813803 的标题是
+    「休闲圆领毛衣…」没有任何图案词，但实物正面有大朵雏菊+Pourt toi 字母 → 没被识别成图案款，
+    被排到「侧后方视角」后模型把正面的花和字抄到了后背。标题不可靠 → 所有款都换。
+    """
     out = str(text or "")
-    if not out or not has_motif(title):
+    if not out:
         return out
     for old, new in BACKVIEW_SCENE_REPLACE:
         out = out.replace(old, new)
@@ -1650,7 +1655,10 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
         actions = [row for row in actions if not needs_headwear(row[0])] or actions
     bottom = is_bottom(title)
     placket = has_placket(title)
-    motif = has_motif(title)
+    # 2026-12-29：图案款判定不再靠标题词（1097360813803 标题没图案词、实物有雏菊印花）。
+    # 模型看不到参考图没拍到的背面，背身机位（过肩/侧后方）就会把正面的花/字画到背上。
+    # 一律按「可能有图案」处理：不走背身机位、不排带镜子的地点。
+    motif = has_motif(title) or str(style) == "model"
     # 2026-12-23：会把这个商品画错的动作直接不排（套头款整理衣襟 / 非长袖推袖子 / 长款蹲下）
     actions = [row for row in actions if not action_blocked(row[0], title)] or actions
     if motif and str(style) == "model":
@@ -1691,9 +1699,12 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
         location = action = None
         # 两轮：先要求「(地点,动作) 全批唯一」且「同款内动作不重复」，
         # 排不满再放宽成只要求全批唯一（池子小的时候才会走到第二轮）。
-        for strict in (True, False):
+        # 2026-12-29：全款禁背身机位后要连带去掉 3 个「镜子」地点（池子小了），原来「同款家族不重复 +
+        # 全批(地点,动作)不重复」两档不够用，会退回完全放松 → 同款两篇落同一家居。加一档：
+        # 宁可(地点,动作)偶尔重复，也要保证同款内家族/动作不重复。
+        for strict, strict_pairs in ((True, True), (True, False), (False, False)):
             for attempt in range(len(locations) * len(actions)):
-                candidate_loc = locations[(index + attempt * 7) % len(locations)]
+                candidate_loc = locations[(index + attempt) % len(locations)]  # 2026-12-29：原步长7在地点池=91(7×13)时只走13个地点 → 同款家族重复；改步长1
                 candidate_indoor = _is_indoor(candidate_loc[0])
                 pool = [row for row in actions
                         if _action_fits(row[0], candidate_indoor, candidate_loc[0])] or actions
@@ -1701,7 +1712,7 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
                 # 最大公约数会把可选值压缩成 池长/gcd 个（26 条动作配步长 3 只剩 7 个），
                 # 这正是原来"动作重复"的同一个坑。
                 candidate_act = pool[(index + attempt) % len(pool)]
-                if (candidate_loc[0], candidate_act[0]) in used_pairs:
+                if strict_pairs and (candidate_loc[0], candidate_act[0]) in used_pairs:
                     continue
                 if strict and candidate_act[0] in slot_actions:
                     continue

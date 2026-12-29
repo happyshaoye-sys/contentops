@@ -34,10 +34,12 @@ class MotifBackviewTest(unittest.TestCase):
         for axis in axes:
             self.assertNotIn(axis["camera_zh"], scene_planner.BACKVIEW_CAMERAS)
             self.assertNotIn("镜", axis["location_zh"])       # 镜子里照样会露出后背
-        # 素色款照旧会排到过肩视角（不是把整个池子改没了）
+        # 2026-12-29：标题没图案词的款也一律不走背身机位（1097360813803 简约圆领毛衣实际有大雏菊印花）
         plain_axes = scene_planner.batch_axes(60, count=4, style="model", season="winter",
                                              seed="motif|axes", title=PLAIN)
-        self.assertTrue(any(axis["camera_zh"] == "过肩视角" for axis in plain_axes))
+        for axis in plain_axes:
+            self.assertNotIn(axis["camera_zh"], scene_planner.BACKVIEW_CAMERAS)
+            self.assertNotIn("镜", axis["location_zh"])
 
     def test_sanitize_backview_rewrites_old_scenes(self):
         scene = dict(OLD_SCENE)
@@ -48,8 +50,8 @@ class MotifBackviewTest(unittest.TestCase):
         self.assertIn("straight-on eye-level shot", scene["en"])
         self.assertNotIn("过肩", scene["zh"])
         self.assertNotIn("镜子", scene["zh"])
-        # 素色款不动
-        self.assertEqual(scene_planner.sanitize_backview(OLD_SCENE["en"], PLAIN), OLD_SCENE["en"])
+        # 2026-12-29：标题没图案词的款也换（不能只靠标题猜图案）
+        self.assertNotIn("over-the-shoulder", scene_planner.sanitize_backview(OLD_SCENE["en"], PLAIN))
 
     def test_prompt_tells_the_model_the_back_stays_plain(self):
         prompt = buyershow.build_prompt(
@@ -75,9 +77,10 @@ class MotifBackviewTest(unittest.TestCase):
             "run-plain", "1097022831204", 1, "model", OLD_SCENE, "",
             features_en="blue sweater", features_zh="圆领毛衣",
             wardrobe=buyershow.wardrobe_rule(PLAIN), product_title=PLAIN)
-        self.assertNotIn(buyershow.ONLY_FRONT_PLAIN_ZH, prompt)
-        # 素色款不换机位（过肩视角照旧）
-        self.assertIn("over-the-shoulder angle", prompt)
+        # 2026-12-29：标题没图案词的款也加「背面素面」约束、也换掉背身机位
+        self.assertIn(buyershow.ONLY_FRONT_PLAIN_ZH, prompt)
+        self.assertIn("straight-on eye-level shot", prompt)
+        self.assertNotIn("over-the-shoulder angle", prompt)
         self.assertLessEqual(len(prompt), jimeng_image.PROMPT_LIMIT)
 
 

@@ -33,7 +33,8 @@ LOOKS = tuple(dict.fromkeys((*buyershow.MODEL_LOOKS, *LOOKS_PRODUCT)))
 
 # 通用块：两个款式都必须有
 COMMON = [
-    ("场景句原文在里面", SCENE["en"]),
+    # 2026-12-29：全款禁背身机位 → SCENE 里的 over-the-shoulder 被换成正面平视，按换过的断言
+    ("场景句原文在里面（背身机位改正面）", SCENE["en"].replace("over-the-shoulder angle", "straight-on eye-level shot")),
     ("英文否定句", "Not a studio render, no text overlay, no watermark."),
     ("中文否定清单（去文字/水印/促销贴纸）", "画面中不要出现任何文字、字母、品牌字样"),
     # 2026-12-15 加：商品锁定段（颜色/图案位置/版型/细节与参考图一致）
@@ -220,8 +221,10 @@ plain_prompt = buyershow.build_prompt(
     features_en="blue sweater", features_zh="圆领毛衣",
     wardrobe=buyershow.wardrobe_rule("百家好简约圆领针织毛衣女"),
     product_title="百家好简约圆领针织毛衣女")
-check(buyershow.ONLY_FRONT_PLAIN_ZH not in plain_prompt, "素色款：不加「背面素面」这句（省字数）")
-check("over-the-shoulder angle" in plain_prompt, "素色款：过肩视角照旧")
+# 2026-12-29：标题没图案词的款也按可能带图案保护（1097360813803 简约圆领毛衣正面有雏菊+字母）
+check(buyershow.ONLY_FRONT_PLAIN_ZH in plain_prompt, "无图案词款：也加「背面素面」这句")
+check("over-the-shoulder angle" not in plain_prompt, "无图案词款：背身机位也换正面")
+check("straight-on eye-level shot" in plain_prompt, "无图案词款：换成正面平视")
 
 print("\n=========== 空场景 ===========")
 try:
