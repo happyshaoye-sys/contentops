@@ -553,7 +553,7 @@ ACTIONS_MODEL = (
     ("在台阶上坐下", "takes a seat on the steps"),
     ("靠着栏杆远望", "leans on the railing and looks out"),
     ("蹲下系鞋带", "crouches to tie a shoelace"),
-    ("捧着咖啡杯", "holds a takeaway coffee with both hands"),
+    ("捧着咖啡杯", "holds one takeaway coffee cup in both hands"),
     ("对镜整理衣摆", "checks the hem in a mirror"),
     ("伸懒腰转身", "stretches and turns around"),
     ("坐下整理衣襟", "sits down and adjusts the front placket"),

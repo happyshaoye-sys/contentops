@@ -31,6 +31,12 @@ class SceneGuards1226Test(unittest.TestCase):
         self.assertNotIn("three-quarter view from behind", out)
         self.assertNotIn("侧后方视角", sp.sanitize_backview("侧后方视角展示这件小狗图案毛衣", "小狗图案毛衣"))
 
+    def test_coffee_action_is_one_cup_not_two(self):
+        """2026-12-29 运营：提示词写 a takeaway coffee with both hands → 模型画成一手一个杯子。
+        改成 one takeaway coffee cup in both hands（明确只有一个杯）。"""
+        self.assertIn(("捧着咖啡杯", "holds one takeaway coffee cup in both hands"), sp.ACTIONS_MODEL)
+        self.assertNotIn("holds a takeaway coffee with both hands", str(sp.ACTIONS_MODEL))
+
 
 if __name__ == "__main__":
     unittest.main()
