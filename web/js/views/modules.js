@@ -131,7 +131,9 @@ function moduleCard(item) {
         ${batch ? `<div class="notice">不产出视频素材：走「接口读取清单 → 勾选商机 → 批量提报 → 回查审核」。
           读取与提报都直接调平台接口（商机列表 / 可提报商品 / item.report），中台负责候选、额度、去重与台账。</div>` : ""}
         <dl class="kv">
-          <dt>${esc(item.today_label || "今日提交")}</dt><dd>${fmt.n(item.published_today)} 条</dd>
+          <dt>${esc(item.today_label || "今日提交")}</dt><dd>${item.code === "opportunity"
+            ? `${fmt.n(item.published_today)} 个 · ${fmt.n(item.published_today_items || 0)} 件`
+            : `${fmt.n(item.published_today)} 条`}</dd>
           <dt>${item.code === "opportunity" ? "当前批总数" : "在册总数"}</dt><dd>${fmt.n(total)} 条</dd>
           <dt>口径</dt><dd class="hint">${esc(item.metric || "—")}</dd>
           ${positions ? `<dt>覆盖位置</dt><dd class="hint">${esc(positions)}</dd>` : ""}

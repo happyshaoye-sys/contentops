@@ -3668,7 +3668,7 @@ BOARD_TODAY = {
     "guanghe": "今日发布",
     "soutui": "今日发布",
     "main_video": "今日挂载",
-    "opportunity": "今日提报",
+    "opportunity": "今日已提报商机",
 }
 BOARD_LABELS = {
     "piece": {"generating": "生成中", "ready": "已出图待发布", "review": "待自检",
@@ -3803,6 +3803,12 @@ def modules_view():
         records = []
         for code, label, host, note in const.BOARDS:
             counts, today = board_counts(connection, code, since)
+            today_items = None
+            if code == "opportunity":
+                today_items = connection.execute(
+                    "SELECT COALESCE(SUM(item_count),0) FROM submissions WHERE module='opportunity'"
+                    " AND status IN ('submitted','approved') AND COALESCE(submitted_at, updated_at)>=?",
+                    (since,)).fetchone()[0]
             readiness = None
             if code in const.MODULE_CODES:
                 checks = rows(connection.execute(
@@ -3816,6 +3822,7 @@ def modules_view():
                 "code": code, "label": label, "host": host, "metric": note,
                 "counts": counts, "labels": BOARD_LABELS.get(code, {}),
                 "today_label": BOARD_TODAY.get(code, "今日提交"), "published_today": today,
+                "published_today_items": today_items,
                 "link": BOARD_LINK.get(code, {}),
                 "readiness": readiness,
                 "positions": [{"code": position, "label": position_label}
