@@ -569,9 +569,37 @@ def queue_submissions(connection, shop_id, module, *, keys=None, product_ids=Non
         for row in rows:
             if row["submission_id"] not in by_sid and not row.get("matches"):
                 skipped.append(row["target_label"] + "（无符合特征的未报商品）")
+        # 给运营解释「选中/填写 N 件，实际只排队 M 件」的差额：
+        # 同一商品可能同时命中多个商机，同一批只分配一次；其余差额是本次额度不够。
+        requested_items, unique_items = 0, set()
+        for row in rows:
+            if (row["status"] in ("queued", "submitting") or row["queue_queued"]
+                    or row["queue_claimed"]):
+                continue
+            count = wanted_counts.get(row["submission_id"], per_trend)
+            try:
+                row_cap = int(count)
+            except (TypeError, ValueError):
+                row_cap = 0
+            if row_cap <= 0:
+                continue
+            chosen_ids = [item["id"] for item in (row.get("matches") or [])[:row_cap]]
+            requested_items += len(chosen_ids)
+            unique_items.update(chosen_ids)
+        duplicate_items = max(0, requested_items - len(unique_items))
+        limit_skipped = max(0, len(unique_items) - len(picked))
         total = sum(len(item["titles"]) for item in queued)
         message = f"已排队 {len(queued)} 个商机（共 {total} 件）" if queued else (
             skipped[0] if skipped else "没有可提报的商机，请重新接口读取清单")
+        notes = []
+        if queued and duplicate_items:
+            notes.append(
+                f"你填的 {requested_items} 件里有 {duplicate_items} 件是同一商品命中多个商机"
+                "（同一批只提报一次）")
+        if queued and limit_skipped:
+            notes.append(f"{limit_skipped} 件因本次平台剩余额度/每日上限不够没排")
+        if notes:
+            message += "（" + "；".join(notes) + "，未排的仍留在列表）"
         db.log(connection, shop_id, "rpa", f"批量{const.MODULE_LABEL.get(module, module)}", "排队",
                detail=message)
         return queued, skipped, message

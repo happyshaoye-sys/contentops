@@ -126,6 +126,15 @@ class OpportunityTests(unittest.TestCase):
         themes, items = submissions.today_successes(self.conn, "test-shop", "opportunity", since)
         self.assertEqual((themes, items), (2, 4))
 
+    def test_queue_message_explains_duplicate_products_across_themes(self):
+        """选中合计 2 件但同一商品命中两个商机：只排队 1 件，并说明差额原因。"""
+        rows = self.read(card("101", "100001"), card("102", "100001"))
+        counts = {row["submission_id"]: 1 for row in rows}
+        queued, _, message = submissions.queue_submissions(
+            *self.args, submission_ids=list(counts), counts=counts)
+        self.assertEqual(sum(len(item["titles"]) for item in queued), 1)
+        self.assertIn("同一商品命中多个商机", message)
+
     def test_refresh_without_panel_or_name_only_analysis_never_reuses_api_items(self):
         [first] = self.read(card("101", "100001"))
         submissions.apply_matches(*self.args, {"targets": [
