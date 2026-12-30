@@ -159,7 +159,7 @@ class OpportunityTests(unittest.TestCase):
         self.assertEqual(count, 1)
 
     def test_auto_submits_candidate_rows_after_discover(self):
-        """读取完成后只自动排「候选」，按可提报件数提交受额度约束。"""
+        """读取完成后自动排有未报匹配的候选，按可提报件数提交受额度约束。"""
         [stored] = self.read(card("101", "100001"))
         discover_id = "auto-discover-test"
         result = json.dumps({"state": "ok", "message": "读取完成", "facts": {"count": 1}})
@@ -185,6 +185,56 @@ class OpportunityTests(unittest.TestCase):
         self.assertEqual(payload["submission_id"], stored["submission_id"])
         run = self.conn.execute("SELECT * FROM opportunity_auto_runs WHERE day='2026-12-29'").fetchone()
         self.assertEqual((run["phase"], run["queued_rows"], run["queued_items"]), ("done", 1, 1))
+
+    def test_auto_safe_scope_includes_remaining_and_precheck_failures_only(self):
+        """读取后自动补报：已提报剩余 + 提交前校验失败；回执未确认/额度不足/失败不自动重试。"""
+        rows = self.read(
+            card("101", "100001", name="高领毛衣", title="羊毛高领毛衣"),
+            card("102", "100002", name="圆领毛衣", title="羊毛圆领毛衣"),
+            card("103", "100003", name="V领毛衣", title="羊毛V领毛衣"),
+            card("104", "100004", name="针织开衫", title="羊毛针织开衫"),
+            card("105", "100005", name="半高领毛衣", title="羊毛半高领毛衣"),
+        )
+        by_item = {json.loads(row["matched_items"])[0]["id"]: row for row in rows}
+        self.conn.execute("UPDATE submissions SET status='submitted' WHERE submission_id=?",
+                          (by_item["100001"]["submission_id"],))
+        self.conn.execute(
+            "UPDATE submissions SET status='needs_review', detail=? WHERE submission_id=?",
+            (json.dumps({"last_error": {"error_type": "trend_binding_failed"}}),
+             by_item["100002"]["submission_id"]))
+        for item_id, error_type in (("100003", "receipt_unconfirmed"),
+                                    ("100004", "quota_exceeded")):
+            self.conn.execute(
+                "UPDATE submissions SET status='needs_review', detail=? WHERE submission_id=?",
+                (json.dumps({"last_error": {"error_type": error_type}}),
+                 by_item[item_id]["submission_id"]))
+        self.conn.execute("UPDATE submissions SET status='failed' WHERE submission_id=?",
+                          (by_item["100005"]["submission_id"],))
+
+        discover_id = "auto-discover-test"
+        result = json.dumps({"state": "ok", "message": "读取完成", "facts": {"count": 5}})
+        self.conn.execute(
+            "INSERT INTO rpa_queue VALUES (?, '', 'test-shop', 'opportunity_api_discover', ?,"
+            " 'done', NULL, '', ?, '2026-12-29T02:00:00+00:00', '2026-12-29T02:00:00+00:00')",
+            (discover_id, json.dumps({"module": "opportunity", "shop_id": "test-shop"}), result))
+        opportunity_auto.ensure_tables(self.conn)
+        self.conn.execute(
+            "INSERT INTO opportunity_auto_runs (shop_id, day, phase, discover_id, created_at, updated_at)"
+            " VALUES ('test-shop', '2026-12-29', 'discovering', ?,"
+            " '2026-12-29T02:00:00+00:00', '2026-12-29T02:00:00+00:00')", (discover_id,))
+        db.set_setting(self.conn, "opportunity_auto", 1)
+        db.set_setting(self.conn, "opportunity_auto_hour", 9)
+        db.set_setting(self.conn, "platform_quota_limit", 200)
+        db.set_setting(self.conn, "platform_quota_remaining", 50)
+        now = datetime(2026, 12, 29, 10, 0, tzinfo=opportunity_auto.CHINA_TZ)
+        self.assertTrue(opportunity_auto._process_shop(self.conn, "test-shop", now))
+
+        jobs = [json.loads(row["payload"]) for row in self.conn.execute(
+            "SELECT payload FROM rpa_queue WHERE action='opportunity_api_submit'")]
+        submitted = {item_id for job in jobs for item_id in job["item_ids"]}
+        self.assertEqual(submitted, {"100001", "100002"})
+        run = self.conn.execute("SELECT * FROM opportunity_auto_runs WHERE day='2026-12-29'").fetchone()
+        self.assertEqual((run["phase"], run["queued_rows"], run["queued_items"]), ("done", 2, 2))
 
     def test_refresh_without_panel_or_name_only_analysis_never_reuses_api_items(self):
         [first] = self.read(card("101", "100001"))

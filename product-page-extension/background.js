@@ -14758,13 +14758,25 @@ async function runApiDiscover(item, config, payload) {
         error: readProducts ? row.error : "未请求商品明细"}),
     }));
     const total = items.reduce((sum, row) => sum + (row.panel_count || 0), 0);
+    // 2026-12-30：这里的 total 是「未提报候选在 200 个趋势里出现的次数」，
+    // 同一件商品常同时出现在几十上百个趋势下。之前直接写成「共 N 件商品」，
+    // 会让人误以为扫到了 5 万件货。明确区分出现次数与按商品 ID 去重后的件数。
+    const unreportedIds = new Set();
+    for (const row of items) {
+      for (const item of row.panel_items || []) {
+        if (!item.reported && !item.disabled && item.id) unreportedIds.add(String(item.id));
+      }
+    }
     await report(config, item.rpa_id, {
       state: "ok",
       message: `接口读取完成（${source === "bg" ? "后台直连，未切换页面" : "页面注入"}）：`
-        + `读到 ${items.length} 个商机，共 ${total} 件未提报商品`
+        + `读到 ${items.length} 个商机；未提报候选出现 ${total} 次，`
+        + `按商品 ID 去重后 ${unreportedIds.size} 件商品`
+        + `（同一商品会同时命中多个趋势，出现次数不等于商品数）`
         + (outcome.moduleType ? `（moduleType=${outcome.moduleType}）` : "")
         + (bgRows.length ? "" : `；后台直连失败原因：${bgError}`),
       facts: {items, api: outcome.api, tried: outcome.tried, log: outcome.log, source,
+        occurrences: total, unique_items: unreportedIds.size,
         quota: source === "bg" ? await quotaOf() : outcome.quota},
     });
   } catch (error) {

@@ -3038,7 +3038,12 @@ def finish_rpa(connection, rpa_id, result):
         if module == "opportunity":
             submissions.record_platform_quota(connection, (result or {}).get("facts") or {})
         # 存摘要，避免截断大清单后 result 变成非法 JSON。商品明细在 submissions。
-        summary = {**(result or {}), "facts": {"count": len(rows) if ok else 0}}
+        facts_summary = {"count": len(rows) if ok else 0}
+        for key in ("occurrences", "unique_items"):
+            value = ((result or {}).get("facts") or {}).get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                facts_summary[key] = value
+        summary = {**(result or {}), "facts": facts_summary}
         changed = connection.execute(
             "UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=? AND status IN ('queued','claimed')",
             ("done" if ok else "failed", json.dumps(summary, ensure_ascii=False), db.now(), rpa_id)).rowcount

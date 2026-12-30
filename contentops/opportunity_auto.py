@@ -2,11 +2,16 @@
 
 每天北京时间到点：
   1. 自动排一次接口读取（10 页 × 20 = 200 个趋势，带商品明细）；
-  2. 读取任务完成后，把当前批里状态为「候选」且可提报件数 > 0 的商机，
-     按每行「可提报」件数排进提报队列；
+  2. 读取任务完成后，把当前批里仍有「未报且 ≥80 分匹配商品」的商机，
+     按每行「可提报」件数排进提报队列。可自动补报的范围：
+       - 候选（candidate）；
+       - 已提报但仍有未报商品（submitted，未报商品已被匹配层排除）；
+       - 提交前就校验失败、尚未调用提报接口的（needs_review 且
+         last_error.error_type=trend_binding_failed）。本次读取刚刚重建了清单，
+         所以这类行可安全重试；提交后回执未确认或额度不足的行不自动重试；
   3. 全程受平台剩余额度、中台每日上限、RPA 通道与全局商品去重约束。
 
-只自动提交「候选」，不重试失败 / 需人工核对 / 已提报但还有剩余的行。
+不自动重试 failed、receipt_unconfirmed、quota_exceeded 等可能已经提交过的行。
 """
 from __future__ import annotations
 
@@ -68,6 +73,33 @@ def _finish(connection, run, phase, message, *, batch_id="", queued_rows=0, queu
                  f"商机自动提报失败：{str(message or '见执行日志')[:240]}", shop_id=run["shop_id"])
 
 
+def _safe_auto_counts(connection, shop):
+    """本次读取后可以安全自动提报的行：每行「未报且匹配」件数。
+
+    失败/回执未确认/额度不足的行可能已经在平台提交过，绝不由自动任务重试。
+    trend_binding_failed 是在调用 item.report 之前就停下的校验失败，且现在读到的
+    是刚重建的清单，所以允许自动补报。已提报行只取匹配层剩下的未报商品。
+    """
+    rows = submissions.candidates(connection, shop, "opportunity", status="all", limit=500)
+    counts = {}
+    for row in rows:
+        remaining = int(row["match_count"] or 0)
+        if remaining <= 0 or not row.get("opportunity_id"):
+            continue
+        status = str(row.get("status") or "")
+        eligible = status in ("candidate", "submitted")
+        if status == "needs_review":
+            try:
+                detail = json.loads(row.get("detail") or "{}")
+            except (TypeError, ValueError):
+                detail = {}
+            error = detail.get("last_error") if isinstance(detail.get("last_error"), dict) else {}
+            eligible = str(error.get("error_type") or "") == "trend_binding_failed"
+        if eligible:
+            counts[row["submission_id"]] = remaining
+    return counts
+
+
 def _process_shop(connection, shop, now=None):
     settings = policy(connection)
     if not settings["auto"]:
@@ -93,7 +125,8 @@ def _process_shop(connection, shop, now=None):
             " VALUES (?, ?, 'discovering', ?, ?, ?)",
             (shop, day, discover_id, db.now(), db.now()))
         db.log(connection, shop, "rpa", "商机自动提报", "读取清单排队",
-               detail="每天自动读 200 个趋势；完成后自动排「候选」商机")
+               detail="每天自动读 200 个趋势；完成后自动排仍有未报匹配商品的商机"
+                      "（候选、已提报剩余、提交前校验失败；提交后未确认/失败不自动重试）")
         return True
     if run["phase"] != "discovering":
         return False
@@ -118,11 +151,11 @@ def _process_shop(connection, shop, now=None):
         return True
     submissions.record_platform_quota(connection, result.get("facts") or {})
     batch_id = submissions._current_batch(connection, shop, "opportunity")
-    rows = submissions.candidates(connection, shop, "opportunity", status="candidate", limit=500)
-    counts = {row["submission_id"]: int(row["match_count"])
-              for row in rows if int(row["match_count"] or 0) > 0 and row.get("opportunity_id")}
+    counts = _safe_auto_counts(connection, shop)
     if not counts:
-        _finish(connection, run, "done", "读取完成，当前没有状态为「候选」的可提报商机",
+        _finish(connection, run, "done",
+                "读取完成，当前没有可安全自动提报的未报匹配商品"
+                "（提交后回执未确认、额度不足和失败的行不自动重试）",
                 batch_id=batch_id)
         return True
     daily_max = int(db.get_setting(connection, "opportunity_daily_max", 200) or 200)

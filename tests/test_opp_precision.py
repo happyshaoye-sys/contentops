@@ -74,6 +74,38 @@ class PrecisionTests(unittest.TestCase):
                 result = self.check(trend, title, "style", True, {"features": [feature]})
                 self.assertIn(f"主图「{feature}」", result["evidence"])
 
+    def test_trend_name_objective_attributes_are_direct_evidence(self):
+        """2026-12-30：趋势名明确写了客观特征，标题也写出同一特征时可直接命中。
+
+        这些趋势原先未收录规则，要求完整风格名出现在标题里，导致 0 匹配。
+        只接受材质/图案/结构/穿法，不用「风、美学、低饱和」等词外推；
+        仍然要求标题有明确证据，命中分数 93，不低于 80。
+        """
+        for trend, title in [
+            ("双排扣穿搭", "撞色双排扣仿羊羔毛短外套"),
+            ("费尔岛风", "费尔岛提花针织开衫"),
+            ("街头丹宁", "复古宽松牛仔夹克"),
+            ("街头丹宁", "高腰直筒丹宁半身裙"),
+            ("毛革拼接美学", "仿皮毛一体翻领外套"),
+            ("纸片叠穿", "轻薄羽绒马甲叠穿背心"),
+            ("轻量叠搭美学", "羊毛针织马甲叠穿"),
+        ]:
+            with self.subTest(trend=trend, title=title):
+                result = self.check(trend, title, "style", True)
+                self.assertEqual(result["score"], 93)
+        for trend, title in [
+            ("双排扣穿搭", "单排扣毛呢外套"),
+            ("费尔岛风", "菱格提花针织开衫"),
+            ("街头丹宁", "黑色阔腿休闲裤"),
+            ("街头丹宁", "非牛仔休闲裤"),
+            ("毛革拼接美学", "纯棉拼接卫衣"),
+            ("纸片叠穿", "轻薄羽绒半身裙"),
+            ("轻量叠搭美学", "宽松长袖T恤"),
+            ("轻量叠搭美学", "非叠穿普通马甲"),
+        ]:
+            with self.subTest(trend=trend, title=title):
+                self.check(trend, title, "style", False)
+
     def test_broad_terms_and_unverified_visuals_do_not_trigger_style(self):
         for trend in ["玩趣学院风", "低能量极简风", "软质通勤风", "高智英气风",
                       "上城西部风", "返潮复古", "抗冷空气穿搭", "未知美学", "", "167726401"]:
