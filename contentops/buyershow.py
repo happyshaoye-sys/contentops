@@ -1389,6 +1389,11 @@ ONLY_FRONT_PLAIN_ZH = ("参考图没拍到背面时：背面是素面、同色�
                         "不要把正面的刺绣、提花、印花、卡通或字母图案铺到后背。")
 ONLY_FRONT_PLAIN_EN = ("If the back is not shown, keep it plain — "
                        "never copy front embroidery, jacquard or print motifs. ")
+# 2026-12-29：1094597006921 的提示词虽写了「背面素面、不铺图案」，但旧约束只改场景文字，
+# 没有明令禁止背身机位，模型仍转过去并把正面小狗印花铺到后背。
+# 模特款统一加正面硬约束（中文必留，英文可随超长降级丢掉）。
+FRONT_ONLY_ZH = "人物必须正面或四分之三侧脸朝向镜头，禁止背对镜头、禁止拍后背或后脑勺。"
+FRONT_ONLY_EN = " Always face the camera; never turn your back; no rear view or back-of-head shot."
 # 2026-12-23：蹲下/坐下这类动作会让下半身入镜；没写清楚，模型就画光腿
 #（1089832261643 中长款毛呢大衣蹲下系鞋带 → 出来是光腿）
 LEGS_COVERED_ZH = "下身穿长裤，不要露腿、不要露大腿。"
@@ -1807,6 +1812,9 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             "促销贴纸、横幅、水印、二维码；参考图里的促销信息一律不要画进结果，"
             "只还原商品本身的款式、颜色、面料和工艺细节。"),
     ]
+    if style == "model":
+        segments.append((0, " " + FRONT_ONLY_ZH))
+        segments.append((4, " " + FRONT_ONLY_EN))
     if style_extra:
         segments.append((0, f"\n{style_extra}"))
     return _fit_prompt(segments)
@@ -1860,6 +1868,40 @@ def _finish_replacement(connection, identity, plan, keys, archive_dir=""):
         " WHERE run_id=? AND product_id=? AND idx=? AND regen_plan=?",
         (json.dumps(keys), plan["id"], _now(), archive_dir,
          json.dumps(detail, ensure_ascii=False) if detail else "", *identity, row["regen_plan"])).rowcount == 1
+
+
+REFERENCE_COPY_MAE = 15.0
+
+
+def _reference_similarity(path, references):
+    """成品与输入参考图的平均像素差；越低越像原图泄露。
+
+    2026-12-29：1078050608644-p3-4 与锁定的参考图 B 差 7.75（正常生成图同业是 84–100），
+    即梦把参考图原样放大后混进了 4 张里；两天的批各查到 1 张这种原图泄露。
+    """
+    from PIL import Image, ImageChops, ImageOps, ImageStat
+
+    def load(value):
+        try:
+            target = Path(str(value))
+            if not target.is_file():
+                return None
+            with Image.open(target) as source:
+                return ImageOps.exif_transpose(source).convert("RGB").resize((256, 342))
+        except (OSError, ValueError):
+            return None
+
+    image = load(path)
+    if image is None:
+        return 999.0
+    best = 999.0
+    for reference in references or []:
+        other = load(reference)
+        if other is None:
+            continue
+        difference = ImageChops.difference(image, other)
+        best = min(best, sum(ImageStat.Stat(difference).mean) / 3)
+    return best
 
 
 def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
@@ -1961,6 +2003,19 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
 
     # 补图过程中下载失败不能再次提交计费请求。
     saved_list = _jimeng_call(_series, attempts=1) if plan else _jimeng_call(_series)
+    # 2026-12-29：拒绝「原图回传」。只重生成一次；仍有原图泄露就停下，不把参考图当成品发出去。
+    reference_paths = [str(item) for item in (reference_source, person_source)
+                       if item and Path(str(item)).is_file()]
+    if reference_paths and any(_reference_similarity(saved["path"], reference_paths)
+                               <= REFERENCE_COPY_MAE for saved in saved_list):
+        if plan:
+            raise RuntimeError("补图产出与参考图几乎相同（原图回传），已停止，未采用")
+        db.log(connection, str(run.get("shop_id") or ""), "local", "买家秀 · 即梦原图回传",
+               "重生成", detail=f"商品 {product_id} 第 {idx} 篇：有一张成品与参考图几乎相同，自动重出一次")
+        saved_list = _jimeng_call(_series, attempts=1)
+        if any(_reference_similarity(saved["path"], reference_paths)
+               <= REFERENCE_COPY_MAE for saved in saved_list):
+            raise RuntimeError("即梦产出仍有一张与参考图几乎相同（原图回传），已停止，未采用")
     for slot, saved in zip(slots, saved_list):
         relative = saved["path"].relative_to(jimeng_image.ROOT).as_posix()
         keys[slot] = f"local:{relative}"

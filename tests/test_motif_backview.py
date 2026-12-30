@@ -67,6 +67,8 @@ class MotifBackviewTest(unittest.TestCase):
         self.assertIn(buyershow.ONLY_FRONT_PLAIN_ZH, prompt)
         self.assertIn("背面是素面", prompt)
         self.assertIn("不要把正面的刺绣、提花、印花、卡通或字母图案铺到后背", prompt)
+        self.assertIn(buyershow.FRONT_ONLY_ZH, prompt)
+        self.assertIn("禁止背对镜头", prompt)
         # 超长降级也只丢英文块，中文这句一定在
         self.assertLessEqual(len(prompt), jimeng_image.PROMPT_LIMIT)
         self.assertIn("参考图没拍到的背面不要凭空加图案", prompt)
@@ -79,6 +81,7 @@ class MotifBackviewTest(unittest.TestCase):
             wardrobe=buyershow.wardrobe_rule(PLAIN), product_title=PLAIN)
         # 2026-12-29：标题没图案词的款也加「背面素面」约束、也换掉背身机位
         self.assertIn(buyershow.ONLY_FRONT_PLAIN_ZH, prompt)
+        self.assertIn(buyershow.FRONT_ONLY_ZH, prompt)
         self.assertIn("straight-on eye-level shot", prompt)
         self.assertNotIn("over-the-shoulder angle", prompt)
         self.assertLessEqual(len(prompt), jimeng_image.PROMPT_LIMIT)

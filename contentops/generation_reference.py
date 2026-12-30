@@ -116,6 +116,9 @@ def _candidate(path, stamp, *, pale_background=False, allow_full_span=False):
     width, height = image.size
     if min(width, height) < 40:
         return None
+    # 新促销版式（浅底 + 红价签）不能作为 A：A 定商品，会把促销文字一起带进图。
+    if _has_price_tag(image):
+        return None
 
     # 从上边缘取背景色，避免把棕色衣料当作肤色过滤。
     rim = [image.getpixel((x * (width - 1) // 8, y)) for x in range(9)
@@ -198,6 +201,44 @@ def _promo_rows(image, base, close=45, far=45):
     return rows
 
 
+def _has_price_tag(image):
+    """识别 2026-12-26 起的新促销版式：浅色横条 + 左下/底部高饱和红色价签块。
+
+    原来的条幅检测只认「整行同色、颜色与背景差很远」的深色横条；这批图底部是
+    白/浅灰横条，价格块只占左下角，整行颜色不一致，所以被误判成干净参考图。
+    这里改用连通域：底部出现一块宽而矮、填充率高的红色矩形（价签）就判定有促销贴图。
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+        width, height = image.size
+        if not width or not height:
+            return False
+        thumb = image.resize((180, max(1, int(height * 180 / width))))
+        arr = np.asarray(thumb).astype(np.int16)
+        red, green, blue = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        mask = ((red > 125) & (red - green > 45) & (red - blue > 45)
+                & (green < 115) & (blue < 115)).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
+        height, width = mask.shape
+        for index in range(1, count):
+            x, y, w, h, area = stats[index]
+            # 价签块必须真正贴到底边（≥92% 高度）；老版「整条深红横幅 + 左上角红块」
+            # 的红块底部只在 88% 左右，不能误判成新价签（它有 _promo_rows 单独处理）。
+            if (y + h >= height * 0.92 and y >= height * 0.45
+                    and width * 0.12 <= w <= width * 0.60
+                    and height * 0.045 <= h <= height * 0.35
+                    and area / max(1, w * h) > 0.35):
+                return True
+    except Exception:  # noqa: BLE001 - 图片坏/缺少 cv2 时退回旧检测，不影响出图
+        return False
+    return False
+
+
 @lru_cache(maxsize=512)
 def _portrait(path, stamp):
     """模特上身图能不能当 B（定人物）：允许半身/贴边，但必须有人穿、无大字、颜色采得到。
@@ -218,6 +259,10 @@ def _portrait(path, stamp):
         return None
     width, height = image.size
     if min(width, height) < 40:
+        return None
+    # 2026-12-29：浅底红价签的新促销图，无法安全裁掉「BASIC HOUSE」大字；
+    # 整张拒掉，宁可这篇不用模特参考（走生成人设），也不能把促销条带进成图。
+    if _has_price_tag(image):
         return None
     rim = [image.getpixel((x * (width - 1) // 8, y)) for x in range(9)
            for y in (1, height // 12)]

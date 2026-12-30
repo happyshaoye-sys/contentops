@@ -50,6 +50,15 @@ def closeup():
     return image
 
 
+def with_price_tag(image):
+    """模拟 12-26 起的新促销版式：白底横条 + 左下红色价签。"""
+    out = image.copy()
+    draw = ImageDraw.Draw(out)
+    draw.rectangle((0, 420, 399, 499), fill=(245, 245, 245))
+    draw.rectangle((8, 440, 160, 495), fill=(185, 32, 35))
+    return out
+
+
 class ReferenceSelectionTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -171,3 +180,26 @@ class ReferenceSelectionTest(unittest.TestCase):
         detail = self.root / "cropped.jpg"
         closeup().save(detail)
         self.assertIsNone(generation_reference.choose([corrupted, detail]))
+
+    def test_new_white_promo_bar_is_not_used_as_model_reference(self):
+        """2026-12-29：12-26 起的新促销条（白底 + 红价签）旧检测漏掉了，B 会把价签抄进成图。"""
+        clean = garment()
+        promo_model = with_price_tag(garment(model=True))
+        self.assertFalse(generation_reference._has_price_tag(clean))
+        self.assertTrue(generation_reference._has_price_tag(promo_model))
+        self.save_materials(ITEM, [clean, promo_model])
+        materials = workflow.load_browser_materials(ITEM, SHOP, all_main_images=True)
+        pair = generation_reference.choose_pair(materials["images"])
+        self.assertEqual(pair["a"]["index"], 1)
+        self.assertIsNone(pair["b"], "带新促销价的模特图不能再当 B；宁可走生成人设")
+
+    def test_output_that_is_the_reference_itself_is_flagged(self):
+        """2026-12-29：1078050608644-p3-4 与参考图 B 的 MAE 只有 7.75；正常生成图是 84–100。"""
+        same = self.root / "reference.jpg"
+        different = self.root / "generated.jpg"
+        garment().save(same)
+        garment(LIGHT).save(different)
+        self.assertLessEqual(buyershow._reference_similarity(same, [same]),
+                             buyershow.REFERENCE_COPY_MAE)
+        self.assertGreater(buyershow._reference_similarity(different, [same]),
+                           buyershow.REFERENCE_COPY_MAE)
