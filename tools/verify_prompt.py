@@ -171,6 +171,9 @@ check("参考图上没有的门襟、纽扣、拉链、口袋、刺绣也不要�
       "防加件的否定半句点名口袋/拉链/刺绣（牛仔裤大腿被加过工装口袋）")
 check("套头款不加门襟、纽扣、拉链" in sweater, "套头款：括号里点明套头款不加门襟/纽扣/拉链")
 check(buyershow.NO_EXTRA_PARTS_EN.strip() in sweater, "套头款：英文条件句也在（不超长时不丢）")
+check(buyershow.PULLOVER_FRONT_ZH in sweater, "套头款：明确写「前身是一整片、不是开衫」")
+check("胸前正中没有竖向开口" in sweater, "套头款：明确禁止胸前竖向开口")
+check("胸前不要出现门襟、纽扣、扣眼或拉链" in sweater, "套头款：直接禁止加门襟/纽扣/扣眼/拉链")
 check("collar and placket" not in sweater, "套头款：机位不排「领口与门襟特写」")
 check("shoulder line" in sweater, "套头款：换成「领口与肩线特写」")
 check("也不要自己补图案、提花、印花、刺绣或 logo" in sweater, "看不见的部位连图案/提花也不许补")
@@ -182,6 +185,7 @@ cardigan = buyershow.build_prompt("bs-verify", "1104034788322", 1, "model", PLAC
 check("领口/门襟/纽扣/袖口/下摆" in cardigan, "开衫：有门襟，锁定段照旧")
 check("collar and placket" in cardigan, "开衫：机位照旧（有门襟不需要换）")
 check(buyershow.NO_EXTRA_PARTS_ZH in cardigan, "开衫：条件式防加件也加上（不冲突）")
+check(buyershow.PULLOVER_FRONT_ZH not in cardigan, "开衫：不误加「套头款不是开衫」约束")
 
 print("\n=========== prompt 长度预算：超长先丢重复的英文块，中文块一个字不删 ===========")
 heavy = buyershow.build_prompt(

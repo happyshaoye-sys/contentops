@@ -49,6 +49,10 @@ class PlacketSceneTest(unittest.TestCase):
         self.assertIn("参考图上没有的门襟、纽扣、拉链、口袋、刺绣也不要自己加", prompt)
         self.assertIn("套头款不加门襟、纽扣、拉链", prompt)
         self.assertIn(buyershow.NO_EXTRA_PARTS_EN.strip(), prompt)
+        self.assertIn(buyershow.PULLOVER_FRONT_ZH, prompt)
+        self.assertIn("这件商品是套头款，不是开衫", prompt)
+        self.assertIn("胸前正中没有竖向开口", prompt)
+        self.assertIn(buyershow.PULLOVER_FRONT_EN.strip(), prompt)
         # 套头款的近景机位名被换掉（这条才是「领口多出扣子」的直接来源）
         self.assertNotIn("collar and placket", prompt)
         self.assertIn("shoulder line", prompt)
@@ -69,6 +73,8 @@ class PlacketSceneTest(unittest.TestCase):
         # 有门襟的开衫照旧：锁定段仍有门襟/纽扣，机位也照旧
         self.assertIn("领口/门襟/纽扣/袖口/下摆", prompt)
         self.assertIn("collar and placket", prompt)
+        self.assertNotIn(buyershow.PULLOVER_FRONT_ZH, prompt)
+        self.assertNotIn("这件商品是套头款，不是开衫", prompt)
         plain_cardigan = "百家好宽松麻花针织开衫女"
         plain_prompt = buyershow.build_prompt(
             "run-cardigan-plain", "1104034788000", 1, "model", SCENE, "",

@@ -1379,6 +1379,15 @@ NO_EXTRA_PARTS_ZH = ("参考图上有的门襟、纽扣、拉链、口袋、刺�
 NO_EXTRA_PARTS_EN = ("Keep every placket, button, zip, pocket or embroidery the reference has; "
                      "add none it lacks — no extra pocket, zip, embroidery, placket or button "
                      "(and no placket, buttons or zip on a pullover). ")
+# 2026-12-30 运营：1101977357648-p8-4 参考图是无扣圆领套头毛衣，提示词也已写
+# 「不要加门襟/纽扣/拉链」，同一请求的 4 张里仍只有最后一张被改成带 7 颗扣子的开衫。
+# 对标题能确定是套头款的衣服，再加一段「正面是一整片连续面料、不是左右两片开衫」的
+# 明确结构约束；只按标题判定，有开衫/外套/衬衫/扣等门襟词的商品不受影响。
+PULLOVER_FRONT_ZH = ("这件商品是套头款，不是开衫：前身从领口到下摆是一整片连续的面料，"
+                     "胸前正中没有竖向开口，不要生成开衫，胸前不要出现门襟、纽扣、扣眼或拉链。")
+PULLOVER_FRONT_EN = ("This garment is a pullover, not a cardigan: the front is one continuous "
+                     "piece of fabric from neckline to hem with no centre-front opening; "
+                     "never add a placket, buttons, buttonholes or zipper. ")
 # 2026-12-22 运营：「1104034788322 重出的图背面还是全都有图案」。
 # 该商品 10 张主图全是正面（胸口、袖口、下摆各几只小羊），背面一张都没有；
 # 光靠商品锁定段里那句「参考图没拍到的背面不要凭空加图案」没管住，模型照样把正面的
@@ -1647,6 +1656,8 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     prompt = scene_planner.sanitize_bottom(prompt, product_title)
     # 2026-12-22：套头款没有门襟——老场景里的「领口与门襟特写」换成「领口与肩线特写」
     prompt = scene_planner.sanitize_placket(prompt, product_title)
+    # 标题能确定是套头款（无开衫/外套/衬衫/扣/拉链等词）时，明确禁止改成开衫。
+    pullover = bool(str(product_title or "").strip()) and not scene_planner.has_placket(product_title)
     # 2026-12-30 运营：背对镜头是允许的姿势（过肩/侧后方/镜面都保留），不再改写成正面机位；
     # 由商品锁定段 + ONLY_FRONT_PLAIN 约束「正面印花只留在正面、后背素面」。
     # 2026-12-22：老场景里动作点名的道具现场没有（电梯里整理衣架、公交上靠着柜台、
@@ -1802,6 +1813,8 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
         # 2026-12-22：图案款（正面有提花/绣/印花）——参考图只拍到正面时，背面是素面
         (0, " " + ONLY_FRONT_PLAIN_ZH if motif else ""),
         (3, " " + ONLY_FRONT_PLAIN_EN if motif else ""),
+        (0, " " + PULLOVER_FRONT_ZH if pullover else ""),
+        (3, " " + PULLOVER_FRONT_EN if pullover else ""),
         (0, " Not a studio render, no text overlay, no watermark."
             # 即梦对中文否定指令跟随更稳，尤其是参考图里的促销贴图。
             "\n画面中不要出现任何文字、字母、品牌字样、logo、价格、折扣标签、"
