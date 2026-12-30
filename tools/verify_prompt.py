@@ -33,8 +33,8 @@ LOOKS = tuple(dict.fromkeys((*buyershow.MODEL_LOOKS, *LOOKS_PRODUCT)))
 
 # 通用块：两个款式都必须有
 COMMON = [
-    # 2026-12-29：全款禁背身机位 → SCENE 里的 over-the-shoulder 被换成正面平视，按换过的断言
-    ("场景句原文在里面（背身机位改正面）", SCENE["en"].replace("over-the-shoulder angle", "straight-on eye-level shot")),
+    # 2026-12-30 运营：背身机位保留（丰富姿势）
+    ("场景句原文在里面（背身机位保留）", SCENE["en"]),
     ("英文否定句", "Not a studio render, no text overlay, no watermark."),
     ("中文否定清单（去文字/水印/促销贴纸）", "画面中不要出现任何文字、字母、品牌字样"),
     # 2026-12-15 加：商品锁定段（颜色/图案位置/版型/细节与参考图一致）
@@ -198,7 +198,7 @@ for label, needle in (
     check(needle in heavy, f"超长降级后仍保留{label}")
 check("Not a studio render" in heavy, "超长降级后仍保留 Not a studio render")
 
-print("\n=========== 图案款不拍背面（2026-12-22 背面全是小羊）===========")
+print("\n=========== 图案款允许背身、背面必须素面（2026-12-30）===========")
 MOTIF = "Basic House/百家好韩系小羊提花针织开衫女宽松显瘦百搭毛衣外套"
 MOTIF_SCENE = {"en": "In front of a wardrobe mirror under soft overcast daylight from the window, "
                      "the same model as reference image B turns toward the window. A "
@@ -210,10 +210,10 @@ motif_prompt = buyershow.build_prompt(
     wardrobe=buyershow.wardrobe_rule(MOTIF), product_title=MOTIF,
     dual_reference=True, person_from_reference=True)
 check(buyershow.ONLY_FRONT_PLAIN_ZH in motif_prompt,
-      "图案款：尾部明写「背面就是同色素面、不要把正面图案铺到后背」")
-check("over-the-shoulder" not in motif_prompt, "图案款：过肩视角换成正面机位")
-check("wardrobe mirror" not in motif_prompt, "图案款：镜子地点换掉（镜子里会露出后背）")
-check("straight-on eye-level shot" in motif_prompt, "图案款：换成正面平视")
+      "图案款：明写「可以背对镜头，但正面印花不得出现在后背」")
+check("over-the-shoulder" in motif_prompt, "图案款：过肩背身机位保留")
+check("wardrobe mirror" in motif_prompt, "图案款：镜子地点保留（背身姿势可用）")
+check("人物可以正面、侧面或背对镜头" in motif_prompt, "图案款：明确允许背对镜头")
 check("参考图没拍到的背面不要凭空加图案" in motif_prompt, "图案款：锁定段里的未见部位规则仍在")
 check(len(motif_prompt) <= LIMIT, f"图案款：总长 ≤ {LIMIT}（中文块一个字不删）", f"{len(motif_prompt)} 字")
 plain_prompt = buyershow.build_prompt(
@@ -223,8 +223,8 @@ plain_prompt = buyershow.build_prompt(
     product_title="百家好简约圆领针织毛衣女")
 # 2026-12-29：标题没图案词的款也按可能带图案保护（1097360813803 简约圆领毛衣正面有雏菊+字母）
 check(buyershow.ONLY_FRONT_PLAIN_ZH in plain_prompt, "无图案词款：也加「背面素面」这句")
-check("over-the-shoulder angle" not in plain_prompt, "无图案词款：背身机位也换正面")
-check("straight-on eye-level shot" in plain_prompt, "无图案词款：换成正面平视")
+check("over-the-shoulder angle" in plain_prompt, "无图案词款：背身机位保留")
+check("人物可以正面、侧面或背对镜头" in plain_prompt, "无图案词款：也明确允许背对镜头")
 
 print("\n=========== 空场景 ===========")
 try:

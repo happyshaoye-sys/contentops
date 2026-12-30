@@ -20,16 +20,19 @@ class SceneGuards1226Test(unittest.TestCase):
         self.assertNotIn("sheen of sweat", text)
         self.assertNotIn("皮肤微汗", text)
 
-    def test_motif_camera_pool_bans_three_quarter_from_behind(self):
+    def test_backview_camera_pool_is_allowed_again(self):
+        """2026-12-30 运营：背对镜头没问题，可以丰富姿势；不再全局禁侧后方/过肩机位。"""
         self.assertIn("侧后方视角", sp.BACKVIEW_CAMERAS)
-        for kind in ("wide", "mid", "close"):
-            names = [row[0] for row in sp._camera_pool(kind, style="model", motif=True)]
-            self.assertNotIn("侧后方视角", names)
+        names = [row[0] for kind in ("wide", "mid", "close")
+                 for row in sp._camera_pool(kind, style="model", motif=True)]
+        self.assertIn("侧后方视角", names)
 
-    def test_backview_sanitize_replaces_the_phrase(self):
+    def test_backview_sanitize_keeps_the_phrase(self):
+        """不允许再把老的背身机位改成正面；印花约束由提示词负责。"""
         out = sp.sanitize_backview("A three-quarter view from behind captures the knit sweater.", "小狗图案毛衣")
-        self.assertNotIn("three-quarter view from behind", out)
-        self.assertNotIn("侧后方视角", sp.sanitize_backview("侧后方视角展示这件小狗图案毛衣", "小狗图案毛衣"))
+        self.assertEqual(out, "A three-quarter view from behind captures the knit sweater.")
+        self.assertEqual(sp.sanitize_backview("侧后方视角展示这件小狗图案毛衣", "小狗图案毛衣"),
+                         "侧后方视角展示这件小狗图案毛衣")
 
     def test_coffee_action_is_one_cup_not_two(self):
         """2026-12-29 运营：提示词写 a takeaway coffee with both hands → 模型画成一手一个杯子。

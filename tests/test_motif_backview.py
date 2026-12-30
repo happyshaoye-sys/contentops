@@ -27,31 +27,24 @@ class MotifBackviewTest(unittest.TestCase):
             self.assertFalse(scene_planner.has_motif(title), title)
         self.assertTrue(buyershow.has_motif_product(CARDIGAN))
 
-    def test_batch_axes_never_points_the_camera_at_the_unseen_back(self):
-        axes = scene_planner.batch_axes(60, count=4, style="model", season="winter",
-                                        seed="motif|axes", title=CARDIGAN)
-        self.assertEqual(len(axes), 60)
-        for axis in axes:
-            self.assertNotIn(axis["camera_zh"], scene_planner.BACKVIEW_CAMERAS)
-            self.assertNotIn("镜", axis["location_zh"])       # 镜子里照样会露出后背
-        # 2026-12-29：标题没图案词的款也一律不走背身机位（1097360813803 简约圆领毛衣实际有大雏菊印花）
-        plain_axes = scene_planner.batch_axes(60, count=4, style="model", season="winter",
-                                             seed="motif|axes", title=PLAIN)
-        for axis in plain_axes:
-            self.assertNotIn(axis["camera_zh"], scene_planner.BACKVIEW_CAMERAS)
-            self.assertNotIn("镜", axis["location_zh"])
+    def test_batch_axes_allows_back_view_poses_for_richness(self):
+        """2026-12-30 运营：背对镜头可以，丰富模特动作姿势；不因可能有图案就全局禁背身。"""
+        for title in (CARDIGAN, PLAIN):
+            axes = scene_planner.batch_axes(300, count=4, style="model", season="winter",
+                                            seed="motif|axes", title=title)
+            self.assertEqual(len(axes), 300)
+            self.assertTrue(any(axis["camera_zh"] in scene_planner.BACKVIEW_CAMERAS for axis in axes), title)
+            self.assertTrue(any("镜" in axis["location_zh"] for axis in axes), title)
 
-    def test_sanitize_backview_rewrites_old_scenes(self):
+    def test_sanitize_backview_keeps_old_scenes(self):
         scene = dict(OLD_SCENE)
         scene["en"] = scene_planner.sanitize_backview(scene["en"], CARDIGAN)
         scene["zh"] = scene_planner.sanitize_backview(scene["zh"], CARDIGAN)
-        self.assertNotIn("over-the-shoulder", scene["en"])
-        self.assertNotIn(" wardrobe mirror", scene["en"])
-        self.assertIn("straight-on eye-level shot", scene["en"])
-        self.assertNotIn("过肩", scene["zh"])
-        self.assertNotIn("镜子", scene["zh"])
-        # 2026-12-29：标题没图案词的款也换（不能只靠标题猜图案）
-        self.assertNotIn("over-the-shoulder", scene_planner.sanitize_backview(OLD_SCENE["en"], PLAIN))
+        self.assertIn("over-the-shoulder", scene["en"])
+        self.assertIn(" wardrobe mirror", scene["en"])
+        self.assertIn("过肩", scene["zh"])
+        self.assertIn("镜子", scene["zh"])
+        self.assertEqual(scene_planner.sanitize_backview(OLD_SCENE["en"], PLAIN), OLD_SCENE["en"])
 
     def test_prompt_tells_the_model_the_back_stays_plain(self):
         prompt = buyershow.build_prompt(
@@ -59,16 +52,14 @@ class MotifBackviewTest(unittest.TestCase):
             features_en="sheep jacquard knit cardigan", features_zh="小羊提花针织开衫",
             wardrobe=buyershow.wardrobe_rule(CARDIGAN), product_title=CARDIGAN,
             dual_reference=True, person_from_reference=True)
-        # 老场景的后背机位 / 镜子地点被换掉
-        self.assertNotIn("over-the-shoulder", prompt)
-        self.assertNotIn("wardrobe mirror", prompt)
-        self.assertIn("straight-on eye-level shot", prompt)
-        # 尾部多了一句「背面是素面」
+        # 背身机位 / 镜子地点保留（2026-12-30：背对镜头可以）
+        self.assertIn("over-the-shoulder", prompt)
+        self.assertIn("wardrobe mirror", prompt)
+        self.assertNotIn("straight-on eye-level shot", prompt)
+        # 尾部强调：可以背对镜头，但正面印花不能出现在后背
         self.assertIn(buyershow.ONLY_FRONT_PLAIN_ZH, prompt)
-        self.assertIn("背面是素面", prompt)
-        self.assertIn("不要把正面的刺绣、提花、印花、卡通或字母图案铺到后背", prompt)
-        self.assertIn(buyershow.FRONT_ONLY_ZH, prompt)
-        self.assertIn("禁止背对镜头", prompt)
+        self.assertIn("人物可以正面、侧面或背对镜头", prompt)
+        self.assertIn("只有正面才有的刺绣、提花、印花、卡通、字母图案一律不得出现在后背", prompt)
         # 超长降级也只丢英文块，中文这句一定在
         self.assertLessEqual(len(prompt), jimeng_image.PROMPT_LIMIT)
         self.assertIn("参考图没拍到的背面不要凭空加图案", prompt)
@@ -79,11 +70,10 @@ class MotifBackviewTest(unittest.TestCase):
             "run-plain", "1097022831204", 1, "model", OLD_SCENE, "",
             features_en="blue sweater", features_zh="圆领毛衣",
             wardrobe=buyershow.wardrobe_rule(PLAIN), product_title=PLAIN)
-        # 2026-12-29：标题没图案词的款也加「背面素面」约束、也换掉背身机位
+        # 2026-12-30：无图案词款也加背面素面约束；背身机位保留
         self.assertIn(buyershow.ONLY_FRONT_PLAIN_ZH, prompt)
-        self.assertIn(buyershow.FRONT_ONLY_ZH, prompt)
-        self.assertIn("straight-on eye-level shot", prompt)
-        self.assertNotIn("over-the-shoulder angle", prompt)
+        self.assertIn("人物可以正面、侧面或背对镜头", prompt)
+        self.assertIn("over-the-shoulder angle", prompt)
         self.assertLessEqual(len(prompt), jimeng_image.PROMPT_LIMIT)
 
 

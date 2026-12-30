@@ -762,43 +762,12 @@ def sanitize_placket(text: str, title: str) -> str:
     return out
 
 
-# ---------------------------------------------------------------- 带图案的商品不拍背面（2026-12-22）
-# 运营：「1104034788322 重出的图背面还是全都有图案」。
-# 该商品 10 张主图全是正面（胸口、袖口、下摆各几只小羊），背面一张都没有；
-# 但那篇机位抽到「过肩视角」（over-the-shoulder），地点又是「衣柜前的镜子」——
-# 画面主体是后背 + 镜子里的后背，参考图看不到的东西，模型只能把正面的小羊铺满后背。
-# 规则：带散点图案（提花/绣/印花/卡通/字母/撞色…）的商品，**别让镜头对着看不到的背面**：
-# 机位不排「过肩 / 镜面自拍」，地点不排带镜子那两处（镜子里照样会露出后背）。
+# ---------------------------------------------------------------- 图案/背身规则（2026-12-30 运营定调）
+# 背对镜头没问题（过肩 / 侧后方 / 镜面都保留，用于丰富动作和姿势）。
+# 参考图只有正面时，由提示词约束「正面印花、刺绣、卡通、字母不得出现在后背」。
 MOTIF_TITLE_WORDS = ("提花", "印花", "刺绣", "绣花", "图案", "卡通", "动物", "花纹", "花朵",
                      "字母", "logo", "涂鸦", "贴布", "徽章", "满印", "撞色", "拼色")
-BACKVIEW_CAMERAS = ("过肩视角", "镜面自拍视角", "侧后方视角")  # 2026-12-26 加：侧后方也会把正面图案画到后背
-BACKVIEW_LOCATION_WORDS = ("镜",)                       # 衣柜前的镜子 / 卫生间镜子前
-BACKVIEW_SAFE_ZH = "正面平视"
-BACKVIEW_SAFE_EN = "straight-on eye-level shot"
-BACKVIEW_SCENE_REPLACE = (
-    ("over-the-shoulder angle", BACKVIEW_SAFE_EN),
-    ("Over-the-shoulder angle", "Straight-on eye-level shot"),
-    ("过肩视角", BACKVIEW_SAFE_ZH),
-    ("mirror selfie angle", BACKVIEW_SAFE_EN),
-    ("Mirror selfie angle", "Straight-on eye-level shot"),
-    ("镜面自拍视角", BACKVIEW_SAFE_ZH),
-    # 2026-12-26：小狗图案毛衣（1074298614645）抽到「侧后方视角」→ 后背被画上黑色小狗。
-    ("three-quarter view from behind", BACKVIEW_SAFE_EN),
-    ("Three-quarter view from behind", "Straight-on eye-level shot"),
-    ("侧后方视角", BACKVIEW_SAFE_ZH),
-    # 地点里带镜子：镜子里会露出参考图没拍到的后背（场景句首会大写，两种写法都要换）
-    ("in front of a wardrobe mirror", "in front of the wardrobe"),
-    ("In front of a wardrobe mirror", "In front of the wardrobe"),
-    ("in front of the bathroom mirror", "in the bathroom"),
-    ("In front of the bathroom mirror", "In the bathroom"),
-    ("衣柜前的镜子", "衣柜前"),
-    ("卫生间镜子前", "卫生间里"),
-    # 动作里的镜子
-    ("turns in front of the mirror", "turns to face the camera"),
-    ("Turns in front of the mirror", "Turns to face the camera"),
-    ("checks the hem in a mirror", "checks the hem"),
-    ("Checks the hem in a mirror", "Checks the hem"),
-)
+BACKVIEW_CAMERAS = ("过肩视角", "镜面自拍视角", "侧后方视角")
 
 
 def has_motif(title: str) -> bool:
@@ -807,18 +776,12 @@ def has_motif(title: str) -> bool:
 
 
 def sanitize_backview(text: str, title: str = "") -> str:
-    """老场景里的「过肩视角 / 镜面自拍 / 镜子地点」换成正面机位（别对着看不到的背面）。
+    """背身机位保留（2026-12-30 运营：背对镜头可以丰富姿势，不再改写成正面）。
 
-    2026-12-29：原来是「只有标题带图案词的款才换」。1097360813803 的标题是
-    「休闲圆领毛衣…」没有任何图案词，但实物正面有大朵雏菊+Pourt toi 字母 → 没被识别成图案款，
-    被排到「侧后方视角」后模型把正面的花和字抄到了后背。标题不可靠 → 所有款都换。
+    之前为了防正面印花被画到后背，把过肩/侧后方/镜子地点都换成了正面；
+    现在只约束「后背素面、正面印花只留在正面」，这些机位原样保留。
     """
-    out = str(text or "")
-    if not out:
-        return out
-    for old, new in BACKVIEW_SCENE_REPLACE:
-        out = out.replace(old, new)
-    return out
+    return str(text or "")
 
 
 # ---------------------------------------------------------------- 下装（2026-12-21）
@@ -1168,8 +1131,7 @@ def _camera_pool(kind: str, style: str = "", bottom: bool = False, placket: bool
     bottom=True（裤/裙）：再排掉「半身/过肩」这类裁掉下半身的机位，以及「领口与门襟特写」
     「袖口与下摆特写」这两种只有上衣才有的近景（2026-12-21）。
     placket=False（套头款没有门襟）：排掉「领口与门襟特写」——不然模型会给套头衫加扣子门襟（2026-12-22）。
-    motif=True（带图案）：排掉「过肩视角 / 镜面自拍视角」——参考图只有正面，
-    对着后背拍模型只能编图案（2026-12-22）。
+    motif 参数保留兼容；2026-12-30 起不再因为图案/模特款排掉背身机位（由提示词约束背面素面）。
     """
     banned = set({"model": {"俯拍平铺"}, "product": {"镜面自拍视角"}}.get(str(style), set()))
     if bottom:
@@ -1178,8 +1140,6 @@ def _camera_pool(kind: str, style: str = "", bottom: bool = False, placket: bool
             banned |= set(BOTTOM_CLOSE_BANNED)
     if not placket:
         banned.add("领口与门襟特写")
-    if motif:
-        banned |= set(BACKVIEW_CAMERAS)
     rows = [row for row in CAMERAS
             if CAMERA_KIND.get(row[0], "mid") == kind and row[0] not in banned]
     if not rows:
@@ -1655,16 +1615,11 @@ def batch_axes(total: int, count: int = 4, style: str = "model", season: str = "
         actions = [row for row in actions if not needs_headwear(row[0])] or actions
     bottom = is_bottom(title)
     placket = has_placket(title)
-    # 2026-12-29：图案款判定不再靠标题词（1097360813803 标题没图案词、实物有雏菊印花）。
-    # 模型看不到参考图没拍到的背面，背身机位（过肩/侧后方）就会把正面的花/字画到背上。
-    # 一律按「可能有图案」处理：不走背身机位、不排带镜子的地点。
+    # 2026-12-30 运营：背对镜头可以保留，丰富动作和姿势；不再全局禁背身机位和镜子地点。
+    # 正面印花不能出现在后背由提示词里的 ONLY_FRONT_PLAIN 约束（所有模特款都带）。
     motif = has_motif(title) or str(style) == "model"
     # 2026-12-23：会把这个商品画错的动作直接不排（套头款整理衣襟 / 非长袖推袖子 / 长款蹲下）
     actions = [row for row in actions if not action_blocked(row[0], title)] or actions
-    if motif and str(style) == "model":
-        # 图案款（参考图只有正面）：地点里不要镜子——镜子里照样会露出看不到的后背
-        locations = [row for row in locations
-                     if not any(word in row[0] for word in BACKVIEW_LOCATION_WORDS)] or locations
     if bottom and str(style) == "model":
         # 下装：去掉上装动作（整理衣襟/推袖子/搭外套），补几条能看见裤子的动作
         actions = ([row for row in actions if row[0] not in BOTTOM_ACTION_BANNED]

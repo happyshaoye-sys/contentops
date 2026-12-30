@@ -1385,15 +1385,12 @@ NO_EXTRA_PARTS_EN = ("Keep every placket, button, zip, pocket or embroidery the 
 # 小羊铺满后背（机位是过肩视角、地点是衣柜前的镜子，画面主体就是后背）。
 # 所以图案款的提示词再加一句**短的、说清结果的**：背面是素面、不要复制正面的图案；
 # 放在尾部否定清单旁边（模型对尾部的中文否定句跟随更稳）。
-ONLY_FRONT_PLAIN_ZH = ("参考图没拍到背面时：背面是素面、同色同面料，"
-                        "不要把正面的刺绣、提花、印花、卡通或字母图案铺到后背。")
-ONLY_FRONT_PLAIN_EN = ("If the back is not shown, keep it plain — "
-                       "never copy front embroidery, jacquard or print motifs. ")
-# 2026-12-29：1094597006921 的提示词虽写了「背面素面、不铺图案」，但旧约束只改场景文字，
-# 没有明令禁止背身机位，模型仍转过去并把正面小狗印花铺到后背。
-# 模特款统一加正面硬约束（中文必留，英文可随超长降级丢掉）。
-FRONT_ONLY_ZH = "人物必须正面或四分之三侧脸朝向镜头，禁止背对镜头、禁止拍后背或后脑勺。"
-FRONT_ONLY_EN = " Always face the camera; never turn your back; no rear view or back-of-head shot."
+# 2026-12-30 运营：背对镜头没问题（用于丰富姿势），要守的是「正面印花不能画到后背」。
+# 因此不限制背身机位，只把「背面素面、正面图案只留在正面」写得更明确。
+ONLY_FRONT_PLAIN_ZH = ("人物可以正面、侧面或背对镜头；参考图没拍到背面时，背面必须是同色同面料的素面，"
+                        "只有正面才有的刺绣、提花、印花、卡通、字母图案一律不得出现在后背。")
+ONLY_FRONT_PLAIN_EN = ("The model may face away, but if she turns around the back must be plain in the same "
+                       "colour and fabric — never copy front-only embroidery, jacquard, prints, cartoons or lettering to the back. ")
 # 2026-12-23：蹲下/坐下这类动作会让下半身入镜；没写清楚，模型就画光腿
 #（1089832261643 中长款毛呢大衣蹲下系鞋带 → 出来是光腿）
 LEGS_COVERED_ZH = "下身穿长裤，不要露腿、不要露大腿。"
@@ -1650,9 +1647,8 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     prompt = scene_planner.sanitize_bottom(prompt, product_title)
     # 2026-12-22：套头款没有门襟——老场景里的「领口与门襟特写」换成「领口与肩线特写」
     prompt = scene_planner.sanitize_placket(prompt, product_title)
-    # 2026-12-22：图案款（参考图只有正面）——老场景里的「过肩视角 / 镜面自拍 / 镜子地点」
-    # 换成正面机位，别把镜头对着参考图没拍到的后背
-    prompt = scene_planner.sanitize_backview(prompt, product_title)
+    # 2026-12-30 运营：背对镜头是允许的姿势（过肩/侧后方/镜面都保留），不再改写成正面机位；
+    # 由商品锁定段 + ONLY_FRONT_PLAIN 约束「正面印花只留在正面、后背素面」。
     # 2026-12-22：老场景里动作点名的道具现场没有（电梯里整理衣架、公交上靠着柜台、
     # 快递柜旁落座户外椅……）→ 换成不挑地方的动作；
     # 老场景里「房间专属」的光线和当季痕迹（空调房/暖气/落地灯/窗帘）→ 按地点换掉
@@ -1812,9 +1808,6 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             "促销贴纸、横幅、水印、二维码；参考图里的促销信息一律不要画进结果，"
             "只还原商品本身的款式、颜色、面料和工艺细节。"),
     ]
-    if style == "model":
-        segments.append((0, " " + FRONT_ONLY_ZH))
-        segments.append((4, " " + FRONT_ONLY_EN))
     if style_extra:
         segments.append((0, f"\n{style_extra}"))
     return _fit_prompt(segments)
