@@ -306,7 +306,8 @@ export async function render(root, ctx) {
       }
       if (!started || !started.queued) {
         view.busy = false;
-        toast((started && started.message) || "没有待回采的光合视频", "warn");
+        toast((started && started.message)
+          || "选中的视频里没有待回采的光合视频（已确认发布或没有作品 ID）", "warn");
         return;
       }
       toast(started.message || "已排队回采，等待执行端…", "ok");

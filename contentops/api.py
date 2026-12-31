@@ -504,7 +504,9 @@ def videos_sync_guanghe_start():
         except Exception as error:  # noqa: BLE001
             return jsonify(ok=False, error=f"排队失败：{str(error)[:160]}"), 500
     if not result.get("rpa_id"):
-        return jsonify(ok=True, queued=False, message="没有待回采的光合视频（都没作品 ID 或都已确认）")
+        return jsonify(ok=True, queued=False,
+                       message=(f"选中的 {len(video_ids)} 条里没有待回采的光合视频："
+                                "已确认发布的无需再查，没有作品 ID 的暂时无法回查"))
     engine.wake()
     return jsonify(ok=True, queued=True, **result,
                    message=f"已排队回采 {result['works']} 个作品")
