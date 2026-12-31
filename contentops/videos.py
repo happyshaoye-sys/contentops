@@ -434,6 +434,76 @@ def product_from_name(name: str) -> str:
     return match.group(1) if match else ""
 
 
+def match_local_names(connection, names, shop_id="", day=""):
+    """按文件名里的款号匹配商品 ID。
+
+    2026-12-31：本地导入的一批视频里，同一个款号经常对应 2–5 个商品，旧接口只返回
+    「请手选」文字、不提供选择入口，66 条一对多时按钮看起来就像没反应。
+    唯一命中直接填；一对多时先用视频飞轮同一套「近 7 日 GMV 最高」规则给出建议，
+    有正向 GMV 才自动填；全部没有 GMV 依据时留空，让前端下拉候选手选。
+    """
+    names = [str(item or "") for item in (names or [])][:500]
+    if not names:
+        return []
+    ensure_tables(connection)
+    from . import video_flywheel
+
+    shop = str(shop_id or "").strip()
+    if shop:
+        rows = connection.execute(
+            "SELECT product_id, style_code FROM style_mappings WHERE shop_id=?", (shop,)).fetchall()
+    else:
+        rows = connection.execute("SELECT product_id, style_code FROM style_mappings").fetchall()
+    by_code = {}
+    for row in rows:
+        code = str(row["style_code"] or "").strip().upper()
+        product_id = str(row["product_id"] or "").strip()
+        if code and product_id:
+            by_code.setdefault(code, set()).add(product_id)
+    codes = sorted(by_code, key=len, reverse=True)
+
+    results = []
+    for name in names:
+        stem = str(name or "").upper()
+        for suffix in (".MP4", ".MOV", ".WEBM", ".MKV", ".AVI", ".M4V"):
+            if stem.endswith(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        hit = next((code for code in codes if code in stem), "")
+        ids = sorted(by_code.get(hit, set()))
+        results.append({"name": name, "style_code": hit, "product_ids": ids})
+    if not results:
+        return results
+
+    totals = {}
+    if shop and any(len(item["product_ids"]) > 1 for item in results):
+        try:
+            totals, _window = video_flywheel.gmv_window(
+                connection, shop, day or video_flywheel.business_day())
+        except Exception:  # noqa: BLE001 - GMV 表没准备好时仍可手选，不能让匹配整条失败
+            totals = {}
+    for item in results:
+        ids = item["product_ids"]
+        if not ids:
+            continue
+        if len(ids) == 1:
+            item.update({"suggested_product_id": ids[0], "auto_fill": True,
+                         "match_reason": "款号只对一个商品",
+                         "candidates": [{"product_id": ids[0],
+                                         "gmv": str(totals.get(ids[0]) or "")}]})
+            continue
+        chosen, reason, candidates = video_flywheel.pick_product(connection, ids, totals)
+        has_gmv = any(float(row.get("gmv") or 0) > 0 for row in candidates)
+        item.update({
+            "suggested_product_id": chosen,
+            # 只有 GMV 有正向依据才自动填；全 0 时 flywheel 的兜底仅作提示，不替运营拍板
+            "auto_fill": bool(has_gmv),
+            "match_reason": reason if has_gmv else "同款号多个商品且近 7 日都没有 GMV，请手选",
+            "candidates": candidates,
+        })
+    return results
+
+
 def _product_title(connection, product_id, shop_id=""):
     """取商品标题（只用传进来的连接 + 文件系统，别在这条事务里再开 db.connect——
     WAL 下嵌套连接会把写锁顶住，实测报 database is locked）。

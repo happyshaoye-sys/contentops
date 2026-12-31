@@ -549,7 +549,7 @@ function bindLocalVideoScanner(scanner, ctx) {
         </label>
         <button class="btn btn-sm" data-vi="apply-pid-filtered">应用到筛选结果</button>
         <button class="btn btn-sm" data-vi="match-pid" disabled
-                title="按文件名里的款号去 style_mappings 查商品 ID；唯一命中才自动填">按文件名匹配商品ID</button>
+                title="按文件名里的款号查商品 ID；一对多按近 7 日 GMV 最高预选，可在候选下拉改选">按文件名匹配商品ID</button>
         <button class="btn btn-sm" data-vi="toggle-paste"
                 title="粘贴「文件名,商品ID」一次填满，不依赖款号">粘贴批量填ID</button>
         <button class="btn btn-sm" data-vi="select-all" disabled>全选</button>
@@ -604,6 +604,12 @@ function bindLocalVideoScanner(scanner, ctx) {
       const picked = state.picked.has(row.path);
       const pid = row.product_id || "";
       const bad = !PRODUCT_ID.test(pid);
+      const candidates = Array.isArray(row.candidates) ? row.candidates : [];
+      const candidateOptions = candidates.map((item) => {
+        const gmv = Number(item.gmv || 0);
+        return `<option value="${esc(item.product_id)}"${item.product_id === pid ? " selected" : ""}>${
+          esc(item.product_id)}${gmv > 0 ? ` · GMV ¥${esc(String(item.gmv))}` : ""}</option>`;
+      }).join("");
       return `<div class="list-row" style="align-items:center;gap:10px">
         <input type="checkbox" data-vi-pick="${index}" ${picked ? "checked" : ""}>
         <img src="${esc(thumbUrl(row.path))}" alt="${esc(row.name)}" loading="lazy"
@@ -613,11 +619,17 @@ function bindLocalVideoScanner(scanner, ctx) {
           <div class="hint">${Math.round((row.size || 0) / 1024)} KB</div>
           ${state.notes[row.path] ? `<div class="hint">${esc(state.notes[row.path])}</div>` : ""}
         </div>
-        <label class="field" style="margin:0;width:170px">
-          <input data-vi-pid="${index}" type="text" maxlength="20" value="${esc(pid)}"
-                 placeholder="商品ID（必填）"
-                 style="${bad ? "border-color:#dc2626" : ""}">
-        </label>
+        <div style="width:190px;display:flex;flex-direction:column;gap:6px">
+          <label class="field" style="margin:0;width:190px">
+            <input data-vi-pid="${index}" type="text" maxlength="20" value="${esc(pid)}"
+                   placeholder="商品ID（必填）"
+                   style="${bad ? "border-color:#dc2626" : ""}">
+          </label>
+          ${candidates.length > 1 ? `<select data-vi-candidate="${index}"
+              style="max-width:190px" title="同款号对应多个商品，可在这里改选">
+            <option value="">手选候选（${candidates.length}）</option>${candidateOptions}
+          </select>` : ""}
+        </div>
       </div>`;
     }).join("")}</div>`;
   };
@@ -634,8 +646,8 @@ function bindLocalVideoScanner(scanner, ctx) {
   };
 
   /** 按文件名里的款号匹配商品 ID（后端查 style_mappings）。
-   *  唯一命中才自动填；一对多（一个款号对多个商品）只提示候选，绝不乱填；
-   *  已经手填过的行不覆盖。 */
+   *  唯一命中直接填；一对多有正向 GMV 时按近 7 日 GMV 最高预选，无 GMV 时留空，
+   *  两种一对多都保留候选手动改选；已经手填过的行不覆盖。 */
   const matchProductIds = async () => {
     if (!state.rows.length) {
       toast("先扫描出视频再匹配", "warn");
@@ -645,37 +657,57 @@ function bindLocalVideoScanner(scanner, ctx) {
     refreshButtons();
     stateNode.textContent = "按文件名匹配商品 ID…";
     try {
-      const result = await ws.videosLocalMatch({ names: state.rows.map((row) => row.name) });
+      const result = await ws.videosLocalMatch({
+        names: state.rows.map((row) => row.name),
+        shop: (ctx && ctx.state && ctx.state.shop) || "",
+      });
       const byName = new Map((result.results || []).map((item) => [item.name, item]));
-      let filled = 0, ambiguous = 0, missing = 0;
+      let filled = 0, gmvFilled = 0, unresolved = 0, missing = 0;
       const notes = {};
       state.rows = state.rows.map((row) => {
         const hit = byName.get(row.name);
         if (!hit) return row;
         const ids = hit.product_ids || [];
+        const candidates = Array.isArray(hit.candidates) && hit.candidates.length
+          ? hit.candidates
+          : ids.map((product_id) => ({ product_id, gmv: "" }));
+        const base = { ...row, product_ids: ids, candidates,
+          match_reason: hit.match_reason || "" };
         if (ids.length === 1) {
-          if (PRODUCT_ID.test(row.product_id || "")) return row;   // 手填过的不覆盖
+          if (PRODUCT_ID.test(row.product_id || "")) return base;   // 手填过的不覆盖
           filled += 1;
           notes[row.path] = `款号 ${hit.style_code} → ${ids[0]}`;
-          return { ...row, product_id: ids[0] };
+          return { ...base, product_id: ids[0] };
         }
         if (ids.length > 1) {
-          ambiguous += 1;
-          notes[row.path] = `款号 ${hit.style_code} 对应 ${ids.length} 个商品，请手选：`
-            + ids.join(" / ");
-          return row;
+          if (PRODUCT_ID.test(row.product_id || "")) {
+            notes[row.path] = `${hit.match_reason || "同款号多个商品"}；已有手填ID，未覆盖`;
+            return base;
+          }
+          if (hit.auto_fill && hit.suggested_product_id) {
+            filled += 1;
+            gmvFilled += 1;
+            notes[row.path] = `${hit.match_reason || "同款号已按近 7 日 GMV 预选"}`
+              + ` → ${hit.suggested_product_id}；可在下拉候选中改选`;
+            return { ...base, product_id: hit.suggested_product_id };
+          }
+          unresolved += 1;
+          notes[row.path] = `${hit.match_reason || "同款号多个商品"}；请从下拉候选选择`;
+          return base;
         }
         missing += 1;
         notes[row.path] = hit.style_code
           ? `款号 ${hit.style_code} 没有商品映射` : "文件名里没有可识别的款号";
-        return row;
+        return base;
       });
       state.notes = notes;
-      stateNode.textContent = `匹配完成：唯一命中 ${filled} 条`
-        + (ambiguous ? `｜一对多 ${ambiguous} 条（已列出候选，请手选或改用「统一商品ID」)` : "")
+      stateNode.textContent = `匹配完成：已填好 ${filled} 条`
+        + (gmvFilled ? `（其中一对多按近 7 日 GMV 选好 ${gmvFilled} 条）` : "")
+        + (unresolved ? `｜一对多待手选 ${unresolved} 条（请用每行下拉候选）` : "")
         + (missing ? `｜未匹配 ${missing} 条` : "");
       toast(`按文件名匹配：填好 ${filled} 条`
-        + (ambiguous ? `，${ambiguous} 条一对多需人工选` : "")
+        + (gmvFilled ? `（其中 ${gmvFilled} 条由近 7 日 GMV 选出）` : "")
+        + (unresolved ? `，${unresolved} 条一对多需从下拉候选手选` : "")
         + (missing ? `，${missing} 条没匹配上` : ""),
         filled ? "ok" : "warn");
     } catch (error) {
@@ -874,6 +906,17 @@ function bindLocalVideoScanner(scanner, ctx) {
       if (pick.checked) state.picked.add(row.path);
       else state.picked.delete(row.path);
       refreshButtons();
+      return;
+    }
+    const candidate = event.target.closest("[data-vi-candidate]");
+    if (candidate) {
+      const row = state.rows[Number(candidate.dataset.viCandidate)];
+      if (row && candidate.value) {
+        row.product_id = candidate.value;
+        state.notes[row.path] = `已手选候选 ${candidate.value}`;
+        paintRows();
+        refreshButtons();
+      }
       return;
     }
     const pid = event.target.closest("[data-vi-pid]");

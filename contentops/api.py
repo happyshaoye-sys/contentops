@@ -1880,41 +1880,21 @@ def videos_list():
 def videos_local_match():
     """按文件名里的**款号**匹配商品 ID（读 style_mappings）。
 
-    body: {names: ["B1476F58242FlowAI12月10日.mp4", ...]}
-    返回: {results: [{name, style_code, product_ids: [...]}]}
-
-    ⚠️ 一个款号可能对多个商品（库里 304 个款号里 28 个是一对多）——
-    这里只把候选全给出去，**唯一命中才由前端自动填**，多候选交给人工挑。
+    body: {names: [...], shop?}
+    唯一命中直接给建议；一对多按近 7 日 GMV 最高给建议（有正向 GMV 才自动填），
+    候选明细一并返回，前端下拉可改选。
     """
+    from . import videos as videos_module
+
     payload = json_payload()
     names = [str(item or "") for item in (payload.get("names") or [])][:500]
     if not names:
         return jsonify(error="names 至少要给一个文件名。"), 400
 
     with db.connect() as connection:
-        rows = connection.execute(
-            "SELECT product_id, style_code FROM style_mappings").fetchall()
-
-    by_code = {}
-    for row in rows:
-        code = str(row["style_code"] or "").strip().upper()
-        product_id = str(row["product_id"] or "").strip()
-        if code and product_id:
-            by_code.setdefault(code, set()).add(product_id)
-    # 长款号优先，避免 "B1476F5824" 抢了 "B1476F58242" 的命中
-    codes = sorted(by_code, key=len, reverse=True)
-
-    results = []
-    for name in names:
-        stem = str(name or "").upper()
-        # 去掉扩展名，再按包含关系找款号（文件名形如 <款号>FlowAI12月4日.mp4）
-        for suffix in (".MP4", ".MOV", ".WEBM", ".MKV", ".AVI", ".M4V"):
-            if stem.endswith(suffix):
-                stem = stem[: -len(suffix)]
-                break
-        hit = next((code for code in codes if code in stem), "")
-        results.append({"name": name, "style_code": hit,
-                        "product_ids": sorted(by_code.get(hit, []))})
+        results = videos_module.match_local_names(
+            connection, names, shop_id=str(payload.get("shop") or ""),
+            day=str(payload.get("day") or ""))
     engine.wake()
     return jsonify(ok=True, results=results)
 
