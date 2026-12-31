@@ -439,8 +439,9 @@ def match_local_names(connection, names, shop_id="", day=""):
 
     2026-12-31：本地导入的一批视频里，同一个款号经常对应 2–5 个商品，旧接口只返回
     「请手选」文字、不提供选择入口，66 条一对多时按钮看起来就像没反应。
-    唯一命中直接填；一对多时先用视频飞轮同一套「近 7 日 GMV 最高」规则给出建议，
-    有正向 GMV 才自动填；全部没有 GMV 依据时留空，让前端下拉候选手选。
+    唯一命中直接填；一对多按视频飞轮同一套规则预选：近 7 日 GMV 最高，
+    没有 GMV 时取视频仓库最近发过的商品，再没有就取商品 ID 最小的；
+    候选明细全部返回，前端下拉可改选（包含「没有 GMV 依据、按 ID 兜底」的原因）。
     """
     names = [str(item or "") for item in (names or [])][:500]
     if not names:
@@ -493,12 +494,10 @@ def match_local_names(connection, names, shop_id="", day=""):
                                          "gmv": str(totals.get(ids[0]) or "")}]})
             continue
         chosen, reason, candidates = video_flywheel.pick_product(connection, ids, totals)
-        has_gmv = any(float(row.get("gmv") or 0) > 0 for row in candidates)
         item.update({
             "suggested_product_id": chosen,
-            # 只有 GMV 有正向依据才自动填；全 0 时 flywheel 的兜底仅作提示，不替运营拍板
-            "auto_fill": bool(has_gmv),
-            "match_reason": reason if has_gmv else "同款号多个商品且近 7 日都没有 GMV，请手选",
+            "auto_fill": True,
+            "match_reason": reason,
             "candidates": candidates,
         })
     return results

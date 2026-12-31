@@ -549,7 +549,7 @@ function bindLocalVideoScanner(scanner, ctx) {
         </label>
         <button class="btn btn-sm" data-vi="apply-pid-filtered">应用到筛选结果</button>
         <button class="btn btn-sm" data-vi="match-pid" disabled
-                title="按文件名里的款号查商品 ID；一对多按近 7 日 GMV 最高预选，可在候选下拉改选">按文件名匹配商品ID</button>
+                title="按文件名里的款号查商品 ID；一对多按近 7 日 GMV 最高预选，无 GMV 按近期视频/最小 ID 兜底，可在候选下拉改选">按文件名匹配商品ID</button>
         <button class="btn btn-sm" data-vi="toggle-paste"
                 title="粘贴「文件名,商品ID」一次填满，不依赖款号">粘贴批量填ID</button>
         <button class="btn btn-sm" data-vi="select-all" disabled>全选</button>
@@ -646,8 +646,8 @@ function bindLocalVideoScanner(scanner, ctx) {
   };
 
   /** 按文件名里的款号匹配商品 ID（后端查 style_mappings）。
-   *  唯一命中直接填；一对多有正向 GMV 时按近 7 日 GMV 最高预选，无 GMV 时留空，
-   *  两种一对多都保留候选手动改选；已经手填过的行不覆盖。 */
+   *  唯一命中直接填；一对多按近 7 日 GMV 最高预选，无 GMV 按近期视频/最小 ID 兜底，
+   *  所有一对多都保留候选手动改选；已经手填过的行不覆盖。 */
   const matchProductIds = async () => {
     if (!state.rows.length) {
       toast("先扫描出视频再匹配", "warn");
@@ -662,7 +662,7 @@ function bindLocalVideoScanner(scanner, ctx) {
         shop: (ctx && ctx.state && ctx.state.shop) || "",
       });
       const byName = new Map((result.results || []).map((item) => [item.name, item]));
-      let filled = 0, gmvFilled = 0, unresolved = 0, missing = 0;
+      let filled = 0, multiFilled = 0, unresolved = 0, missing = 0;
       const notes = {};
       state.rows = state.rows.map((row) => {
         const hit = byName.get(row.name);
@@ -686,8 +686,8 @@ function bindLocalVideoScanner(scanner, ctx) {
           }
           if (hit.auto_fill && hit.suggested_product_id) {
             filled += 1;
-            gmvFilled += 1;
-            notes[row.path] = `${hit.match_reason || "同款号已按近 7 日 GMV 预选"}`
+            multiFilled += 1;
+            notes[row.path] = `${hit.match_reason || "同款号已按规则预选"}`
               + ` → ${hit.suggested_product_id}；可在下拉候选中改选`;
             return { ...base, product_id: hit.suggested_product_id };
           }
@@ -702,11 +702,11 @@ function bindLocalVideoScanner(scanner, ctx) {
       });
       state.notes = notes;
       stateNode.textContent = `匹配完成：已填好 ${filled} 条`
-        + (gmvFilled ? `（其中一对多按近 7 日 GMV 选好 ${gmvFilled} 条）` : "")
+        + (multiFilled ? `（其中一对多已按规则预选 ${multiFilled} 条）` : "")
         + (unresolved ? `｜一对多待手选 ${unresolved} 条（请用每行下拉候选）` : "")
         + (missing ? `｜未匹配 ${missing} 条` : "");
       toast(`按文件名匹配：填好 ${filled} 条`
-        + (gmvFilled ? `（其中 ${gmvFilled} 条由近 7 日 GMV 选出）` : "")
+        + (multiFilled ? `（其中 ${multiFilled} 条由同款号规则预选）` : "")
         + (unresolved ? `，${unresolved} 条一对多需从下拉候选手选` : "")
         + (missing ? `，${missing} 条没匹配上` : ""),
         filled ? "ok" : "warn");

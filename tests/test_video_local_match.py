@@ -1,4 +1,4 @@
-"""2026-12-31：本地视频按文件名款号匹配，一对多按近 7 日 GMV 预选，无 GMV 留空手选。"""
+"""2026-12-31：本地视频按文件名款号匹配，一对多按近 7 日 GMV 预选，无 GMV 按飞轮兜底预选。"""
 
 import sqlite3
 import unittest
@@ -54,8 +54,9 @@ class LocalVideoNameMatchTest(unittest.TestCase):
 
         no_gmv = results[names[2]]
         self.assertEqual(set(no_gmv["product_ids"]), {"300000000001", "300000000002"})
-        self.assertFalse(no_gmv["auto_fill"], "全 0 GMV 的兜底建议不能自动替运营拍板")
-        self.assertIn("手选", no_gmv["match_reason"])
+        self.assertTrue(no_gmv["auto_fill"], "没有 GMV 时沿用飞轮的最近视频/最小 ID 兜底")
+        self.assertEqual(no_gmv["suggested_product_id"], "300000000001")
+        self.assertIn("商品 ID 最小", no_gmv["match_reason"])
         self.assertEqual(len(no_gmv["candidates"]), 2)
         self.assertEqual(results[names[3]]["product_ids"], [])
 
