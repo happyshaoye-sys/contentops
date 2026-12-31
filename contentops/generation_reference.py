@@ -573,7 +573,8 @@ def choose_pair(paths):
 # ORB 局部特征匹配：把成品与参考图 A 做同源几何匹配，若背身图能匹配出很多
 # 参考图上的正面图案（RANSAC 内点高），就是模型把正面图案复制到了后背。
 # 当前批次实测：正常背身图 2–39 个内点；把正面小羊印到后背的 4 张是 56–114 个。
-MOTIF_BACK_INLIERS = 45
+# 2026-12-31 运营指定阈值 25：宁可多拦（重出一次），也不要放过正面图案上后背。
+MOTIF_BACK_INLIERS = 25
 
 
 def motif_inliers(path, reference):

@@ -134,7 +134,8 @@ export const ws = {
   rpaCancel: (body) => api.post("/api/rpa/cancel", body),
   buyershowVideo: (body) => api.post("/api/buyershow/video", body),
   buyershowVideoPublish: (body) => api.post("/api/buyershow/video-publish", body),
-  videos: () => api.get("/api/videos"),
+  videos: (batchId = "") => api.get("/api/videos"
+    + (batchId ? `?batch_id=${encodeURIComponent(batchId)}` : "")),
   videosPublish: (body) => api.post("/api/videos/publish", body),
   // 按商品标题重写「文案和商品不符」被拦下的视频文案（2026-12-24）
   videosRewriteCopy: (body) => api.post("/api/videos/rewrite-copy", body),

@@ -70,6 +70,11 @@ function statusMarkup(state) {
         ${run ? `<small class="hint">今天这次（${esc((run.ran_at || "").slice(11, 16))}）：扫描 ${fmt.n(run.scanned)} 个
           ／匹配 ${fmt.n(run.matched)} 个／已发 ${fmt.n(run.queued)} 条／跳过 ${fmt.n(run.skipped)} 个 ·
           ${esc(run.detail || "")}</small>` : ""}
+        ${run?.batch_id ? `<div class="toolbar" style="padding:8px 0 0">
+          <button class="btn btn-sm" type="button" data-act="vf-goto-batch"
+            data-id="${esc(run.batch_id)}">查看本批（在视频仓库）</button>
+          <span class="hint">本批的任务进度、失败和待核对都统一在视频仓库查看</span>
+        </div>` : ""}
       </div>
     </div>`;
 }
@@ -284,7 +289,7 @@ export async function render(root, ctx) {
       paintDirsDirty();
     });
   }
-  guard(root, async (action) => {
+  guard(root, async (action, data) => {
     if (!String(action || "").startsWith("vf-") || !cached) return;
     try {
       if (action === "vf-refresh") {
@@ -338,6 +343,10 @@ export async function render(root, ctx) {
           + "重新点一次「预览 / 立即跑一次」再发", done ? "ok" : "warn");
         await refresh();
       } else if (action === "vf-goto-videos") {
+        location.hash = "#videos";
+      } else if (action === "vf-goto-batch") {
+        const batchId = String(data?.id || cached.status?.run?.batch_id || cached.plan?.batch_id || "");
+        if (batchId) sessionStorage.setItem("video-batch-focus", batchId);
         location.hash = "#videos";
       } else if (action === "vf-catalog") {
         const result = await api.post("/api/video-flywheel/catalog", { shop });

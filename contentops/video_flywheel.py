@@ -84,13 +84,17 @@ def ensure_tables(connection):
             shop_id TEXT NOT NULL, day TEXT NOT NULL, ran_at TEXT NOT NULL DEFAULT '',
             scanned INTEGER NOT NULL DEFAULT 0, matched INTEGER NOT NULL DEFAULT 0,
             queued INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
-            manual INTEGER NOT NULL DEFAULT 0,
+            manual INTEGER NOT NULL DEFAULT 0, batch_id TEXT NOT NULL DEFAULT '',
             detail TEXT NOT NULL DEFAULT '', PRIMARY KEY (shop_id, day)
         );
     """)
     # 2026-12-19：手动点「立即跑一次」不该占掉当天的自动跑批名额 —— 加 manual 列区分
     try:
         connection.execute("ALTER TABLE video_flywheel_runs ADD COLUMN manual INTEGER NOT NULL DEFAULT 0")
+    except Exception:  # noqa: BLE001 - 列已存在（或其他方言）就不用管
+        pass
+    try:
+        connection.execute("ALTER TABLE video_flywheel_runs ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''")
     except Exception:  # noqa: BLE001 - 列已存在（或其他方言）就不用管
         pass
 
@@ -533,6 +537,15 @@ def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, r
                 item["reason"] = "没勾选，本次不发"
         summary["matched"] = sum(1 for item in summary["files"] if item["action"] == "publish")
         summary["skipped"] = sum(1 for item in summary["files"] if item["action"] != "publish")
+    selected = [item for item in summary["files"] if item["action"] == "publish"]
+    batch_id = ""
+    if selected:
+        stamp = datetime.now(CHINA_TZ).strftime("%Y-%m-%d %H:%M")
+        batch_id = videos.create_batch(
+            connection, shop_id=shop, source="video_flywheel",
+            name=f"视频飞轮 · {stamp} · {'自动' if automatic else '手动'}",
+            note=(f"业务日 {day}｜{len(selected)} 条｜"
+                  + ("只填不发" if dry_run else "发光合")))
     queued, failed = [], []
     for item in summary["files"]:
         if item["action"] != "publish":
@@ -541,7 +554,7 @@ def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, r
         try:
             imported = videos.import_local(
                 connection, [{"path": path, "product_id": item["product_id"]}], shop_id=shop,
-                source="video_flywheel")
+                source="video_flywheel", batch_id=batch_id)
         except Exception as error:  # noqa: BLE001 - 单个文件坏了不能拖垮整批
             failed.append({"path": path, "reason": f"导入失败：{error}"})
             _record_file(connection, shop, day, item, "", "failed", f"导入失败：{error}")
@@ -588,7 +601,12 @@ def run(connection, shop, day, *, dry_run=True, lookback_days=None, dirs=None, r
     summary["queued"] = queued
     summary["failed"] = failed
     summary["dry_run"] = bool(dry_run)
-    _record_run(connection, shop, day, summary, manual=not automatic)
+    if batch_id and not connection.execute(
+            "SELECT 1 FROM video_assets WHERE batch_id=? LIMIT 1", (batch_id,)).fetchone():
+        connection.execute("DELETE FROM video_batches WHERE batch_id=?", (batch_id,))
+        batch_id = ""
+    summary["batch_id"] = batch_id
+    _record_run(connection, shop, day, summary, manual=not automatic, batch_id=batch_id)
     db.log(connection, shop, "local", "视频飞轮 · 扫目录发光合", "完成" if not failed else "部分失败",
            detail=(f"业务日 {day}｜扫到 {summary['scanned']} 个视频｜匹配 {summary['matched']} 个｜"
                    f"{'只填不发' if dry_run else '已发光合'} {len(queued)} 条｜跳过 {summary['skipped']}｜"
@@ -694,16 +712,16 @@ def _record_file(connection, shop, day, item, video_id, status, reason):
          status, str(reason or "")[:300], db.now(), db.now()))
 
 
-def _record_run(connection, shop, day, summary, *, manual=False):
+def _record_run(connection, shop, day, summary, *, manual=False, batch_id=""):
     connection.execute(
         "INSERT INTO video_flywheel_runs (shop_id, day, ran_at, scanned, matched, queued, skipped,"
-        " manual, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shop_id, day) DO UPDATE SET"
+        " manual, batch_id, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(shop_id, day) DO UPDATE SET"
         " ran_at=excluded.ran_at, scanned=excluded.scanned, matched=excluded.matched,"
         " queued=excluded.queued, skipped=excluded.skipped, manual=excluded.manual,"
-        " detail=excluded.detail",
+        " batch_id=excluded.batch_id, detail=excluded.detail",
         (shop, day, db.now(), int(summary["scanned"]), int(summary["matched"]),
          len(summary.get("queued") or []), int(summary["skipped"]) + len(summary.get("failed") or []),
-         1 if manual else 0,
+         1 if manual else 0, str(batch_id or ""),
          ("只填不发" if summary.get("dry_run") else "已发光合")
          + ("｜手动" if manual else "｜自动")
          + f"｜缺标题 {summary.get('no_title', 0)}"

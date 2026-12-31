@@ -227,6 +227,7 @@ class MotifBackCopyTest(unittest.TestCase):
             Image.new("RGB", (1350, 1350), (200, 180, 160)).save(plain)
             high = generation_reference.motif_inliers(copied, reference)
             low = generation_reference.motif_inliers(plain, reference)
+            self.assertEqual(generation_reference.MOTIF_BACK_INLIERS, 25)
             self.assertGreaterEqual(high, generation_reference.MOTIF_BACK_INLIERS)
             self.assertLessEqual(low, 10)
             self.assertGreater(high, low * 4)

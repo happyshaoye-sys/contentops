@@ -1865,10 +1865,15 @@ def videos_list():
     from . import videos as videos_module
     with db.connect() as connection:
         videos_module.sync_from_posts(connection)
-        items = videos_module.list_videos(connection, int(request.args.get("limit") or 200))
+        batch_id = str(request.args.get("batch_id") or "").strip()
+        items = videos_module.list_videos(
+            connection, int(request.args.get("limit") or 200), batch_id=batch_id or None)
+        batches = videos_module.list_batches(connection)
+        unbatched = videos_module.unbatched_summary(connection)
     return jsonify(ok=True, videos=items, targets=[
         {"key": key, "label": videos_module.TARGET_LABEL[key],
-         "supported": videos_module.TARGET_SUPPORTED[key]} for key in videos_module.TARGETS])
+         "supported": videos_module.TARGET_SUPPORTED[key]} for key in videos_module.TARGETS],
+        batches=batches, unbatched=unbatched, batch_id=batch_id)
 
 
 @bp.post("/api/videos/local/match")
@@ -1930,7 +1935,10 @@ def videos_local_import():
         result = videos_module.import_local(
             connection, items, shop_id=str(payload.get("shop") or ""),
             default_title=str(payload.get("title") or ""),
-            default_caption=str(payload.get("caption") or ""))
+            default_caption=str(payload.get("caption") or ""),
+            source=str(payload.get("source") or "local_import"),
+            batch_id=str(payload.get("batch_id") or ""),
+            batch_name=str(payload.get("batch_name") or ""))
     return jsonify(ok=True, **result)
 
 

@@ -351,6 +351,13 @@ class RunTest(unittest.TestCase):
         self.assertEqual((row["status"], row["product_id"], row["style_code"]),
                          ("queued", "1085430147946", "B1476F56262"))
         self.assertEqual(row["gmv"], "20911.32")
+        # 2026-12-31 批次管理：一次飞轮跑批只建一个批次，视频和本次运行都挂上同一个 batch_id
+        self.assertTrue(summary.get("batch_id"))
+        self.assertEqual(asset["batch_id"], summary["batch_id"])
+        run = self.connection.execute(
+            "SELECT batch_id FROM video_flywheel_runs WHERE shop_id=? AND day=?",
+            (SHOP, DAY)).fetchone()
+        self.assertEqual(run["batch_id"], summary["batch_id"])
 
     def test_copy_block_is_visible_and_rewrite_fixes_it(self):
         """文案被「仿羊羔毛」这类检查拦下时：结果里要能看到原因，并能按商品标题重写后再发。"""

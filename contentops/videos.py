@@ -17,7 +17,7 @@ import re
 import sqlite3
 import stat
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,6 +27,7 @@ from .localfiles import VIDEO_EXT
 TARGETS = ("main", "soutui", "guanghe")
 TARGET_LABEL = {"main": "主图视频位", "soutui": "搜推素材位", "guanghe": "光合视频"}
 TARGET_SUPPORTED = {"main": True, "soutui": True, "guanghe": True}
+SOURCE_LABEL = {"local_import": "本地导入", "video_flywheel": "视频飞轮", "jimeng": "即梦"}
 RETRYABLE_TARGETS = {"idle", "failed", "cancelled", "checked", "unsupported",
                      "available", "pending_attach"}
 MAIN_VIDEO_CAPACITY = 5
@@ -53,6 +54,10 @@ def ensure_tables(connection):
             message TEXT DEFAULT '', updated_at TEXT,
             PRIMARY KEY (video_id, target)
         );
+        CREATE TABLE IF NOT EXISTS video_batches (
+            batch_id TEXT PRIMARY KEY, shop_id TEXT DEFAULT '', name TEXT DEFAULT '',
+            source TEXT DEFAULT '', note TEXT DEFAULT '', created_at TEXT
+        );
         CREATE INDEX IF NOT EXISTS idx_video_assets_product ON video_assets (product_id);
         CREATE INDEX IF NOT EXISTS idx_video_assets_path ON video_assets (path);
     """)
@@ -62,14 +67,108 @@ def ensure_tables(connection):
                              ("shop_id", "TEXT DEFAULT ''"),
                              ("title", "TEXT DEFAULT ''"),
                              ("caption", "TEXT DEFAULT ''"),
-                             ("topics", "TEXT DEFAULT '[]'")):
+                             ("topics", "TEXT DEFAULT '[]'"),
+                             ("batch_id", "TEXT DEFAULT ''")):
         if name not in columns:
             connection.execute(f"ALTER TABLE video_assets ADD COLUMN {name} {definition}")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_video_assets_batch ON video_assets (batch_id)")
+
+
+BATCH_STATUS_GROUPS = {
+    "published": {"done", "submitted", "published"},
+    "failed": {"failed", "rejected"},
+    "active": {"queued", "running", "pending_attach", "waiting_review", "review",
+               "occupied", "available", "full"},
+}
+
+
+def _batch_clock():
+    """批次名称里的北京时间（数据库时间戳仍统一用 db.now 的 UTC）。"""
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
+
+
+def create_batch(connection, *, shop_id="", name="", source="", note="", batch_id=""):
+    """建一个视频任务批次；同名不合并（同日可跑多批），返回 batch_id。"""
+    ensure_tables(connection)
+    bid = str(batch_id or "").strip() or f"vb-{uuid4().hex[:12]}"
+    title = str(name or "").strip() or (
+        f"{SOURCE_LABEL.get(str(source or ''), str(source or '视频批次'))} · {_batch_clock()}")
+    connection.execute(
+        "INSERT OR IGNORE INTO video_batches (batch_id, shop_id, name, source, note, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (bid, str(shop_id or ""), title[:120], str(source or "")[:40],
+         str(note or "")[:300], db.now()))
+    return bid
+
+
+def _empty_batch_summary():
+    return {
+        "videos": 0, "tasks": 0, "published": 0, "failed": 0, "active": 0,
+        "review": 0, "idle": 0,
+        "targets": {target: {"label": TARGET_LABEL[target], "total": 0, "counts": {},
+                             "published": 0, "failed": 0, "active": 0,
+                             "review": 0, "idle": 0}
+                    for target in TARGETS},
+    }
+
+
+def _batch_summary(connection, batch_id):
+    """一个批次的视频数与三坑位任务汇总；状态永远从 video_targets 实时统计。"""
+    summary = _empty_batch_summary()
+    if str(batch_id or ""):
+        where, params = "a.batch_id=?", (str(batch_id),)
+    else:
+        where, params = "COALESCE(a.batch_id,'')=''", ()
+    summary["videos"] = int(connection.execute(
+        f"SELECT COUNT(*) FROM video_assets a WHERE {where}", params).fetchone()[0])
+    rows = connection.execute(
+        "SELECT t.target, t.status, COUNT(*) AS n FROM video_targets t"
+        " JOIN video_assets a ON a.video_id=t.video_id"
+        f" WHERE {where} GROUP BY t.target, t.status", params).fetchall()
+    for row in rows:
+        target = str(row["target"] or "")
+        if target not in summary["targets"]:
+            continue
+        status = str(row["status"] or "")
+        count = int(row["n"] or 0)
+        item = summary["targets"][target]
+        item["total"] += count
+        item["counts"][status] = count
+        bucket = next((name for name, values in BATCH_STATUS_GROUPS.items() if status in values), "idle")
+        item[bucket] += count
+        summary[bucket] += count
+        summary["tasks"] += count
+    return summary
+
+
+def list_batches(connection, *, shop_id="", limit=100):
+    """视频仓库的批次台账（按创建时间倒序）；不按店铺过滤时返回全部。"""
+    ensure_tables(connection)
+    where = " WHERE shop_id=?" if str(shop_id or "") else ""
+    params = [str(shop_id)] if str(shop_id or "") else []
+    rows = connection.execute(
+        "SELECT * FROM video_batches" + where + " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        (*params, int(limit))).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item.update(_batch_summary(connection, item["batch_id"]))
+        result.append(item)
+    return result
+
+
+def unbatched_summary(connection):
+    """历史视频 / 未挂批次的视频汇总，仓库里显示成「未分批」。"""
+    ensure_tables(connection)
+    item = _batch_summary(connection, "")
+    item.update({"batch_id": "", "name": "未分批", "source": "", "shop_id": "",
+                 "note": "历史视频或没有创建批次的视频", "created_at": ""})
+    return item
 
 
 def register(connection, *, path, run_id="", product_id="", idx=0, archive_dir="",
              source="jimeng", prompt="", note="", video_id="", poster="", shop_id="",
-             title="", caption="", topics=()):
+             title="", caption="", topics=(), batch_id=""):
     """登记一条视频（同一 path 只登记一次）。返回 video_id。"""
     ensure_tables(connection)
     text = str(path or "")
@@ -84,17 +183,22 @@ def register(connection, *, path, run_id="", product_id="", idx=0, archive_dir="
                 "UPDATE video_assets SET product_id=?, shop_id=COALESCE(NULLIF(shop_id,''), ?)"
                 " WHERE video_id=? AND COALESCE(product_id,'')=''",
                 (str(product_id), str(shop_id or ""), str(existing["video_id"])))
+        if batch_id:
+            connection.execute(
+                "UPDATE video_assets SET batch_id=? WHERE video_id=?"
+                " AND COALESCE(batch_id,'')=''", (str(batch_id), str(existing["video_id"])))
         return str(existing["video_id"])
     vid = video_id or f"vid-{uuid4().hex[:12]}"
     connection.execute(
         "INSERT INTO video_assets (video_id, run_id, product_id, idx, path, archive_dir,"
-        " source, prompt, note, poster, created_at, shop_id, title, caption, topics)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " source, prompt, note, poster, created_at, shop_id, title, caption, topics, batch_id)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (vid, str(run_id or ""), str(product_id or ""), int(idx or 0), text,
          str(archive_dir or ""), str(source or "jimeng"), str(prompt or "")[:500],
          str(note or "")[:200], str(poster or ""), db.now(), str(shop_id or ""),
          str(title or "")[:60], str(caption or "")[:1000],
-         json.dumps([str(item) for item in (topics or [])][:10], ensure_ascii=False)))
+         json.dumps([str(item) for item in (topics or [])][:10], ensure_ascii=False),
+         str(batch_id or "")))
     for target in TARGETS:
         connection.execute(
             "INSERT OR IGNORE INTO video_targets (video_id, target, status, rpa_id, message,"
@@ -235,15 +339,25 @@ def _target_info(row):
     }
 
 
-def list_videos(connection, limit=200):
+def list_videos(connection, limit=200, batch_id=None):
     ensure_tables(connection)
+    key = str(batch_id or "").strip()
+    where, params = "", []
+    if key in ("none", "__none__"):
+        where = " WHERE COALESCE(batch_id,'')=''"
+    elif key:
+        where = " WHERE batch_id=?"
+        params.append(key)
     rows = connection.execute(
-        "SELECT * FROM video_assets ORDER BY created_at DESC LIMIT ?", (int(limit),)).fetchall()
+        "SELECT * FROM video_assets" + where + " ORDER BY created_at DESC LIMIT ?",
+        (*params, int(limit))).fetchall()
     targets = {}
-    for row in connection.execute(
-            TARGET_ROWS + " WHERE t.video_id IN (SELECT video_id FROM video_assets ORDER BY created_at DESC LIMIT ?)",
-            (int(limit),)):
-        targets.setdefault(row["video_id"], {})[row["target"]] = _target_info(row)
+    video_ids = [row["video_id"] for row in rows]
+    if video_ids:
+        marks = ",".join("?" for _ in video_ids)
+        for row in connection.execute(
+                TARGET_ROWS + f" WHERE t.video_id IN ({marks})", video_ids):
+            targets.setdefault(row["video_id"], {})[row["target"]] = _target_info(row)
     out = []
     root = Path(db.DATA).resolve().parent
     for row in rows:
@@ -394,7 +508,7 @@ def _auto_copy(connection, product_id, shop_id, index=0, used_titles=None):
 
 
 def import_local(connection, items, shop_id="", default_title="", default_caption="",
-                 source="local_import"):
+                 source="local_import", batch_id="", batch_name=""):
     """把本地视频批量登记进仓库（只登记路径，不复制文件）。
 
     items: [{path, product_id?, title?, caption?}]；product_id 由前端从文件名解析，解析不到必须手填。
@@ -406,6 +520,8 @@ def import_local(connection, items, shop_id="", default_title="", default_captio
     ensure_tables(connection)
     shop = str(shop_id or const.DEFAULT_SHOP)
     imported, skipped = [], []
+    batch_id = str(batch_id or "").strip()
+    owned_batch = False
     for index, item in enumerate(items or []):
         if not isinstance(item, dict):
             skipped.append({"path": "", "reason": "导入条目缺少文件路径"})
@@ -421,6 +537,11 @@ def import_local(connection, items, shop_id="", default_title="", default_captio
         if not PRODUCT_ID.fullmatch(product_id):
             skipped.append({"path": str(path), "reason": "没有商品 ID（文件名解析不到，也没手填）"})
             continue
+        if not batch_id:
+            batch_id = create_batch(
+                connection, shop_id=shop, source=str(source or "local_import"),
+                name=batch_name, note=f"导入 {len(items)} 条视频")
+            owned_batch = True
         # 2026-12-24：同一个商品的多条视频要轮着用不同文案（原来 index 恒为 0）
         used_titles = {str(row["title"] or "") for row in connection.execute(
             "SELECT title FROM video_assets WHERE product_id=? AND COALESCE(title,'')<>''",
@@ -433,8 +554,9 @@ def import_local(connection, items, shop_id="", default_title="", default_captio
         caption = (str(item.get("caption") or "").strip() or str(default_caption or "").strip()
                    or copy["body"])
         video_id = register(connection, path=str(path), product_id=product_id, shop_id=shop,
-                            source=str(source or "local_import"), note="本机导入",
-                            title=title[:60], caption=caption[:1000], topics=copy["topics"])
+                             source=str(source or "local_import"), note="本机导入",
+                             title=title[:60], caption=caption[:1000], topics=copy["topics"],
+                             batch_id=batch_id)
         association = connection.execute(
             "SELECT product_id, shop_id FROM video_assets WHERE video_id=?", (video_id,)).fetchone()
         if association["product_id"] != product_id or (association["shop_id"] and association["shop_id"] != shop):
@@ -442,9 +564,13 @@ def import_local(connection, items, shop_id="", default_title="", default_captio
             continue
         imported.append({"path": str(path), "product_id": product_id, "video_id": video_id,
                          "title": title[:30], "copy_from": copy.get("from", "")})
+    if owned_batch and not connection.execute(
+            "SELECT 1 FROM video_assets WHERE batch_id=? LIMIT 1", (batch_id,)).fetchone():
+        connection.execute("DELETE FROM video_batches WHERE batch_id=?", (batch_id,))
+        batch_id = ""
     db.log(connection, shop, "local", "视频仓库 · 导入本地视频", "成功",
            detail=f"导入 {len(imported)} 条｜跳过 {len(skipped)} 条")
-    return {"imported": imported, "skipped": skipped}
+    return {"imported": imported, "skipped": skipped, "batch_id": batch_id}
 
 
 def publish(connection, video_id, targets, link_product_id="", dry_run=False):

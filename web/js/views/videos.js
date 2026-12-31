@@ -6,7 +6,7 @@ import {
   chip, confirmAction, esc, fmt, guard, notice, shiftRange, table, toast,
 } from "../ui.js";
 
-const view = { busy: false, guangheFilter: "" };
+const view = { busy: false, guangheFilter: "", batchId: "" };
 
 const STATUS_LABEL = {
   idle: "未发布", queued: "已排队", running: "执行中", done: "已挂载",
@@ -20,12 +20,66 @@ const statusChip = (status) => chip(
     : ["queued", "running", "review", "occupied", "available", "full", "pending_attach", "waiting_review"].includes(status) ? "warn" : "plain",
   STATUS_LABEL[status] || status || "未发布");
 const SOURCE_LABEL = { local_import: "本地导入", jimeng: "即梦", video_flywheel: "视频飞轮" };
+const BATCH_SOURCE_LABEL = { ...SOURCE_LABEL, manual: "手动创建" };
 const PRODUCT_ID = /^[0-9]{6,20}$/;
 
+/** 批次台账：主数据在视频仓库；飞轮和本地导入只是创建批次的入口。 */
+function batchMarkup(info, current) {
+  const batches = Array.isArray(info.batches) ? info.batches : [];
+  const unbatched = info.unbatched || {};
+  const rows = [...batches];
+  if (Number(unbatched.videos || 0) > 0) rows.push(unbatched);
+  const selected = String(current || "");
+  const progress = (row) => {
+    const parts = [`已完成 ${fmt.n(row.published || 0)}/${fmt.n(row.tasks || 0)}`];
+    if (row.active) parts.push(`进行中 ${fmt.n(row.active)}`);
+    if (row.review) parts.push(`待核对 ${fmt.n(row.review)}`);
+    if (row.failed) parts.push(`失败 ${fmt.n(row.failed)}`);
+    return parts.join(" · ");
+  };
+  const options = [`<option value="">全部批次</option>`]
+    .concat(batches.map((row) => `<option value="${esc(row.batch_id)}"${
+      selected === row.batch_id ? " selected" : ""}>${esc(row.name || row.batch_id)}</option>`))
+    .concat(Number(unbatched.videos || 0) > 0
+      ? [`<option value="none"${selected === "none" ? " selected" : ""}>未分批（${fmt.n(unbatched.videos)} 条）</option>`]
+      : []);
+  return `<div class="card" id="vs-batch-card">
+    <div class="card-head">
+      <div><h3>批次管理</h3><p>飞轮、本地导入自动归批；这里看每批的视频数和三个坑位的完成情况。
+        清空筛选就是全部视频。</p></div>
+      <span class="spacer"></span>
+      <label class="field" style="margin:0;min-width:260px">
+        <select id="vs-batch-filter" aria-label="按批次筛选">${options.join("")}</select>
+      </label>
+    </div>
+    <div class="card-body">
+      ${table([
+        { label: "批次", render: (row) => `<strong>${esc(row.name || "未分批")}</strong>
+          <div class="hint">${row.batch_id ? esc(row.batch_id) : "历史视频 / 尚未建批"}${
+            row.note ? ` · ${esc(row.note)}` : ""}</div>` },
+        { label: "来源", render: (row) => esc(BATCH_SOURCE_LABEL[row.source] || row.source || "—") },
+        { label: "创建时间", render: (row) => esc(fmt.time(row.created_at)) },
+        { label: "视频", render: (row) => fmt.n(row.videos || 0), align: "right" },
+        { label: "任务进度", render: (row) => `<span title="已提交/完成、进行中、待核对、失败">${progress(row)}</span>` },
+        { label: "操作", render: (row) => `<button class="btn btn-sm" type="button"
+          data-act="vs-batch-view" data-id="${esc(row.batch_id || "none")}">查看</button>` },
+      ], rows, { empty: "还没有批次。跑一次视频飞轮或在下面导入本地视频后会自动建批。" })}
+    </div>
+  </div>`;
+}
+
 export async function render(root, ctx) {
-  const info = await ws.videos().catch(() => ({ videos: [], targets: [] }));
+  const focused = sessionStorage.getItem("video-batch-focus");
+  if (focused) {
+    view.batchId = focused;
+    sessionStorage.removeItem("video-batch-focus");
+  }
+  const info = await ws.videos(view.batchId).catch(() => ({
+    videos: [], targets: [], batches: [], unbatched: { videos: 0 },
+  }));
   if (!root.isConnected) return;
   const videos = Array.isArray(info.videos) ? info.videos : [];
+  const batches = Array.isArray(info.batches) ? info.batches : [];
   // 光合视频状态筛选（2026-12-09 需求）：按 row.targets.guanghe.status 过滤
   const guangheOf = (row) => String(((row.targets || {}).guanghe || {}).status || "");
   const guangheCounts = videos.reduce((acc, row) => {
@@ -52,7 +106,8 @@ export async function render(root, ctx) {
   });
 
   root.innerHTML = `
-    <div class="card" id="vs-local-scanner"></div>
+      ${batchMarkup(info, view.batchId)}
+      <div class="card" id="vs-local-scanner"></div>
       <div class="toolbar" style="padding:8px 16px 0">
           <select id="vs-guanghe-filter" class="btn btn-sm" style="min-width:190px">
             <option value="">光合视频：全部（${fmt.n(videos.length)}）</option>
@@ -65,7 +120,9 @@ export async function render(root, ctx) {
 
     <div class="card">
       <div class="card-head">
-        <div><h3>视频仓库</h3><p>共 ${fmt.n(videos.length)} 条 · 关联商品后可勾选发布坑位</p></div>
+        <div><h3>视频仓库</h3><p>当前筛选 ${fmt.n(videos.length)} 条 · 关联商品后可勾选发布坑位${
+          view.batchId ? ` · 批次：${esc(view.batchId === "none" ? "未分批"
+            : ((batches.find((row) => row.batch_id === view.batchId) || {}).name || view.batchId))}` : ""}</p></div>
         <div class="toolbar">
           <label class="field" style="margin:0;min-width:200px">
             <input id="vs-link-product" type="text" placeholder="关联商品ID（光合用，可留空）" />
@@ -168,6 +225,14 @@ export async function render(root, ctx) {
       await ctx.reload();
     });
   }
+  const batchSelect = root.querySelector("#vs-batch-filter");
+  if (batchSelect) {
+    batchSelect.value = view.batchId || "";
+    batchSelect.addEventListener("change", async (event) => {
+      view.batchId = event.target.value || "";
+      await ctx.reload();
+    });
+  }
   guard(root, async (action, data) => {
     if (action === "vs-import") {
       scanner.scrollIntoView({ block: "start" });
@@ -176,6 +241,11 @@ export async function render(root, ctx) {
     }
     if (view.busy) {
       toast("上一步还在处理，等它回执后再点", "warn");
+      return;
+    }
+    if (action === "vs-batch-view") {
+      view.batchId = data.id || "";
+      await render(root, ctx);
       return;
     }
     if (action === "vs-reset-target") {
