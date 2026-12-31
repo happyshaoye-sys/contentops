@@ -203,3 +203,30 @@ class ReferenceSelectionTest(unittest.TestCase):
                              buyershow.REFERENCE_COPY_MAE)
         self.assertGreater(buyershow._reference_similarity(different, [same]),
                            buyershow.REFERENCE_COPY_MAE)
+
+
+class MotifBackCopyTest(unittest.TestCase):
+    def test_front_pattern_copied_to_back_is_detected_by_reference_match(self):
+        """2026-12-30：背身图把参考图正面图案复制到后背时，同源特征内点会明显升高。"""
+        import numpy as np
+
+        rng = np.random.default_rng(7)
+        noise = rng.integers(0, 255, (900, 900, 3), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            reference = folder / "reference.png"
+            copied = folder / "copied.png"
+            plain = folder / "plain.png"
+            Image.fromarray(noise).convert("RGB").save(reference)
+            source = Image.open(reference).convert("RGB")
+            source = source.rotate(7, expand=True, resample=Image.Resampling.BICUBIC,
+                                   fillcolor=(230, 230, 230)).resize((990, 990))
+            canvas = Image.new("RGB", (1350, 1350), (240, 240, 240))
+            canvas.paste(source, (50, 50))
+            canvas.save(copied)
+            Image.new("RGB", (1350, 1350), (200, 180, 160)).save(plain)
+            high = generation_reference.motif_inliers(copied, reference)
+            low = generation_reference.motif_inliers(plain, reference)
+            self.assertGreaterEqual(high, generation_reference.MOTIF_BACK_INLIERS)
+            self.assertLessEqual(low, 10)
+            self.assertGreater(high, low * 4)

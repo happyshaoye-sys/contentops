@@ -83,6 +83,25 @@ class PlacketSceneTest(unittest.TestCase):
         self.assertIn("no invented colour-block panels, yokes, stripes, patterns, jacquard",
                       plain_prompt)
 
+    def test_zip_jacket_gets_closed_single_slider_lock(self):
+        """2026-12-30 运营 1074431724205：参考图是闭合的单头拉链 + 长拉片，成品却加了第二个拉头并拉开。"""
+        title = "Basic House/百家好拉链夹克女短款口袋休闲百搭巨好看美式外套"
+        prompt = buyershow.build_prompt(
+            "run-zip", "1074431724205", 1, "model", SCENE, "",
+            features_en="jacket with zip front", features_zh="短款拉链夹克",
+            wardrobe=buyershow.wardrobe_rule(title), product_title=title)
+        self.assertIn(buyershow.ZIP_LOCK_ZH, prompt)
+        self.assertIn("参考图拉合就保持完全拉合", prompt)
+        self.assertIn("不要额外加第二个拉链头", prompt)
+        self.assertIn("不要把拉链拉开一半或画成斜线", prompt)
+        self.assertIn(buyershow.ZIP_LOCK_EN.strip(), prompt)
+        self.assertIn("never add a second slider", prompt)
+        sweater = buyershow.build_prompt(
+            "run-no-zip", "1099703819912", 1, "model", SCENE, "",
+            features_en="color-blocked crew neck sweater", features_zh="撞色圆领毛衣",
+            wardrobe=buyershow.wardrobe_rule(SWEATER), product_title=SWEATER)
+        self.assertNotIn(buyershow.ZIP_LOCK_ZH, sweater)
+
     def test_every_garment_kind_fits_the_prompt_limit_with_the_lock_intact(self):
         """整条 prompt 不许超 jimeng_image.PROMPT_LIMIT，超长时先丢重复的英文块，中文块一个字不删。"""
         cases = [

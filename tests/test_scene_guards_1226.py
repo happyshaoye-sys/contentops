@@ -40,6 +40,27 @@ class SceneGuards1226Test(unittest.TestCase):
         self.assertIn(("捧着咖啡杯", "holds one takeaway coffee cup in both hands"), sp.ACTIONS_MODEL)
         self.assertNotIn("holds a takeaway coffee with both hands", str(sp.ACTIONS_MODEL))
 
+    def test_arm_draping_clothes_action_is_gone_and_old_scenes_are_rewritten(self):
+        """2026-12-30 运营 1093483608041：把手搭外套的动作会被画成抱一团衣服。"""
+        self.assertFalse(any("搭在手臂" in row[0] or "drapes the jacket" in row[1]
+                             for row in sp.ACTIONS_MODEL))
+        old_en = "A woman drapes the jacket over one arm under a floor lamp."
+        new_en = sp.sanitize_actions(old_en, "轻薄简约羽绒服")
+        self.assertNotIn("drapes the jacket over one arm", new_en)
+        self.assertIn("tucks a strand of hair behind one ear", new_en)
+        old_zh = "她把外套搭在手臂上，站在镜子前。"
+        new_zh = sp.sanitize_actions(old_zh, "轻薄简约羽绒服")
+        self.assertNotIn("把外套搭在手臂上", new_zh)
+        self.assertIn("撩起一缕头发", new_zh)
+
+    def test_backview_scene_detection(self):
+        self.assertTrue(sp.is_backview_scene(
+            {"axes": {"camera": "three-quarter view from behind"}, "en": "A three-quarter view from behind."}))
+        self.assertTrue(sp.is_backview_scene(
+            {"axes": {"camera_zh": "过肩视角"}, "zh": "过肩视角展示毛衣。"}))
+        self.assertFalse(sp.is_backview_scene(
+            {"axes": {"camera": "medium shot from the side"}, "en": "A medium shot from the side."}))
+
 
 if __name__ == "__main__":
     unittest.main()

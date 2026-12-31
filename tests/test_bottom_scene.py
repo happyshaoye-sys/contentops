@@ -75,6 +75,32 @@ class BottomSceneTest(unittest.TestCase):
         self.assertNotIn("straight-on eye-level shot", prompt)
         self.assertIn(buyershow.WARDROBE_TOP_ZH, prompt)
 
+    def test_bottom_length_comes_from_reference_not_category_word(self):
+        """2026-12-30 运营 1093144440517：参考图是到小腿的阔腿裤，画像却写成「长裤」。
+
+        标题/特征里的长度词先中和，锁定句明确裤脚位置照参考图，不能凭「长裤/短裤」改长改短。
+        """
+        cropped = "Basic House/百家好通勤高腰阔腿裤女装宽松多口袋工装风休闲短裤"
+        scene = {"en": "At a kitchen sink under a warm floor lamp, a woman tucks her hair behind "
+                       "one ear. A wide shot captures the trousers she is wearing.",
+                 "zh": "厨房水槽前，远景。"}
+        prompt = buyershow.build_prompt(
+            "run-cropped", "1093144440517", 1, "model", scene, "",
+            features_en="office-ready relaxed fit trousers with patch pockets",
+            features_zh="通勤宽松版型长裤",
+            wardrobe=buyershow.wardrobe_rule(cropped), product_title=cropped)
+        self.assertNotIn("通勤宽松版型长裤", prompt)
+        self.assertIn("通勤宽松版型裤装", prompt)
+        self.assertNotIn("relaxed fit trousers", prompt)
+        self.assertEqual(
+            buyershow.neutralize_bottom_length(
+                "office-ready relaxed fit trousers with patch pockets", en=True),
+            "office-ready relaxed fit bottoms with patch pockets")
+        self.assertIn(buyershow.BOTTOM_LENGTH_LOCK_ZH, prompt)
+        self.assertIn("参考图到小腿就画到小腿", prompt)
+        self.assertIn(buyershow.BOTTOM_LENGTH_LOCK_EN.strip(), prompt)
+        self.assertIn("never lengthen or shorten it", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

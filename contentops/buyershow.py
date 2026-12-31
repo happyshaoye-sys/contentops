@@ -1388,6 +1388,15 @@ PULLOVER_FRONT_ZH = ("这件商品是套头款，不是开衫：前身从领口�
 PULLOVER_FRONT_EN = ("This garment is a pullover, not a cardigan: the front is one continuous "
                      "piece of fabric from neckline to hem with no centre-front opening; "
                      "never add a placket, buttons, buttonholes or zipper. ")
+# 2026-12-30 运营 1074431724205：参考图是闭合的单头拉链 + 顶部一个长拉片；
+# 模型给夹克加了底部第二个拉链头并把拉链拉开成斜线。只保留“照参考图”的通用约束不够，
+# 对有拉链的商品明确锁定：闭合状态、单个拉链头、拉链齿成直线，长拉片照原样。
+ZIP_LOCK_ZH = ("拉链必须对照参考图：参考图拉合就保持完全拉合，拉链齿是一条连续笔直的线；"
+               "拉链头的数量、位置和长拉片照参考图，不要额外加第二个拉链头，"
+               "不要把拉链拉开一半或画成斜线。")
+ZIP_LOCK_EN = ("The zipper must match the reference: keep it fully zipped when the reference is zipped, "
+               "as one continuous straight line; keep the same number and position of pulls and the same "
+               "long pull tab — never add a second slider or open it halfway. ")
 # 2026-12-22 运营：「1104034788322 重出的图背面还是全都有图案」。
 # 该商品 10 张主图全是正面（胸口、袖口、下摆各几只小羊），背面一张都没有；
 # 光靠商品锁定段里那句「参考图没拍到的背面不要凭空加图案」没管住，模型照样把正面的
@@ -1477,6 +1486,30 @@ WARDROBE_BOTTOM_ZH = ("穿搭：上衣只用黑、白、米、灰、驼这类中
                       "不要用长外套或长下摆盖住裤子；不要加腰带，不要用大包挡住裤腿；商品不能被任何东西遮挡。")
 WARDROBE_BOTTOM_EN = ("Plain neutral top, tucked in or cropped so the waistband stays visible; "
                       "no long coat over it, no belt, no bag covering the leg.")
+# 2026-12-30 运营 1093144440517：参考图是到小腿的阔腿裤，但画像把它写成了“长裤”，
+# 同一请求里 2 张画成长裤、2 张照参考图画成七分裤。下装的 length 词不能由标题/画像硬写死，
+# 商品锁定里的品类名先中和成“裤装/裙装”，再明确以参考图为准。
+_BOTTOM_LENGTH_ZH = re.compile(r"九分裤|七分裤|五分裤|中裤|热裤|长裤|短裤|九分|七分|五分")
+BOTTOM_LENGTH_LOCK_ZH = ("下装的长度、裤脚/裙摆位置完全看参考图：参考图到小腿就画到小腿，"
+                         "是九分就画九分、是长裤就画长裤；不要根据文字里的品类名自行改长或改短。")
+BOTTOM_LENGTH_LOCK_EN = ("The bottom's length and hem position must follow the reference image exactly: "
+                         "if the reference ends at mid-calf, end at mid-calf; keep the exact cropped or "
+                         "full length shown — never lengthen or shorten it because of a category word. ")
+
+
+def neutralize_bottom_length(text: str, *, en: bool = False) -> str:
+    """把画像里的下装长度词换成中性词，避免文字和参考图冲突（长度由新的锁定句管）。"""
+    out = str(text or "")
+    if not out:
+        return out
+    if en:
+        out = re.sub(r"\b(?:long trousers|short trousers|long pants|short pants|cropped pants|"
+                     r"capri pants|trousers|pants|shorts)\b", "bottoms", out, flags=re.IGNORECASE)
+        return out
+    out = _BOTTOM_LENGTH_ZH.sub("裤装", out)
+    for old, new in (("中长裙", "裙装"), ("长裙", "裙装"), ("短裙", "裙装")):
+        out = out.replace(old, new)
+    return out
 
 
 def allows_outerwear(title: str) -> bool:
@@ -1485,7 +1518,7 @@ def allows_outerwear(title: str) -> bool:
 
 
 def winter_vest(title: str) -> bool:
-    """商品是不是冬季外穿马甲（羽绒/棉/羊羔绒/加厚…），见 scene_planner.vest_kind。"""
+    """商品是不是冬季外穿或针织叠穿马甲（羽绒/棉/羊羔绒/针织/加厚…），见 scene_planner.vest_kind。"""
     from . import scene_planner
 
     return scene_planner.vest_kind(str(title or "")) == "winter"
@@ -1638,7 +1671,7 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     2026-12-08 那次改 prompt 是整段替换：模特款的 9 条质感词（Look: …）就这么没了，
     814 篇受影响、两个月没人发现 —— 所以组成必须能被机械检查，不能靠眼睛看。
 
-    vest=True（冬季马甲）时，场景句和 style_extra 里的「无袖/裸臂/吊带」分句会被摘掉：
+    vest=True（冬季或针织马甲）时，场景句和 style_extra 里的「无袖/裸臂/吊带」分句会被摘掉：
     那类指令和「长袖内搭、袖子盖住手臂」的穿搭约束互相打架。
     person_from_reference=True（有合格 B）：人物按 B 定，场景层和拼接层里的固定人物描述全部摘掉；
     persona（cn / eu）只在没有 B、靠提示词生成模特时才生效；dual_reference=True 时明确 A/B 分工。
@@ -1671,6 +1704,12 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
     # 2026-12-23：动作会把商品画错（套头款「整理衣襟」画出门襟扣子、非长袖「推袖子」变短袖、
     # 长款「蹲下」露腿、走路配半身机位出顺拐）→ 按商品换掉
     bottom = is_bottom_product(product_title)
+    if bottom:
+        # 下装画像里的「长裤/短裤/trousers」可能和参考图的实际裤长冲突，先中和掉。
+        features_zh = neutralize_bottom_length(features_zh)
+        features_en = neutralize_bottom_length(features_en, en=True)
+    has_zip = (any("拉链" in str(value or "") for value in (product_title, features_zh))
+               or "zip" in str(features_en or "").lower())
     # 2026-12-23：蹲下/坐下这类动作会让下半身入镜；没写清楚下身，模型就画光腿
     # （1089832261643 中长款毛呢大衣蹲下系鞋带 → 光腿）。裙装/下装不补（它们本来就露腿）
     # 注意：要在 sanitize_actions 之前判断——蹲下被替换成别的动作后，画面也可能还是会拍到腿
@@ -1776,6 +1815,8 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             # 2026-12-21 下装：必须全身入镜（不加这句，半身机位就把裤子裁掉了）
             (0, BOTTOM_FRAMING_ZH if bottom else ""),
             (3, BOTTOM_FRAMING_EN if bottom else ""),
+            (0, (" " + BOTTOM_LENGTH_LOCK_ZH) if bottom else ""),
+            (3, (" " + BOTTOM_LENGTH_LOCK_EN) if bottom else ""),
             (0, lock_zh),
             (9, f" {lock_en}" if lock_en else ""),
             (0, f" {wardrobe_zh}" if wardrobe_zh else ""),
@@ -1805,6 +1846,8 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
             (0, f"{prompt}\n\nRealistic casual snapshot of this exact product. "
                 f"只拍商品本身，不出人，静物摆放. Look: {looks[look_index]}.\n" + lock_zh),
             (9, f" {lock_en}" if lock_en else ""),
+            (0, (" " + BOTTOM_LENGTH_LOCK_ZH) if bottom else ""),
+            (3, (" " + BOTTOM_LENGTH_LOCK_EN) if bottom else ""),
         ]
     segments += [
         # 2026-12-22：参考图有的部件一颗不少地保留，没有的才不许加（条件式，别删上面的一致性约束）
@@ -1815,6 +1858,8 @@ def build_prompt(run_id, product_id, idx, style, scene, style_extra="", *,
         (3, " " + ONLY_FRONT_PLAIN_EN if motif else ""),
         (0, " " + PULLOVER_FRONT_ZH if pullover else ""),
         (3, " " + PULLOVER_FRONT_EN if pullover else ""),
+        (0, " " + ZIP_LOCK_ZH if has_zip else ""),
+        (3, " " + ZIP_LOCK_EN if has_zip else ""),
         (0, " Not a studio render, no text overlay, no watermark."
             # 即梦对中文否定指令跟随更稳，尤其是参考图里的促销贴图。
             "\n画面中不要出现任何文字、字母、品牌字样、logo、价格、折扣标签、"
@@ -2022,6 +2067,24 @@ def _run_jimeng_post(connection, run_id, product_id, idx, input_source):
         if any(_reference_similarity(saved["path"], reference_paths)
                <= REFERENCE_COPY_MAE for saved in saved_list):
             raise RuntimeError("即梦产出仍有一张与参考图几乎相同（原图回传），已停止，未采用")
+    # 2026-12-30：有正面提花/印花商品的背身图，提示词拦不住模型把正面图案复制到后背。
+    # 只看参考图 A 与成品是否出现大量同源几何匹配；命中就整篇重出一次，仍命中停止发布。
+    from . import generation_reference as motif_guard
+    from . import scene_planner
+    if (has_motif_product(title) and scene_planner.is_backview_scene(scene)
+            and reference_source and Path(str(reference_source)).is_file()):
+        def copied_to_back(images):
+            return any(motif_guard.motif_inliers(saved["path"], reference_source)
+                       >= motif_guard.MOTIF_BACK_INLIERS for saved in images)
+
+        if copied_to_back(saved_list):
+            if plan:
+                raise RuntimeError("补图仍把正面图案复制到后背，已停止，未采用")
+            db.log(connection, str(run.get("shop_id") or ""), "local", "买家秀 · 图案上后背",
+                   "重生成", detail=f"商品 {product_id} 第 {idx} 篇：背身图把正面图案复制到后背，自动重出一次")
+            saved_list = _jimeng_call(_series, attempts=1)
+            if copied_to_back(saved_list):
+                raise RuntimeError("即梦产出仍把正面图案复制到后背，已停止，未采用")
     for slot, saved in zip(slots, saved_list):
         relative = saved["path"].relative_to(jimeng_image.ROOT).as_posix()
         keys[slot] = f"local:{relative}"

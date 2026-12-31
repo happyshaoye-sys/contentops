@@ -566,7 +566,8 @@ ACTIONS_MODEL = (
     ("拎着纸袋走出", "walks out with a paper bag"),
     # 2026-12-03：室内动作原来只有 3 条，和"室内光线"配对后重复度飙到 15×
     ("对着镜子转身", "turns in front of the mirror"),
-    ("把外套搭在手臂上", "drapes the jacket over one arm"),
+    # 2026-12-30：替换掉会把衣服抱成一团的「把外套搭在手臂上」，保持动作池条数不变。
+    ("自然站立看镜头", "stands naturally looking at the camera"),
     ("坐在窗台上看手机", "sits on the windowsill scrolling her phone"),
     ("整理衣架上的外套", "tidies the coat on the rack"),
     ("靠着柜台看手机", "leans on the counter checking her phone"),
@@ -660,6 +661,13 @@ LONG_GARMENT_TITLE_WORDS = ("大衣", "长款", "中长款", "连衣裙", "半�
 HALF_BODY_CAMERA_WORDS = ("半身",)
 ACTION_SAFE_FALLBACK_ZH = "撩起一缕头发"
 ACTION_SAFE_FALLBACK_EN = "tucks a strand of hair behind one ear"
+# 2026-12-30 运营 1093483608041：动作写的「把外套搭在手臂上 / drapes the jacket over one arm」
+# 被模型画成怀里抱着一大团衣服，很丑。这个动作不挑商品都会出问题，直接从动作池删除，
+# 老批次场景也统一换掉。
+ALWAYS_REPLACE_ACTIONS = (
+    ("把外套搭在手臂上", "drapes the jacket over one arm",
+     ACTION_SAFE_FALLBACK_ZH, ACTION_SAFE_FALLBACK_EN),
+)
 ACTION_SAFE_MAP = (
     ("坐下整理衣襟", "sits down and adjusts the front placket",
      "撩起一缕头发", "tucks a strand of hair behind one ear"),
@@ -715,6 +723,8 @@ def sanitize_actions(text: str, title: str) -> str:
         if not action_blocked(zh, title):
             continue
         out = out.replace(en, safe_en).replace(zh, safe_zh)
+    for zh, en, safe_zh, safe_en in ALWAYS_REPLACE_ACTIONS:
+        out = out.replace(en, safe_en).replace(zh, safe_zh)
     walking = any(phrase in out for phrase in WALK_ACTION_EN) or any(
         word in out for word in WALK_ACTION_TEXT)
     if walking:
@@ -768,11 +778,26 @@ def sanitize_placket(text: str, title: str) -> str:
 MOTIF_TITLE_WORDS = ("提花", "印花", "刺绣", "绣花", "图案", "卡通", "动物", "花纹", "花朵",
                      "字母", "logo", "涂鸦", "贴布", "徽章", "满印", "撞色", "拼色")
 BACKVIEW_CAMERAS = ("过肩视角", "镜面自拍视角", "侧后方视角")
+BACKVIEW_SCENE_WORDS = (
+    "过肩", "侧后方", "背对", "背面", "后脑勺", "镜面自拍",
+    "over-the-shoulder", "from behind", "back view", "rear view",
+    "from the back", "mirror selfie",
+)
 
 
 def has_motif(title: str) -> bool:
     """商品是不是「带散点图案」（正面有提花/绣/印花/卡通，参考图常常没拍背面）。"""
     return any(word in str(title or "") for word in MOTIF_TITLE_WORDS)
+
+
+def is_backview_scene(scene: dict | None) -> bool:
+    """这个场景是不是让镜头对着人物背面（检查正面印花有没有被复制到后背时用）。"""
+    if not isinstance(scene, dict):
+        return False
+    axes = scene.get("axes") if isinstance(scene.get("axes"), dict) else {}
+    text = " ".join(str(value or "") for value in (
+        axes.get("camera"), axes.get("camera_zh"), scene.get("en"), scene.get("zh"))).casefold()
+    return any(word.casefold() in text for word in BACKVIEW_SCENE_WORDS)
 
 
 def sanitize_backview(text: str, title: str = "") -> str:
@@ -986,16 +1011,19 @@ def title_ok(title: str) -> bool:
 
 VEST_WORDS = ("马甲", "马夹", "坎肩", "背心", "vest")
 VEST_WINTER_WORDS = ("羽绒", "棉", "羊羔", "抓绒", "摇粒绒", "加厚", "夹棉", "毛绒", "毛茸",
-                     "羊毛", "毛呢", "灯芯绒", "保暖", "棉服", "冬季", "秋冬")
+                     "羊毛", "毛呢", "灯芯绒", "保暖", "棉服", "冬季", "秋冬",
+                     # 2026-12-30 运营：针织马甲有内搭更好看，也按叠穿处理（露胳膊的图不好看）。
+                     "针织", "毛衣", "毛线")
 VEST_UNDERWEAR_WORDS = ("内衣", "文胸", "bra", "打底衫", "胸垫", "塑身", "吊带背心")
 
 
 def vest_kind(title: str = "") -> str:
-    """冬季外穿马甲 → "winter"；其它马甲/背心（夏季背心、内衣、西装马甲）→ "other"；不是马甲 → ""。
+    """冬季外穿或针织马甲 → "winter"；其它马甲/背心（夏季背心、内衣、西装马甲）→ "other"；不是马甲 → ""。
 
     2026-12-18：冬季马甲不套袖子，模型会自己给人物穿短袖/无袖内搭，露出上臂——
     手臂一旦裸着，马甲的版型就不可信。只有羽绒/棉/绒/毛/加厚这类**冬装证据**才触发这条规则，
     仅凭「背心」二字不算（夏季背心、内衣沿用原品类规则）。
+    2026-12-30：运营指出针织马甲有内搭更好看，针织/毛衣/毛线马甲也按这条叠穿规则走。
     """
     text = str(title or "")
     if not any(word in text for word in VEST_WORDS):

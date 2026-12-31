@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
-from contentops import buyershow  # noqa: E402
+from contentops import buyershow, scene_planner  # noqa: E402
 from contentops.jimeng_image import PROMPT_LIMIT as LIMIT  # noqa: E402
 
 SCENE = {"en": "Beside a bedroom window under soft overcast daylight, a Chinese woman with "
@@ -229,6 +229,37 @@ plain_prompt = buyershow.build_prompt(
 check(buyershow.ONLY_FRONT_PLAIN_ZH in plain_prompt, "无图案词款：也加「背面素面」这句")
 check("over-the-shoulder angle" in plain_prompt, "无图案词款：背身机位保留")
 check("人物可以正面、侧面或背对镜头" in plain_prompt, "无图案词款：也明确允许背对镜头")
+
+print("\n=========== 2026-12-30 五类运营反馈 ===========")
+ZIP_TITLE = "Basic House/百家好拉链夹克女短款口袋休闲百搭巨好看美式外套"
+zip_prompt = buyershow.build_prompt(
+    "bs-verify", "1074431724205", 1, "model", SCENE, "",
+    features_en="jacket with zip front", features_zh="短款拉链夹克",
+    wardrobe=buyershow.wardrobe_rule(ZIP_TITLE), product_title=ZIP_TITLE)
+check(buyershow.ZIP_LOCK_ZH in zip_prompt, "拉链款：拉链必须按参考图闭合、直线")
+check("不要额外加第二个拉链头" in zip_prompt, "拉链款：禁止第二个拉链头")
+check(buyershow.ZIP_LOCK_ZH not in sweater, "无拉链款：不误加拉链约束")
+
+CROPPED_TITLE = "Basic House/百家好通勤高腰阔腿裤女装宽松多口袋工装风休闲短裤"
+cropped_prompt = buyershow.build_prompt(
+    "bs-verify", "1093144440517", 1, "model", SCENE, "",
+    features_en="office-ready relaxed fit trousers with patch pockets",
+    features_zh="通勤宽松版型长裤",
+    wardrobe=buyershow.wardrobe_rule(CROPPED_TITLE), product_title=CROPPED_TITLE)
+check("通勤宽松版型长裤" not in cropped_prompt, "裤长：画像里的「长裤」不进入锁定段")
+check("通勤宽松版型裤装" in cropped_prompt, "裤长：改成中性「裤装」")
+check(buyershow.BOTTOM_LENGTH_LOCK_ZH in cropped_prompt, "裤长：以参考图裤脚位置为准")
+
+KNIT_VEST = "Basic House/百家好复古高领针织马甲女日常无袖开衫纽扣背心上衣"
+knit_vest_prompt = buyershow.build_prompt(
+    "bs-verify", "1109149513371", 2, "model", SCENE, "",
+    features_en="retro knit turtleneck vest, sleeveless", features_zh="复古针织高领马甲",
+    wardrobe=buyershow.wardrobe_rule(KNIT_VEST),
+    vest=buyershow.winter_vest(KNIT_VEST), product_title=KNIT_VEST)
+check("穿搭：马甲穿在最外层" in knit_vest_prompt, "针织马甲：走马甲叠穿规则")
+check("里面搭一件无图案的中性色长袖内搭" in knit_vest_prompt, "针织马甲：必须有长袖内搭")
+check(not any("搭在手臂" in row[0] for row in scene_planner.ACTIONS_MODEL),
+      "动作池：不再安排「把外套搭在手臂上」")
 
 print("\n=========== 空场景 ===========")
 try:

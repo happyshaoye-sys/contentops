@@ -21,12 +21,14 @@ VEST_TITLES = (
     "羊羔绒毛绒马甲女秋冬外穿宽松背心",
     "摇粒绒马甲女加厚保暖外穿坎肩",
     "灯芯绒棉马甲女冬季加绒外穿背心马夹",
+    # 2026-12-30 运营：针织马甲有内搭更好看，也按长袖内搭/叠穿处理（1109149513371）。
+    "针织背心女宽松无袖毛衣坎肩",
+    "Basic House/百家好复古高领针织马甲女日常无袖开衫纽扣背心上衣",
 )
 OTHER_TITLES = (
     "冰丝雪纺背心女夏季薄款清凉外穿",
     "无痕内衣女无钢圈文胸背心式打底",
     "西装马甲女春秋薄款职业马甲",
-    "针织背心女宽松无袖毛衣坎肩",
 )
 PLAIN_TOP = "半高领长袖打底针织衫女秋冬修身内搭"
 
@@ -81,6 +83,23 @@ class WardrobeRuleTest(unittest.TestCase):
                 rule = buyershow.wardrobe_rule(title)
                 self.assertIn("只搭一件简单的中性色内搭", rule)
                 self.assertNotIn("长袖内搭", rule)
+
+    def test_knit_vest_gets_long_sleeve_inner_layer(self):
+        """2026-12-30 运营 1109149513371：针织马甲有些图露胳膊，要求内搭长袖。"""
+        title = "Basic House/百家好复古高领针织马甲女日常无袖开衫纽扣背心上衣"
+        self.assertEqual(scene_planner.vest_kind(title), "winter")
+        rule = buyershow.wardrobe_rule(title)
+        self.assertIn("长袖内搭", rule)
+        self.assertIn("袖子要盖住所有可见手臂", rule)
+        prompt = buyershow.build_prompt(
+            "run-knit-vest", "1109149513371", 2, "model",
+            {"en": "By a shop window under soft overcast light, a woman lifts her eyes. "
+                   "A medium shot from the side captures the knit cardigan she is wearing.",
+             "zh": "橱窗前，侧向中景。"}, "",
+            features_en="retro knit turtleneck vest, sleeveless", features_zh="复古针织高领马甲",
+            wardrobe=rule, vest=buyershow.winter_vest(title), product_title=title)
+        self.assertIn("穿搭：马甲穿在最外层", prompt)
+        self.assertIn("长袖内搭", prompt)
 
 
 class PromptAssemblyTest(unittest.TestCase):

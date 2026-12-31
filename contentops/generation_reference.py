@@ -566,3 +566,51 @@ def choose_pair(paths):
                   if entry[0] not in (picked[0], (best[0] if best is not None else None))]
     return {"a": a, "b": b, "alternates": alternates[:4], "candidates": len(candidates),
             "anchor_color": [int(round(value)) for value in anchor], "reason": ""}
+
+
+# 2026-12-30：1104847693600（蓝色小羊毛衣）4 张背身图又把正面的小羊印到了后背。
+# 提示词已经写了「背面素面、正面图案不得出现在后背」，模型仍不遵守。
+# ORB 局部特征匹配：把成品与参考图 A 做同源几何匹配，若背身图能匹配出很多
+# 参考图上的正面图案（RANSAC 内点高），就是模型把正面图案复制到了后背。
+# 当前批次实测：正常背身图 2–39 个内点；把正面小羊印到后背的 4 张是 56–114 个。
+MOTIF_BACK_INLIERS = 45
+
+
+def motif_inliers(path, reference):
+    """成品与参考图 A 的同源特征内点数。只用于背身场景做「正面图案被复制到后背」的强校验。"""
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image, ImageOps
+
+        def load(value):
+            try:
+                target = Path(str(value))
+                if not target.is_file():
+                    return None
+                with Image.open(target) as source:
+                    return cv2.cvtColor(
+                        np.asarray(ImageOps.exif_transpose(source).convert("RGB")),
+                        cv2.COLOR_RGB2GRAY)
+            except (OSError, ValueError):
+                return None
+
+        image, other = load(path), load(reference)
+        if image is None or other is None:
+            return 0
+        orb = cv2.ORB_create(nfeatures=1000)
+        first, descriptors_a = orb.detectAndCompute(other, None)
+        second, descriptors_b = orb.detectAndCompute(image, None)
+        if descriptors_a is None or descriptors_b is None or len(second) < 4:
+            return 0
+        matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+        good = [match for match in matcher.match(descriptors_a, descriptors_b)
+                if match.distance < 50]
+        if len(good) < 4:
+            return 0
+        source = np.float32([first[match.queryIdx].pt for match in good]).reshape(-1, 1, 2)
+        target = np.float32([second[match.trainIdx].pt for match in good]).reshape(-1, 1, 2)
+        _homography, mask = cv2.findHomography(source, target, cv2.RANSAC, 5.0)
+        return int(mask.sum()) if mask is not None else 0
+    except Exception:  # noqa: BLE001 - 缺 cv2/坏图时不拦出图
+        return 0
