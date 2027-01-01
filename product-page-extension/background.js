@@ -1677,6 +1677,53 @@ async function runContentPublish(item, config, payload) {
     }).catch(() => [{result: {left: 0, top: 0}}]);
     const offset = offsetRaw?.result || {left: 0, top: 0};
 
+    /** 2026-12-31 光合夜间批次：46 条成功后，平台"淘宝甜橙内容电商Agent"促销浮层出现，
+     *  挡住上传区和添加商品按钮，后面 32 条全部报「点了上传区但没有弹出选文件框」。
+     *  提示词没出问题，是页面被浮层遮住；这里按浮层内独有的活动文案找到整个推广层，
+     *  隐藏后再做上传/加商品（不点"点击免费体验"，也不误伤编辑器表单）。 */
+    const dismissContentPromo = async () => {
+      try {
+        const results = await chrome.scripting.executeScript({
+          target: {tabId: workTabId, allFrames: true},
+          func: () => {
+            const promoText = /淘宝甜橙内容电商Agent|甜橙发节日好内容|瓜分千万流量池|点击免费体验/;
+            const formText = /发布视频|视频描述|添加商品|选择商品/;
+            const visible = (node) => {
+              if (!node) return false;
+              const rect = node.getBoundingClientRect();
+              const style = getComputedStyle(node);
+              return rect.width > 4 && rect.height > 4 && style.display !== "none"
+                && style.visibility !== "hidden" && Number(style.opacity) > 0;
+            };
+            const hits = [...document.querySelectorAll("body *")].filter((node) => {
+              if (!visible(node)) return false;
+              const text = (node.innerText || "").trim();
+              return Boolean(text) && text.length <= 3000 && promoText.test(text) && !formText.test(text);
+            });
+            const roots = new Set();
+            for (const hit of hits) {
+              let root = hit;
+              while (root.parentElement && root.parentElement !== document.body) {
+                const parent = root.parentElement;
+                const text = (parent.innerText || "").trim();
+                if (!text || text.length > 4000 || formText.test(text)) break;
+                root = parent;
+              }
+              if (root && root !== document.body && root !== document.documentElement) roots.add(root);
+            }
+            for (const root of roots) root.style.setProperty("display", "none", "important");
+            return {hidden: roots.size, matches: hits.length};
+          },
+        }).catch(() => []);
+        return (results || []).reduce((best, row) => {
+          const value = row?.result || {};
+          return Number(value.hidden || 0) > Number(best.hidden || 0) ? value : best;
+        }, {hidden: 0, matches: 0});
+      } catch {
+        return {hidden: 0, matches: 0};
+      }
+    };
+
     // debugger 已经在导航前 attach 过，这里只补 DOM 域和前台化
     await chrome.debugger.sendCommand(target, "DOM.enable").catch(() => {});
     await chrome.debugger.sendCommand(target, "Page.handleJavaScriptDialog", {accept: true}).catch(() => {});
@@ -2288,6 +2335,9 @@ async function runContentPublish(item, config, payload) {
 
       // 1) 视频：点上传区 → 拦下选文件框 → 塞本地 mp4 → 等转码/封面就绪
       if (form === "video") {
+        const promo = await dismissContentPromo();
+        if (promo.hidden) record("关闭平台促销浮层", true,
+          `已隐藏 ${promo.hidden} 个遮住上传区的平台活动浮层（命中文案 ${promo.matches} 处）`);
         const videoPath = String(payload.video_path || "");
         const spot = await runInFrame(() => {
           const visible = (node) => Boolean(node && node.getBoundingClientRect().width > 2);
@@ -2318,6 +2368,7 @@ async function runContentPublish(item, config, payload) {
           await new Promise((resolve) => setTimeout(resolve, 500));
           await clickAt(spot.x, spot.y);
           let params = await Promise.race([chooser, new Promise((resolve) => setTimeout(() => resolve(null), 5000))]);
+          let directInput = false;
           if (!params?.backendNodeId) {
             // 有的版本点上传区不弹选文件框，直接找隐藏的 file input 塞
             const injected = await chrome.scripting.executeScript({
@@ -2329,12 +2380,32 @@ async function runContentPublish(item, config, payload) {
                 return true;
               },
             }).catch(() => []);
-            void injected;
+            const marked = (injected || []).find((row) => row.result);
+            if (marked) {
+              // 2026-12-31：原来这里只是打了标记却没把文件真正塞进去，导致后续整批
+              // 「点了上传区但没有弹出选文件框」。改为在标记所在 frame 建隔离上下文，
+              // 取 input 的 objectId，再用 DOM.setFileInputFiles 直接写本地视频路径。
+              try {
+                const world = await chrome.debugger.sendCommand(target, "Page.createIsolatedWorld",
+                  {frameId: marked.frameId, worldName: "dsh-video-upload"});
+                const picked = await chrome.debugger.sendCommand(target, "Runtime.evaluate", {
+                  contextId: world.executionContextId, returnByValue: false,
+                  expression: 'document.querySelector(\'input[type="file"][data-dsh-video-input="1"]\')',
+                });
+                if (picked?.result?.objectId) {
+                  params = {objectId: picked.result.objectId};
+                  directInput = true;
+                }
+              } catch { /* 下面仍按失败记录，不阻断其它步骤留证据 */ }
+            }
           }
-          if (params?.backendNodeId) {
+          if (params?.backendNodeId || params?.objectId) {
+            const fileTarget = params.backendNodeId
+              ? {backendNodeId: params.backendNodeId} : {objectId: params.objectId};
             await chrome.debugger.sendCommand(target, "DOM.setFileInputFiles",
-              {files: [videoPath], backendNodeId: params.backendNodeId});
-            record("上传视频-选文件", true, `已塞入 ${videoPath.split("\\").pop()}（${spot.w}×${spot.h}）`);
+              {files: [videoPath], ...fileTarget});
+            record("上传视频-选文件", true,
+              `已塞入 ${videoPath.split("\\").pop()}（${directInput ? "直接写入隐藏 file input" : `${spot.w}×${spot.h}`}）`);
           } else {
             record("上传视频-选文件", false, "点了上传区但没有弹出选文件框");
           }
@@ -2714,6 +2785,9 @@ async function runContentPublish(item, config, payload) {
             w: Math.round(rect.width)};
         });
         if (spot) {
+          const promo = await dismissContentPromo();
+          if (promo.hidden) record("关闭平台促销浮层", true,
+            `已隐藏 ${promo.hidden} 个遮住「添加商品」的平台活动浮层`);
           await new Promise((resolve) => setTimeout(resolve, 700));
           await clickAt(spot.x, spot.y);
         }
