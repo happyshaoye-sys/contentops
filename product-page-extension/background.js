@@ -14511,8 +14511,11 @@ async function runGuangheWorkDelete(item, config, payload) {
         results.push({id: workId, ok: false, message: "没找到搜索框"});
         continue;
       }
+      // 输入框是受控组件，输入后要等 React 状态和防抖刷新再点搜索；
+      // 之前直接点，前 25 条全部搜不到，后面的才偶尔成功。
+      await wait(450);
       await clickSearch();
-      await wait(2400);
+      await wait(2600);
       const before = await readCard(workId);
       if (!before) {
         results.push({id: workId, ok: false, message: "搜索后没找到作品"});
@@ -14550,8 +14553,9 @@ async function runGuangheWorkDelete(item, config, payload) {
         await wait(1200);
       }
       await typeSearch(workId);
+      await wait(450);
       await clickSearch();
-      await wait(2200);
+      await wait(2400);
       const after = await readCard(workId);
       const gone = !after || /已删除|已下架/.test(after.status);
       results.push({id: workId, ok: gone, message: gone ? "已删除" : `仍可搜到（${after?.status || "未知"}）`});
