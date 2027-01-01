@@ -85,6 +85,19 @@ class VideoWorkIdTest(unittest.TestCase):
         self.assertEqual(info["work_id"], WORK)
         self.assertEqual(info["status"], "published")
 
+    def test_old_recapture_message_can_backfill_work_id(self):
+        """上线前更早的回采行没有回执结构，但 message 的「（作品 xxx）」里还有作品号。"""
+        old_work = "1234567890123456"
+        self.c.execute(
+            "UPDATE video_targets SET status='published', work_id='', message=?"
+            " WHERE video_id=? AND target='guanghe'",
+            (f"回采：审核通过（作品 {old_work}）", VIDEO))
+        self.c.execute("UPDATE rpa_queue SET result='{}' WHERE rpa_id=?", (RPA,))
+        videos.backfill_work_ids(self.c)
+        raw, info = self.target()
+        self.assertEqual(raw["work_id"], old_work)
+        self.assertEqual(info["work_id"], old_work)
+
 
 if __name__ == "__main__":
     unittest.main()

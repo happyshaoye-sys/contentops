@@ -90,6 +90,17 @@ def backfill_work_ids(connection):
                    AND COALESCE(json_extract(q.result,'$.facts.work_id'),'')<>'')""")
     except sqlite3.OperationalError:
         pass
+    # 更早的回采记录只在 message 里写「回采：审核通过（作品 xxx）」，没有队列回执可查；
+    # 能从文字里唯一解析出作品号时，也补进独立字段。
+    rows = connection.execute(
+        "SELECT video_id, message FROM video_targets WHERE target='guanghe'"
+        " AND COALESCE(work_id,'')='' AND message LIKE '%作品%'").fetchall()
+    for row in rows:
+        found = re.search(r"(?:光合作品|作品)\s*([0-9]{6,})", str(row["message"] or ""))
+        if found:
+            connection.execute(
+                "UPDATE video_targets SET work_id=? WHERE video_id=? AND target='guanghe'",
+                (found.group(1), row["video_id"]))
 
 
 BATCH_STATUS_GROUPS = {
