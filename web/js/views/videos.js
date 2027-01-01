@@ -31,11 +31,20 @@ function batchMarkup(info, current) {
   if (Number(unbatched.videos || 0) > 0) rows.push(unbatched);
   const selected = String(current || "");
   const progress = (row) => {
-    const parts = [`已完成 ${fmt.n(row.published || 0)}/${fmt.n(row.tasks || 0)}`];
-    if (row.active) parts.push(`进行中 ${fmt.n(row.active)}`);
-    if (row.review) parts.push(`待核对 ${fmt.n(row.review)}`);
-    if (row.failed) parts.push(`失败 ${fmt.n(row.failed)}`);
-    return parts.join(" · ");
+    // 一个视频登记时会带主图/搜推/光合三个坑位；飞轮批次实际只发其中部分坑位，
+    // 不能拿三坑位总和当分母（80 个视频显示成 240 个任务，看起来像扫了 240 条）。
+    const short = { main: "主图", soutui: "搜推", guanghe: "光合" };
+    const entries = Object.entries(row.targets || {});
+    const used = entries.filter(([, target]) => ["published", "failed", "active", "review"]
+      .some((key) => Number(target[key] || 0) > 0));
+    if (!used.length) return "未开始（三个坑位都尚未发布）";
+    return used.map(([key, target]) => {
+      const parts = [`${short[key] || target.label || key} 已完成${fmt.n(target.published || 0)}/${fmt.n(target.total || 0)}`];
+      if (target.active) parts.push(`进行中${fmt.n(target.active)}`);
+      if (target.review) parts.push(`待核对${fmt.n(target.review)}`);
+      if (target.failed) parts.push(`失败${fmt.n(target.failed)}`);
+      return parts.join(" · ");
+    }).join(" ｜ ");
   };
   const options = [`<option value="">全部批次</option>`]
     .concat(batches.map((row) => `<option value="${esc(row.batch_id)}"${
@@ -60,7 +69,7 @@ function batchMarkup(info, current) {
         { label: "来源", render: (row) => esc(BATCH_SOURCE_LABEL[row.source] || row.source || "—") },
         { label: "创建时间", render: (row) => esc(fmt.time(row.created_at)) },
         { label: "视频", render: (row) => fmt.n(row.videos || 0), align: "right" },
-        { label: "任务进度", render: (row) => `<span title="已提交/完成、进行中、待核对、失败">${progress(row)}</span>` },
+        { label: "任务进度", render: (row) => `<span title="只统计本批实际用到的发布坑位；未开始的三个坑位不计入分母">${progress(row)}</span>` },
         { label: "操作", render: (row) => `<button class="btn btn-sm" type="button"
           data-act="vs-batch-view" data-id="${esc(row.batch_id || "none")}">查看</button>` },
       ], rows, { empty: "还没有批次。跑一次视频飞轮或在下面导入本地视频后会自动建批。" })}
