@@ -528,6 +528,39 @@ def videos_sync_guanghe_state():
     return jsonify(ok=True, **state)
 
 
+@bp.post("/api/videos/guanghe/delete-rejected")
+def videos_guanghe_delete_rejected():
+    """一键删除已确认公域审核不通过的光合作品；只处理带作品 ID 的审核失败行。"""
+    from . import videos as videos_module
+
+    payload = json_payload() or {}
+    raw_ids = payload.get("video_ids")
+    video_ids = [str(item) for item in raw_ids] if isinstance(raw_ids, list) else None
+    with db.connect() as connection:
+        try:
+            result = videos_module.guanghe_delete_rejected(
+                connection, shop_id=str(payload.get("shop") or ""), video_ids=video_ids)
+        except Exception as error:  # noqa: BLE001
+            return jsonify(ok=False, error=f"删除排队失败：{str(error)[:160]}"), 500
+    if not result.get("rpa_id"):
+        return jsonify(ok=True, queued=False, **result)
+    engine.wake()
+    return jsonify(ok=True, queued=True, **result)
+
+
+@bp.get("/api/videos/guanghe/delete-rejected/state")
+def videos_guanghe_delete_state():
+    """查审核不通过作品的删除进度，并在完成时把 deleted 写回视频仓库。"""
+    from . import videos as videos_module
+
+    rpa_id = str(request.args.get("rpa_id") or "").strip()
+    if not rpa_id:
+        return jsonify(ok=False, error="缺少 rpa_id"), 400
+    with db.connect() as connection:
+        state = videos_module.guanghe_delete_state(connection, rpa_id)
+    return jsonify(ok=True, **state)
+
+
 _FUNNEL_POST_SQL = {
     "guanghe": "publish='published'",
     "soutui": "soutui_status='published'",
@@ -1873,10 +1906,12 @@ def videos_list():
             connection, int(request.args.get("limit") or 200), batch_id=batch_id or None)
         batches = videos_module.list_batches(connection)
         unbatched = videos_module.unbatched_summary(connection)
+        rejected = videos_module.guanghe_rejected_works(connection)
     return jsonify(ok=True, videos=items, targets=[
         {"key": key, "label": videos_module.TARGET_LABEL[key],
          "supported": videos_module.TARGET_SUPPORTED[key]} for key in videos_module.TARGETS],
-        batches=batches, unbatched=unbatched, batch_id=batch_id)
+        batches=batches, unbatched=unbatched, batch_id=batch_id,
+        rejected_count=len(rejected))
 
 
 @bp.post("/api/videos/local/match")

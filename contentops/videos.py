@@ -106,6 +106,7 @@ def backfill_work_ids(connection):
 BATCH_STATUS_GROUPS = {
     "published": {"done", "submitted", "published"},
     "failed": {"failed", "rejected"},
+    "deleted": {"deleted"},
     "active": {"queued", "running", "pending_attach", "waiting_review", "review",
                "occupied", "available", "full"},
 }
@@ -133,10 +134,10 @@ def create_batch(connection, *, shop_id="", name="", source="", note="", batch_i
 def _empty_batch_summary():
     return {
         "videos": 0, "tasks": 0, "published": 0, "failed": 0, "active": 0,
-        "review": 0, "idle": 0,
+        "review": 0, "deleted": 0, "idle": 0,
         "targets": {target: {"label": TARGET_LABEL[target], "total": 0, "counts": {},
                              "published": 0, "failed": 0, "active": 0,
-                             "review": 0, "idle": 0}
+                             "review": 0, "deleted": 0, "idle": 0}
                     for target in TARGETS},
     }
 
@@ -809,7 +810,9 @@ def _guanghe_work_items(connection, video_ids=None):
     rows = connection.execute(
         "SELECT t.video_id, t.rpa_id, t.work_id, q.result FROM video_targets t"
         " LEFT JOIN rpa_queue q ON q.rpa_id=t.rpa_id"
-        " WHERE t.target='guanghe' AND COALESCE(t.status,'')<>'published'").fetchall()
+        # 2026-12-31 运营：审核通过后状态还会变成「审核不通过」，不能把 published 排除在回采外；
+        # 只有已经删除的作品才不再回查。带 work_id 的都要能按选中重新回采。
+        " WHERE t.target='guanghe' AND COALESCE(t.status,'')<>'deleted'").fetchall()
     items = []
     wanted = {str(item) for item in (video_ids or []) if str(item)}
     for row in rows:
@@ -907,9 +910,11 @@ def guanghe_sync_state(connection, rpa_id, video_ids=None):
         if text is None:
             summary["missing"] += 1
             continue
-        if "不通过" in text:
+        if any(word in text for word in ("不通过", "未通过", "违规", "驳回")):
             new_status = "failed"
-        elif "通过" in text or "已发布" in text:
+        elif any(word in text for word in ("已删除", "已下架")):
+            new_status = "deleted"
+        elif "通过" in text or "已发布" in text or "发布成功" in text:
             new_status = "published"
         else:
             new_status = "submitted"
@@ -919,6 +924,98 @@ def guanghe_sync_state(connection, rpa_id, video_ids=None):
     connection.commit()
     summary["status"] = "done"
     summary["message"] = "回采完成"
+    return summary
+
+
+GUANGHE_REJECTED_WORDS = ("审核不通过", "未通过", "作品违规", "驳回")
+
+
+def guanghe_rejected_works(connection, video_ids=None):
+    """已经回采确认「审核不通过/违规」且有作品 ID 的光合视频（删除对象）。"""
+    ensure_tables(connection)
+    rows = connection.execute(
+        "SELECT t.video_id, t.work_id, t.message, t.updated_at, a.title, a.shop_id"
+        " FROM video_targets t JOIN video_assets a ON a.video_id=t.video_id"
+        " WHERE t.target='guanghe' AND COALESCE(t.work_id,'')<>''"
+        " AND t.status IN ('failed','rejected')").fetchall()
+    wanted = {str(item) for item in (video_ids or []) if str(item)}
+    out = []
+    for row in rows:
+        if wanted and str(row["video_id"]) not in wanted:
+            continue
+        if not any(word in str(row["message"] or "") for word in GUANGHE_REJECTED_WORDS):
+            continue
+        out.append(row)
+    return out
+
+
+def guanghe_delete_rejected(connection, shop_id="", video_ids=None):
+    """排队删除审核不通过的光合作品；只处理已回采确认不通过且有作品 ID 的行。"""
+    rows = guanghe_rejected_works(connection, video_ids)
+    if not rows:
+        return {"rpa_id": "", "works": 0, "videos": 0,
+                "message": "没有审核不通过且带回作品 ID 的光合视频需要删除"}
+    active = connection.execute(
+        "SELECT rpa_id FROM rpa_queue WHERE action='guanghe_work_delete'"
+        " AND status IN ('queued','claimed') ORDER BY created_at DESC LIMIT 1").fetchone()
+    if active is not None:
+        return {"rpa_id": active["rpa_id"], "works": len({row["work_id"] for row in rows}),
+                "videos": len(rows), "existing": True,
+                "message": "已有删除任务在执行，继续等待原任务结果"}
+    work_ids = list(dict.fromkeys(str(row["work_id"]) for row in rows))
+    shop = str(shop_id or "").strip() or str(rows[0]["shop_id"] or "").strip() or "local"
+    rpa_id = uuid4().hex
+    payload = {"module": "content", "shop_id": shop, "ids": work_ids,
+               "url": GUANGHE_WORKSPACE_URL, "mode": "delete_rejected"}
+    connection.execute(
+        "INSERT INTO rpa_queue VALUES (?, '', ?, 'guanghe_work_delete', ?, 'queued', NULL, '',"
+        " '{}', ?, ?)",
+        (rpa_id, shop, json.dumps(payload, ensure_ascii=False), db.now(), db.now()))
+    connection.commit()
+    return {"rpa_id": rpa_id, "works": len(work_ids), "videos": len(rows),
+            "message": f"已排队删除 {len(work_ids)} 个审核不通过的光合作品"}
+
+
+def apply_guanghe_delete_results(connection, result):
+    """把执行端「删除成功」的作品写回为 deleted；跳过/失败的保持原样。"""
+    facts = (result or {}).get("facts") if isinstance((result or {}).get("facts"), dict) else {}
+    results = facts.get("results") if isinstance(facts.get("results"), list) else []
+    summary = {"deleted": 0, "failed": 0, "skipped": 0}
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        work_id = str(item.get("id") or item.get("work_id") or "").strip()
+        if item.get("ok") is True and work_id:
+            for row in connection.execute(
+                    "SELECT video_id FROM video_targets WHERE target='guanghe' AND work_id=?",
+                    (work_id,)).fetchall():
+                set_target(connection, row["video_id"], "guanghe", "deleted", "",
+                           f"已删除审核不通过作品（作品 {work_id}）", work_id=work_id)
+                summary["deleted"] += 1
+        elif item.get("skipped"):
+            summary["skipped"] += 1
+        else:
+            summary["failed"] += 1
+    return summary
+
+
+def guanghe_delete_state(connection, rpa_id):
+    """查删除任务进度；完成后把删除结果写回（重复调用幂等）。"""
+    row = connection.execute(
+        "SELECT status, result FROM rpa_queue WHERE rpa_id=?", (str(rpa_id),)).fetchone()
+    if row is None:
+        return {"status": "missing", "message": "找不到这条删除任务"}
+    state = str(row["status"] or "")
+    if state not in ("done", "failed"):
+        return {"status": state or "queued", "message": "执行端处理中"}
+    try:
+        data = json.loads(row["result"] or "{}")
+    except ValueError:
+        data = {}
+    summary = apply_guanghe_delete_results(connection, data)
+    connection.commit()
+    summary["status"] = "done" if state == "done" and data.get("state") == "ok" else "failed"
+    summary["message"] = str(data.get("message") or "删除任务已结束")
     return summary
 
 

@@ -13,7 +13,7 @@ const STATUS_LABEL = {
   submitted: "已提交", published: "已发布", review: "待核对", occupied: "坑位已有视频", checked: "已自检",
   available: "可追加", full: "视频位已满", pending_attach: "待挂载",
   waiting_review: "等待千牛审核", rejected: "审核未通过",
-  failed: "失败", cancelled: "已取消", unsupported: "未接入",
+  failed: "失败", deleted: "已删除", cancelled: "已取消", unsupported: "未接入",
 };
 const statusChip = (status) => chip(
   ["done", "submitted", "published"].includes(status) ? "pass" : ["failed", "rejected"].includes(status) ? "err"
@@ -35,7 +35,7 @@ function batchMarkup(info, current) {
     // 不能拿三坑位总和当分母（80 个视频显示成 240 个任务，看起来像扫了 240 条）。
     const short = { main: "主图", soutui: "搜推", guanghe: "光合" };
     const entries = Object.entries(row.targets || {});
-    const used = entries.filter(([, target]) => ["published", "failed", "active", "review"]
+    const used = entries.filter(([, target]) => ["published", "failed", "active", "review", "deleted"]
       .some((key) => Number(target[key] || 0) > 0));
     if (!used.length) return "未开始（三个坑位都尚未发布）";
     return used.map(([key, target]) => {
@@ -43,6 +43,7 @@ function batchMarkup(info, current) {
       if (target.active) parts.push(`进行中${fmt.n(target.active)}`);
       if (target.review) parts.push(`待核对${fmt.n(target.review)}`);
       if (target.failed) parts.push(`失败${fmt.n(target.failed)}`);
+      if (target.deleted) parts.push(`已删除${fmt.n(target.deleted)}`);
       return parts.join(" · ");
     }).join(" ｜ ");
   };
@@ -139,6 +140,8 @@ export async function render(root, ctx) {
           <button class="btn btn-sm" data-act="vs-import">导入本地视频</button>
           <button class="btn btn-sm" data-act="vs-refresh">刷新</button>
           <button class="btn btn-sm" data-act="vs-sync-guanghe">回采光合状态</button>
+          ${Number(info.rejected_count || 0) ? `<button class="btn btn-sm" data-act="vs-delete-rejected"
+            title="只删除已回采确认公域审核不通过且带回作品 ID 的光合作品">删除审核不通过（${fmt.n(info.rejected_count)}）</button>` : ""}
           <button class="btn btn-primary btn-sm" data-act="vs-publish">一键发布勾选的坑位<span
             id="vs-pick-count"></span></button>
         </div>
@@ -344,6 +347,64 @@ export async function render(root, ctx) {
           }
         }
         toast("回采超时（执行端没在 3 分钟内回执），稍后刷新看结果", "warn");
+        await ctx.reload();
+      } finally {
+        view.busy = false;
+      }
+      return;
+    }
+    if (action === "vs-delete-rejected") {
+      const count = Number(info.rejected_count || 0);
+      if (!count) {
+        toast("当前没有已回采确认审核不通过、且带作品 ID 的光合视频", "warn");
+        return;
+      }
+      const accepted = await confirmAction(
+        `将删除 ${fmt.n(count)} 个光合「公域审核不通过」的作品。\n\n`
+        + "只处理已经回采确认审核不通过且有作品 ID 的作品；审核中、审核通过、"
+        + "没有作品 ID 的都不会动。删除后平台不再展示，这个动作不能撤回。要继续吗？",
+        { okText: `删除 ${fmt.n(count)} 个作品`, danger: true });
+      if (!accepted) return;
+      view.busy = true;
+      let started = null;
+      try {
+        started = await ws.videosDeleteRejected({
+          shop: (ctx.state && ctx.state.shop) || "",
+        });
+      } catch (error) {
+        view.busy = false;
+        toast(error.message || "删除排队失败", "err");
+        return;
+      }
+      if (!started || !started.queued) {
+        view.busy = false;
+        toast((started && started.message) || "没有可删除的审核不通过作品", "warn");
+        await ctx.reload();
+        return;
+      }
+      toast(started.message || `已排队删除 ${fmt.n(started.works || 0)} 个作品`, "ok");
+      try {
+        for (let attempt = 0; attempt < 96; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          let state = null;
+          try {
+            state = await ws.videosDeleteRejectedState(started.rpa_id);
+          } catch {
+            continue;
+          }
+          if (state && state.status === "done") {
+            toast(`删除完成：已删除 ${fmt.n(state.deleted || 0)}｜跳过 ${fmt.n(state.skipped || 0)}`
+              + `｜失败 ${fmt.n(state.failed || 0)}`, "ok");
+            await ctx.reload();
+            return;
+          }
+          if (state && state.status === "failed") {
+            toast(state.message || "删除失败", "err");
+            await ctx.reload();
+            return;
+          }
+        }
+        toast("删除任务还在执行，稍后刷新看结果", "warn");
         await ctx.reload();
       } finally {
         view.busy = false;

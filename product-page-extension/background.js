@@ -758,6 +758,10 @@ async function runItem(item) {
     await runGuangheWorkStatus(item, config, payload);
     return;
   }
+  if (item.action === "guanghe_work_delete") {
+    await runGuangheWorkDelete(item, config, payload);
+    return;
+  }
   if (item.action === "editor_reset") {
     await runEditorReset(item, config, payload);
     return;
@@ -14130,8 +14134,8 @@ async function runGuangheWorkStatus(item, config, payload) {
         },
       }).then((out) => Boolean(out?.[0]?.result)).catch(() => false);
       const readRow = async (workId) => chrome.scripting.executeScript({
-        target: {tabId}, args: [workId],
-        func: (want) => {
+        target: {tabId}, args: [workId, Boolean(payload.probe_actions)],
+        func: (want, probe) => {
           const textOf = (node) => (node && node.innerText ? node.innerText : "")
             .replace(/\s+/g, " ").trim();
           const STATUS = /(公域审核中|审核中|审核通过|已通过|审核不通过|未通过|发布成功|已发布|仅自己可见|已删除|已下架|草稿|审核异常)/;
@@ -14140,17 +14144,60 @@ async function runGuangheWorkStatus(item, config, payload) {
               const rect = node.getBoundingClientRect();
               return rect.width > 300 && rect.height > 60;
             })
-            .map((node) => textOf(node))
-            .filter((text) => text.includes(want) && /ID[:：]\s*\d{10,24}/.test(text));
+            .map((node) => ({node, text: textOf(node)}))
+            .filter((row) => row.text.includes(want) && /ID[:：]\s*\d{10,24}/.test(row.text));
           if (!all.length) return null;
           // 必须挑「同时含状态词」的那一层容器：作品行外层带审状态，内层只有标题+ID
-          const withStatus = all.filter((text) => STATUS.test(text));
+          const withStatus = all.filter((row) => STATUS.test(row.text));
           const pool = withStatus.length ? withStatus : all;
-          pool.sort((left, right) => left.length - right.length);
-          const text = pool[0];
-          const status = (text.match(STATUS) || [])[1] || "";
-          return {id: want, status, text: text.slice(0, 200),
-            hasStatus: Boolean(status)};
+          pool.sort((left, right) => left.text.length - right.text.length);
+          const chosen = pool[0];
+          const status = (chosen.text.match(STATUS) || [])[1] || "";
+          const result = {id: want, status, text: chosen.text.slice(0, 200), hasStatus: Boolean(status)};
+          if (probe) {
+            const actions = [];
+            let root = chosen.node;
+            for (let depth = 0; depth < 6 && root; depth += 1) {
+              for (const el of root.querySelectorAll("button, [role='button'], a, [aria-label], [title]")) {
+                const label = [textOf(el), el.getAttribute("aria-label") || "",
+                  el.getAttribute("title") || "", String(el.className || "").slice(0, 80)]
+                  .filter(Boolean).join(" | ");
+                if (!label) continue;
+                const rect = el.getBoundingClientRect();
+                actions.push({text: label.slice(0, 160), x: Math.round(rect.left + rect.width / 2),
+                  y: Math.round(rect.top + rect.height / 2), w: Math.round(rect.width),
+                  h: Math.round(rect.height), tag: String(el.tagName || "").toLowerCase(),
+                  visible: rect.width > 4 && rect.height > 4});
+              }
+              root = root.parentElement;
+            }
+            const seen = new Set();
+            result.controls = actions.filter((row) => {
+              const key = `${row.text}|${row.x}|${row.y}`;
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            }).slice(0, 40);
+            result.deleteCandidates = [...document.querySelectorAll("button, [role='button'], a, div, span")]
+              .filter((el) => /删除|更多|管理|操作/.test(
+                [textOf(el), el.getAttribute("aria-label") || "", el.getAttribute("title") || ""].join(" ")))
+              .map((el) => ({text: textOf(el).slice(0, 80),
+                aria: String(el.getAttribute("aria-label") || "").slice(0, 80),
+                title: String(el.getAttribute("title") || "").slice(0, 80),
+                cls: String(el.className || "").slice(0, 80)}))
+              .slice(0, 30);
+            result.leafActions = [...chosen.node.querySelectorAll("*")]
+              .filter((el) => el.children.length === 0
+                && /^(更多|删除|取消优化|编辑|数据|评论|推广|申诉)$/.test(textOf(el)))
+              .map((el) => {
+                const rect = el.getBoundingClientRect();
+                return {text: textOf(el), tag: String(el.tagName || "").toLowerCase(),
+                  cls: String(el.className || "").slice(0, 100),
+                  x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2),
+                  w: Math.round(rect.width), h: Math.round(rect.height)};
+              });
+          }
+          return result;
         },
       }).then((out) => out?.[0]?.result || null).catch(() => null);
       for (const workId of ids) {
@@ -14167,6 +14214,60 @@ async function runGuangheWorkStatus(item, config, payload) {
           rowsAll.push(row);
           record(`作品 ${workId}`, Boolean(row.status),
             `${row.status || "未读到状态"}｜${row.text.slice(0, 90)}`);
+          if (payload.probe_menu) {
+            // 调试：只打开「更多」菜单，不点删除。确认删除入口的 DOM/文案。
+            const spot = await chrome.scripting.executeScript({
+              target: {tabId}, args: [workId],
+              func: (want) => {
+                const textOf = (node) => (node && node.innerText ? node.innerText : "")
+                  .replace(/\s+/g, " ").trim();
+                const cards = [...document.querySelectorAll("div")].filter((node) => {
+                  const text = textOf(node);
+                  return text.includes(want) && text.length < 1000;
+                }).sort((left, right) => textOf(left).length - textOf(right).length);
+                for (const card of cards) {
+                  const more = [...card.querySelectorAll("div")].find((node) =>
+                    textOf(node) === "更多" && /PublishingAction_action/.test(String(node.className || "")));
+                  if (!more) continue;
+                  more.scrollIntoView({block: "center"});
+                  const rect = more.getBoundingClientRect();
+                  return {x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2)};
+                }
+                return null;
+              },
+            }).then((out) => out?.[0]?.result || null).catch(() => null);
+            if (spot) {
+              await chrome.debugger.sendCommand({tabId}, "Input.dispatchMouseEvent",
+                {type: "mouseMoved", x: spot.x, y: spot.y});
+              await new Promise((resolve) => setTimeout(resolve, 350));
+              await chrome.debugger.sendCommand({tabId}, "Input.dispatchMouseEvent",
+                {type: "mousePressed", x: spot.x, y: spot.y, button: "left", clickCount: 1});
+              await chrome.debugger.sendCommand({tabId}, "Input.dispatchMouseEvent",
+                {type: "mouseReleased", x: spot.x, y: spot.y, button: "left", clickCount: 1});
+              await new Promise((resolve) => setTimeout(resolve, 1200));
+              const menu = await chrome.scripting.executeScript({
+                target: {tabId},
+                func: () => {
+                  const textOf = (node) => (node && node.innerText ? node.innerText : "")
+                    .replace(/\s+/g, " ").trim();
+                  const visible = (node) => {
+                    const rect = node.getBoundingClientRect();
+                    return rect.width > 2 && rect.height > 2 && getComputedStyle(node).display !== "none";
+                  };
+                  const labels = [...document.querySelectorAll("body *")].filter((node) =>
+                    visible(node) && (node.children.length === 0 || /menuitem/.test(String(node.getAttribute("role") || ""))))
+                    .map((node) => ({text: textOf(node).slice(0, 60),
+                      cls: String(node.className || "").slice(0, 80),
+                      role: String(node.getAttribute("role") || "")}))
+                    .filter((item) => item.text && /删除|下架|申诉|隐藏|举报|取消优化|移除/.test(item.text));
+                  return [...new Map(labels.map((item) => [item.text + item.cls, item])).values()].slice(0, 30);
+                },
+              }).then((out) => out?.[0]?.result || []).catch(() => []);
+              record("更多菜单", menu.length > 0, JSON.stringify(menu).slice(0, 700));
+            } else {
+              record("更多菜单", false, "没找到作品行里的「更多」");
+            }
+          }
         } else {
           record(`作品 ${workId}`, false, "按 ID 搜索后没读到这一行");
         }
@@ -14237,6 +14338,241 @@ async function runGuangheWorkStatus(item, config, payload) {
     } catch (inner) { /* 忽略 */ }
   } finally {
     if (attached) {
+      try { await chrome.debugger.detach({tabId}); } catch (error) { /* 已断开 */ }
+    }
+  }
+}
+
+
+async function runGuangheWorkDelete(item, config, payload) {
+  /** 2026-12-31：批量删除光合「公域审核不通过」的作品。
+   *
+   * 只删：按作品 ID 搜到、页面状态明确是不通过/违规、且点了「更多 → 删除」成功的。
+   * 审核中/通过/找不到的都不动；删除前验证状态，删除后再按 ID 搜一次确认。
+   */
+  const url = String(payload.url || "https://creator.guanghe.taobao.com/page/workspace/tb");
+  const ids = [...new Set((Array.isArray(payload.ids) ? payload.ids : [])
+    .map((row) => String(row || "").trim()).filter((row) => /^\d{10,24}$/.test(row)))].slice(0, 100);
+  const steps = [];
+  const record = (name, ok, detail) => {
+    steps.push({name, ok: Boolean(ok), detail: String(detail || "").slice(0, 500)});
+  };
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  let tabId = 0;
+  let attached = false;
+  const results = [];
+  const onDialog = (source, method) => {
+    if (source.tabId === tabId && method === "Page.javascriptDialogOpening") {
+      chrome.debugger.sendCommand({tabId}, "Page.handleJavaScriptDialog", {accept: true}).catch(() => {});
+    }
+  };
+  try {
+    if (!ids.length) {
+      await report(config, item.rpa_id, {state: "failed", error_type: "no_work_id",
+        message: "没有可删除的作品 ID"});
+      return;
+    }
+    const tab = await ensureTab(url);
+    tabId = tab.id;
+    await waitForTab(tabId, 45000).catch(() => {});
+    await wait(3000);
+    try {
+      await chrome.debugger.attach({tabId}, "1.3");
+      attached = true;
+      chrome.debugger.onEvent.addListener(onDialog);
+      await chrome.debugger.sendCommand({tabId}, "Page.enable").catch(() => {});
+      await chrome.windows.update(tab.windowId, {focused: true}).catch(() => {});
+      await chrome.debugger.sendCommand({tabId}, "Page.bringToFront").catch(() => {});
+    } catch (error) {
+      record("调试通道", false, String(error.message || error).slice(0, 120));
+    }
+    const clickAt = async (point) => {
+      await chrome.debugger.sendCommand({tabId}, "Input.dispatchMouseEvent",
+        {type: "mouseMoved", x: point.x, y: point.y});
+      await wait(180);
+      await chrome.debugger.sendCommand({tabId}, "Input.dispatchMouseEvent",
+        {type: "mousePressed", x: point.x, y: point.y, button: "left", clickCount: 1});
+      await wait(70);
+      await chrome.debugger.sendCommand({tabId}, "Input.dispatchMouseEvent",
+        {type: "mouseReleased", x: point.x, y: point.y, button: "left", clickCount: 1});
+    };
+    const typeSearch = async (value) => chrome.scripting.executeScript({
+      target: {tabId}, args: [value],
+      func: (want) => {
+        const input = [...document.querySelectorAll("input")]
+          .find((node) => /作品ID|关键字|请输入/.test(node.getAttribute("placeholder") || ""));
+        if (!input) return false;
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        input.focus();
+        if (setter) setter.call(input, want); else input.value = want;
+        input.dispatchEvent(new Event("input", {bubbles: true}));
+        input.dispatchEvent(new Event("change", {bubbles: true}));
+        return true;
+      },
+    }).then((out) => Boolean(out?.[0]?.result)).catch(() => false);
+    const clickSearch = async () => chrome.scripting.executeScript({
+      target: {tabId},
+      func: () => {
+        const node = [...document.querySelectorAll("button, [role='button'], span, a")]
+          .filter((item) => {
+            const rect = item.getBoundingClientRect();
+            return rect.width > 10 && rect.height > 10;
+          })
+          .find((item) => /^搜索$/.test((item.innerText || "").trim()));
+        if (!node) return false;
+        node.click();
+        return true;
+      },
+    }).then((out) => Boolean(out?.[0]?.result)).catch(() => false);
+    const readCard = async (workId) => chrome.scripting.executeScript({
+      target: {tabId}, args: [workId],
+      func: (want) => {
+        const textOf = (node) => (node && node.innerText ? node.innerText : "")
+          .replace(/\s+/g, " ").trim();
+        const visible = (node) => {
+          const rect = node.getBoundingClientRect();
+          return rect.width > 2 && rect.height > 2 && getComputedStyle(node).display !== "none";
+        };
+        const STATUS = /(公域审核不通过|审核不通过|未通过|作品违规|公域审核通过|审核通过|公域审核中|审核中|已删除|已下架|发布成功|已发布)/;
+        const cards = [...document.querySelectorAll("div")].filter((node) => {
+          const text = textOf(node);
+          return text.includes(want) && /ID[:：]\s*\d{10,24}/.test(text) && text.length < 1500
+            && [...node.querySelectorAll("div")].some((el) => textOf(el) === "更多"
+              && /PublishingAction_action/.test(String(el.className || "")));
+        }).sort((left, right) => textOf(left).length - textOf(right).length);
+        const card = cards[0];
+        if (!card) return null;
+        const text = textOf(card);
+        const status = (text.match(STATUS) || [])[1] || "";
+        const more = [...card.querySelectorAll("div")].find((el) => textOf(el) === "更多"
+          && /PublishingAction_action/.test(String(el.className || "")) && visible(el));
+        let point = null;
+        if (more) {
+          more.scrollIntoView({block: "center"});
+          const rect = more.getBoundingClientRect();
+          point = {x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2)};
+        }
+        return {status, text: text.slice(0, 240), point};
+      },
+    }).then((out) => out?.[0]?.result || null).catch(() => null);
+    const menuDelete = async () => chrome.scripting.executeScript({
+      target: {tabId},
+      func: () => {
+        const textOf = (node) => (node && node.innerText ? node.innerText : "")
+          .replace(/\s+/g, " ").trim();
+        const visible = (node) => {
+          const rect = node.getBoundingClientRect();
+          return rect.width > 2 && rect.height > 2 && getComputedStyle(node).display !== "none";
+        };
+        const candidates = [...document.querySelectorAll("div, li, span, button")]
+          .filter((el) => textOf(el) === "删除" && visible(el)
+            && /PublishingAction_action/.test(String(el.className || "")))
+          .map((el) => {
+            const rect = el.getBoundingClientRect();
+            return {x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2)};
+          });
+        return candidates.length ? candidates[candidates.length - 1] : null;
+      },
+    }).then((out) => out?.[0]?.result || null).catch(() => null);
+    const confirmDelete = async () => chrome.scripting.executeScript({
+      target: {tabId},
+      func: () => {
+        const textOf = (node) => (node && node.innerText ? node.innerText : "")
+          .replace(/\s+/g, " ").trim();
+        const visible = (node) => {
+          const rect = node.getBoundingClientRect();
+          return rect.width > 2 && rect.height > 2 && getComputedStyle(node).display !== "none";
+        };
+        const scopes = [...document.querySelectorAll(
+          ".next-dialog, .next-dialog-wrapper, .next-message-box, [role='dialog'], .ant-modal")]
+          .filter(visible);
+        const fallback = scopes.length ? [] : [document.body];
+        for (const scope of [...scopes, ...fallback].reverse()) {
+          const buttons = [...scope.querySelectorAll("button, [role='button'], .next-btn, a")]
+            .filter(visible);
+          const nodes = [...buttons, ...scope.querySelectorAll("div, span")].filter(visible);
+          for (const label of ["确认删除", "确定删除", "删除作品", "删除", "确定", "确认"]) {
+            const node = buttons.find((el) => textOf(el) === label)
+              || nodes.find((el) => textOf(el) === label);
+            if (!node) continue;
+            const rect = node.getBoundingClientRect();
+            return {x: Math.round(rect.left + rect.width / 2),
+              y: Math.round(rect.top + rect.height / 2), text: label};
+          }
+        }
+        return null;
+      },
+    }).then((out) => out?.[0]?.result || null).catch(() => null);
+
+    for (const workId of ids) {
+      const typed = await typeSearch(workId);
+      if (!typed) {
+        record("搜索框", false, "没找到作品 ID 搜索框");
+        results.push({id: workId, ok: false, message: "没找到搜索框"});
+        continue;
+      }
+      await clickSearch();
+      await wait(2400);
+      const before = await readCard(workId);
+      if (!before) {
+        results.push({id: workId, ok: false, message: "搜索后没找到作品"});
+        record(`作品 ${workId}`, false, "搜索后没找到作品");
+        continue;
+      }
+      if (!/审核不通过|未通过|违规|驳回/.test(before.status)) {
+        results.push({id: workId, ok: false, skipped: true,
+          message: `当前状态为「${before.status || "未知"}」，不是审核不通过，跳过`});
+        record(`作品 ${workId}`, false, `状态「${before.status || "未知"}」不是审核不通过，跳过`);
+        continue;
+      }
+      if (!before.point) {
+        results.push({id: workId, ok: false, message: "没找到「更多」菜单"});
+        record(`作品 ${workId}`, false, "没找到「更多」菜单");
+        continue;
+      }
+      await clickAt(before.point);
+      await wait(800);
+      const remove = await menuDelete();
+      if (!remove) {
+        results.push({id: workId, ok: false, message: "「更多」菜单里没找到删除"});
+        record(`作品 ${workId}`, false, "「更多」菜单里没找到删除");
+        continue;
+      }
+      await clickAt(remove);
+      await wait(900);
+      const confirm = await confirmDelete();
+      if (confirm) {
+        await clickAt(confirm);
+        record("确认删除", true, `点击「${confirm.text}」`);
+        await wait(1800);
+      } else {
+        record("确认删除", true, "未弹确认框，按已点击删除继续核验");
+        await wait(1200);
+      }
+      await typeSearch(workId);
+      await clickSearch();
+      await wait(2200);
+      const after = await readCard(workId);
+      const gone = !after || /已删除|已下架/.test(after.status);
+      results.push({id: workId, ok: gone, message: gone ? "已删除" : `仍可搜到（${after?.status || "未知"}）`});
+      record(`作品 ${workId}`, gone, gone ? "已删除" : `仍可搜到（${after?.status || "未知"}）`);
+    }
+    const deleted = results.filter((row) => row.ok).length;
+    const skipped = results.filter((row) => row.skipped).length;
+    const failed = results.length - deleted - skipped;
+    await report(config, item.rpa_id, {
+      state: "ok", message: `删除审核不通过：成功 ${deleted}｜跳过 ${skipped}｜失败 ${failed}`,
+      facts: {url, results, steps},
+    });
+  } catch (error) {
+    try {
+      await report(config, item.rpa_id, {state: "failed", error_type: "work_delete_error",
+        message: `删除审核不通过作品出错：${String(error.message || error).slice(0, 180)}`,
+        facts: {results, steps}});
+    } catch (inner) { /* 忽略 */ }
+  } finally {
+    if (attached) {
+      try { chrome.debugger.onEvent.removeListener(onDialog); } catch (error) { /* 已断开 */ }
       try { await chrome.debugger.detach({tabId}); } catch (error) { /* 已断开 */ }
     }
   }

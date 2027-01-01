@@ -143,6 +143,8 @@ export const ws = {
   videosResetTarget: (body) => api.post("/api/videos/targets/reset", body),
   videosSyncGuanghe: (body) => api.post("/api/videos/sync-guanghe", body || {}),
   videosSyncGuangheState: (rpaId, videoIds) => api.get(`/api/videos/sync-guanghe/state?rpa_id=${encodeURIComponent(rpaId)}&video_ids=${encodeURIComponent((videoIds || []).join(","))}`),
+  videosDeleteRejected: (body) => api.post("/api/videos/guanghe/delete-rejected", body || {}),
+  videosDeleteRejectedState: (rpaId) => api.get(`/api/videos/guanghe/delete-rejected/state?rpa_id=${encodeURIComponent(rpaId)}`),
   // 把本地一批视频登记进视频仓库（product_id 由前端从文件名解析后传入）
   videosImport: (body) => api.post("/api/videos/local/import", body),
   // 按文件名里的款号匹配商品 ID（读 style_mappings；一对多时只给候选，不自动填）

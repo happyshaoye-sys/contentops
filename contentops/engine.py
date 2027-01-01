@@ -3067,6 +3067,21 @@ def finish_rpa(connection, rpa_id, result):
         return True, (f"读取完成：新增 {added} 条候选，已知 {updated} 条"
                       + (f"，{matched_trends} 个商机读到 {matched_items} 件可提报商品" if matched_trends else "")
                       + f"。{message}")[:220]
+    if row["action"] == "guanghe_work_delete":
+        from . import videos as videos_module
+
+        state = str((result or {}).get("state") or "failed")
+        connection.execute(
+            "UPDATE rpa_queue SET status=?, result=?, updated_at=? WHERE rpa_id=?",
+            ("done" if state == "ok" else "failed",
+             json.dumps(_trim_result(result), ensure_ascii=False)[:60000], db.now(), rpa_id))
+        summary = videos_module.apply_guanghe_delete_results(connection, result)
+        message = str((result or {}).get("message") or "删除任务已结束")
+        db.log(connection, row["shop_id"], "rpa", "视频仓库 · 删除审核不通过光合",
+               "成功" if state == "ok" else "失败",
+               detail=(f"删除 {summary['deleted']} 条｜跳过 {summary['skipped']} 条"
+                       f"｜失败 {summary['failed']} 条｜{message}")[:400])
+        return state == "ok", message[:220]
     item = dict(row)
     payload = json.loads(item["payload"] or "{}")
     # 主图视频第一段（传素材库）可能没有任务号：不能走「找不到对应任务」那条路，
