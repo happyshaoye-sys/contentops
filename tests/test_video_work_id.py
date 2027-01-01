@@ -47,13 +47,17 @@ class VideoWorkIdTest(unittest.TestCase):
         self.assertEqual(info["work_id"], WORK)
         self.assertEqual(info["status"], "published")
         self.assertIn(WORK, info["message"])
+        self.assertTrue(raw["published_at"], "发布成功时记录首次发布时间")
+        self.assertEqual(info["published_at"], raw["published_at"])
 
     def test_retry_clears_old_work_id(self):
-        self.c.execute("UPDATE video_targets SET work_id=?, status='failed' WHERE video_id=?"
+        self.c.execute("UPDATE video_targets SET work_id=?, status='failed',"
+                       " published_at='2026-12-31T15:00:00+00:00' WHERE video_id=?"
                        " AND target='guanghe'", (WORK, VIDEO))
         videos.set_target(self.c, VIDEO, "guanghe", "queued", rpa_id="rpa-new", message="重新排队")
         raw, _info = self.target()
         self.assertEqual(raw["work_id"], "", "重新发布前先清空旧作品 ID，避免挂错号")
+        self.assertEqual(raw["published_at"], "", "重新发布前清空旧发布时间")
 
     def test_old_receipts_backfill_work_id(self):
         # 模拟上线前的历史行：只有队列回执里的 facts.work_id 和文字 message，独立字段为空
@@ -63,10 +67,12 @@ class VideoWorkIdTest(unittest.TestCase):
         self.c.execute(
             "UPDATE rpa_queue SET result=? WHERE rpa_id=?",
             (json.dumps({"state": "submitted", "facts": {"submitted": True, "work_id": WORK}}), RPA))
+        self.c.execute("UPDATE rpa_queue SET status='done' WHERE rpa_id=?", (RPA,))
         videos.backfill_work_ids(self.c)
         raw, info = self.target()
         self.assertEqual(raw["work_id"], WORK)
         self.assertEqual(info["work_id"], WORK)
+        self.assertTrue(raw["published_at"], "历史已发布行从原发布队列的完成时间补首次发布时间")
 
     def test_buyershow_video_target_also_gets_publish_result(self):
         """图文飞轮生成的视频走买家秀分支，视频仓库坑位也必须回写作品 ID（2026-12-31）。"""

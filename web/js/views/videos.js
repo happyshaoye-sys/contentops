@@ -223,7 +223,18 @@ export async function render(root, ctx) {
         })),
         {
           label: "时间",
-          render: (row) => `<span class="dim">${esc(fmt.time(row.created_at))}</span>`,
+          render: (row) => {
+            const gh = (row.targets || {}).guanghe || {};
+            const published = gh.published_at || "";
+            const recent = gh.work_id ? gh.updated_at : "";
+            // 2026-12-31：旧视频重试成功后，入库时间仍是原日期（如 12/29），
+            // 光合发布时间却是今天。两个时间分开显示，避免把入库日当成发布日。
+            if (published) return `<div>光合发布 ${esc(fmt.time(published))}</div>
+              <div class="hint">入库 ${esc(fmt.time(row.created_at))}</div>`;
+            if (recent) return `<div>最近状态 ${esc(fmt.time(recent))}</div>
+              <div class="hint">入库 ${esc(fmt.time(row.created_at))}</div>`;
+            return `<span class="dim">入库 ${esc(fmt.time(row.created_at))}</span>`;
+          },
         },
       ], shownVideos, { onEmpty: guangheFilter ? "没有符合该光合状态的视频。" : "暂无视频，可从上方扫描并导入。" })}
     </div>

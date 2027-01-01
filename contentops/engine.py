@@ -2546,10 +2546,10 @@ def finish_content_publish(connection, row, result):
                 "SELECT video_id FROM video_targets WHERE target='guanghe' AND rpa_id=?",
                 (row["rpa_id"],)).fetchall():
             connection.execute(
-                "UPDATE video_targets SET status=?, message=?, work_id=?, updated_at=?"
+                "UPDATE video_targets SET status=?, message=?, work_id=?, published_at=?, updated_at=?"
                 " WHERE video_id=? AND target='guanghe'",
                 ("published" if published else "failed", receipt_text[:300],
-                 work_id if published else "", db.now(),
+                 work_id if published else "", db.now() if published else "", db.now(),
                  target["video_id"]))
             video_flywheel.mark_published(connection, target["video_id"], published, receipt_text)
     db.log(connection, row["shop_id"], "rpa",

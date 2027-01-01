@@ -52,6 +52,7 @@ def ensure_tables(connection):
         CREATE TABLE IF NOT EXISTS video_targets (
             video_id TEXT, target TEXT, status TEXT DEFAULT '', rpa_id TEXT DEFAULT '',
             message TEXT DEFAULT '', updated_at TEXT, work_id TEXT DEFAULT '',
+            published_at TEXT DEFAULT '',
             PRIMARY KEY (video_id, target)
         );
         CREATE TABLE IF NOT EXISTS video_batches (
@@ -75,6 +76,8 @@ def ensure_tables(connection):
     target_columns = {row["name"] for row in connection.execute("PRAGMA table_info(video_targets)")}
     if "work_id" not in target_columns:
         connection.execute("ALTER TABLE video_targets ADD COLUMN work_id TEXT DEFAULT ''")
+    if "published_at" not in target_columns:
+        connection.execute("ALTER TABLE video_targets ADD COLUMN published_at TEXT DEFAULT ''")
 
 
 def backfill_work_ids(connection):
@@ -101,6 +104,18 @@ def backfill_work_ids(connection):
             connection.execute(
                 "UPDATE video_targets SET work_id=? WHERE video_id=? AND target='guanghe'",
                 (found.group(1), row["video_id"]))
+    # 历史光合发布时间：原发布任务队列的完成时间就是平台回执写入时间；
+    # 该列只在首次发布成功时写，回采/审核状态变化不会再动它。
+    try:
+        connection.execute(
+            """UPDATE video_targets SET published_at = COALESCE((
+                   SELECT q.updated_at FROM rpa_queue q WHERE q.rpa_id=video_targets.rpa_id), '')
+               WHERE target='guanghe' AND status='published'
+                 AND COALESCE(published_at,'')='' AND COALESCE(rpa_id,'')<>''
+                 AND EXISTS (SELECT 1 FROM rpa_queue q WHERE q.rpa_id=video_targets.rpa_id
+                   AND q.status='done')""")
+    except sqlite3.OperationalError:
+        pass
 
 
 BATCH_STATUS_GROUPS = {
@@ -236,14 +251,26 @@ def register(connection, *, path, run_id="", product_id="", idx=0, archive_dir="
     return vid
 
 
-def set_target(connection, video_id, target, status, rpa_id="", message="", work_id=""):
+def set_target(connection, video_id, target, status, rpa_id="", message="", work_id="",
+               published_at=None):
+    if published_at is None and str(status) in ("queued", "idle"):
+        # 重新排队/退回重试意味着之前的发布记录失效，首次发布时间也必须清空。
+        published_at = ""
+    existing = connection.execute(
+        "SELECT published_at FROM video_targets WHERE video_id=? AND target=?",
+        (video_id, target)).fetchone()
+    # None = 保留原发布时间（回采状态变化不能改首次发布时间）；"" = 重试/重新排队前清空。
+    keep_published = (str(existing["published_at"] or "") if existing is not None else ""
+                      ) if published_at is None else str(published_at or "")
     connection.execute(
-        "INSERT INTO video_targets (video_id, target, status, rpa_id, message, updated_at, work_id)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(video_id, target) DO UPDATE SET"
+        "INSERT INTO video_targets (video_id, target, status, rpa_id, message, updated_at,"
+        " work_id, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(video_id, target) DO UPDATE SET"
         " status=excluded.status, rpa_id=excluded.rpa_id, message=excluded.message,"
-        " updated_at=excluded.updated_at, work_id=excluded.work_id",
+        " updated_at=excluded.updated_at, work_id=excluded.work_id,"
+        " published_at=excluded.published_at",
         (video_id, target, status, rpa_id or "", str(message or "")[:300], db.now(),
-         str(work_id or "").strip()))
+         str(work_id or "").strip(), keep_published))
 
 
 def _json_object(value):
@@ -371,6 +398,7 @@ def _target_info(row):
     return {
         "status": status, "rpa_id": row["rpa_id"], "message": message,
         "work_id": work_id,
+        "published_at": str(row["published_at"] or ""),
         "updated_at": row["updated_at"], "supported": TARGET_SUPPORTED.get(target, False),
         "label": TARGET_LABEL.get(target, ""), "can_publish": status in RETRYABLE_TARGETS,
         "next_review_at": next_review_at,
@@ -793,10 +821,12 @@ def publish(connection, video_id, targets, link_product_id="", dry_run=False):
                     resume_uploaded=resume_uploaded, **evidence)
                 error = None
         if not rpa_id:
-            set_target(connection, video_id, target, "failed", message=str(error or "排队失败"))
+            set_target(connection, video_id, target, "failed", message=str(error or "排队失败"),
+                       published_at="")
             skipped.append({"target": target, "reason": str(error or "排队失败")})
             continue
-        set_target(connection, video_id, target, "queued", rpa_id=rpa_id, message="已排队")
+        set_target(connection, video_id, target, "queued", rpa_id=rpa_id, message="已排队",
+                   published_at="")
         queued.append({"target": target, "rpa_id": rpa_id})
     return {"queued": queued, "skipped": skipped}
 
@@ -878,7 +908,7 @@ def reset_target(connection, video_id, target, *, note=""):
     asset = connection.execute("SELECT product_id, shop_id FROM video_assets WHERE video_id=?",
                                (str(video_id),)).fetchone()
     set_target(connection, str(video_id), target, "idle", rpa_id="",
-               message=str(note or "运营已核实未发布，可重新发布")[:300])
+               message=str(note or "运营已核实未发布，可重新发布")[:300], published_at="")
     db.log(connection, str((asset["shop_id"] if asset else "") or const.DEFAULT_SHOP),
            "local", "视频仓库 · 退回待核对坑位", "成功",
            detail=f"{video_id} / {TARGET_LABEL.get(target, target)}｜原状态：{info['status']}")

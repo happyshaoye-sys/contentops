@@ -20,7 +20,7 @@ class GuangheAuditTest(unittest.TestCase):
         videos.register(self.c, video_id=VIDEO, path="/tmp/audit.mp4", product_id="1104290645454",
                         shop_id=SHOP, source="video_flywheel", title="秋风一起就穿它，这件棉服")
         videos.set_target(self.c, VIDEO, "guanghe", "published", message=f"光合作品 {WORK}",
-                          work_id=WORK)
+                          work_id=WORK, published_at="2027-01-01T02:03:28+00:00")
 
     def test_published_work_is_still_eligible_for_recapture(self):
         rows = videos._guanghe_work_items(self.c)
@@ -38,6 +38,8 @@ class GuangheAuditTest(unittest.TestCase):
                              (VIDEO,)).fetchone()
         self.assertEqual(row["status"], "failed")
         self.assertEqual(row["work_id"], WORK)
+        self.assertEqual(row["published_at"], "2027-01-01T02:03:28+00:00",
+                         "审核状态变了，也不能覆盖最初的发布时间")
         self.assertIn("审核不通过", row["message"])
         self.assertEqual([item["video_id"] for item in videos.guanghe_rejected_works(self.c, [VIDEO])],
                          [VIDEO])
