@@ -14042,6 +14042,29 @@ async function runStyleCodeFetch(item, config, payload) {
 }
 
 
+async function clearGuangheWorkFilters(tabId) {
+  /** 作品管理页会记住日期/审核状态筛选；不先清掉，旧作品按 ID 也搜不到
+   *  （2027-01-01 实测：12/11、12/17 的审核不通过作品全部搜不到，近期作品能搜到）。 */
+  return chrome.scripting.executeScript({
+    target: {tabId},
+    func: () => {
+      const textOf = (node) => (node && node.innerText ? node.innerText : "")
+        .replace(/\s+/g, " ").trim();
+      const visible = (node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.width > 2 && rect.height > 2 && getComputedStyle(node).display !== "none";
+      };
+      const node = [...document.querySelectorAll("a, button, span, div")]
+        .filter((el) => visible(el) && /^(清除条件|重置|清空筛选)$/.test(textOf(el)))
+        .sort((left, right) => textOf(left).length - textOf(right).length)[0];
+      if (!node) return "";
+      node.click();
+      return textOf(node);
+    },
+  }).then((out) => String(out?.[0]?.result || "")).catch(() => "");
+}
+
+
 async function runGuangheWorkStatus(item, config, payload) {
   /** 回采「我的作品」列表：把每条作品的 ID / 标题 / 状态读回来，供中台回写。
    *
@@ -14102,6 +14125,11 @@ async function runGuangheWorkStatus(item, config, payload) {
       },
     }).then((out) => out?.[0]?.result || {works: []}).catch(() => ({works: []}));
     // ① 有作品 ID 就逐个用「搜索」定位（最快最准，不受分页/排序影响）
+    const cleared = await clearGuangheWorkFilters(tabId);
+    if (cleared) {
+      record("清除作品筛选", true, `已点「${cleared}」，避免旧作品被日期/状态筛选挡住`);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
     const ids = (Array.isArray(payload.ids) ? payload.ids : []).map((row) => String(row || "").trim())
       .filter((row) => /^\d{10,24}$/.test(row)).slice(0, 60);
     if (ids.length) {
@@ -14385,6 +14413,11 @@ async function runGuangheWorkDelete(item, config, payload) {
       await chrome.debugger.sendCommand({tabId}, "Page.bringToFront").catch(() => {});
     } catch (error) {
       record("调试通道", false, String(error.message || error).slice(0, 120));
+    }
+    const cleared = await clearGuangheWorkFilters(tabId);
+    if (cleared) {
+      record("清除作品筛选", true, `已点「${cleared}」，避免旧作品被日期/状态筛选挡住`);
+      await wait(1000);
     }
     const clickAt = async (point) => {
       await chrome.debugger.sendCommand({tabId}, "Input.dispatchMouseEvent",
