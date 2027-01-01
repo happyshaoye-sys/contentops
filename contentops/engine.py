@@ -3079,7 +3079,8 @@ def finish_rpa(connection, rpa_id, result):
         message = str((result or {}).get("message") or "删除任务已结束")
         db.log(connection, row["shop_id"], "rpa", "视频仓库 · 删除审核不通过光合",
                "成功" if state == "ok" else "失败",
-               detail=(f"删除 {summary['deleted']} 条｜跳过 {summary['skipped']} 条"
+               detail=(f"删除 {summary['deleted']} 条｜平台已无 {summary['missing']} 条"
+                       f"｜跳过 {summary['skipped']} 条"
                        f"｜失败 {summary['failed']} 条｜{message}")[:400])
         return state == "ok", message[:220]
     item = dict(row)

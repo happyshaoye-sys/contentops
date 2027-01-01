@@ -13,7 +13,7 @@ const STATUS_LABEL = {
   submitted: "已提交", published: "已发布", review: "待核对", occupied: "坑位已有视频", checked: "已自检",
   available: "可追加", full: "视频位已满", pending_attach: "待挂载",
   waiting_review: "等待千牛审核", rejected: "审核未通过",
-  failed: "失败", deleted: "已删除", cancelled: "已取消", unsupported: "未接入",
+  failed: "失败", deleted: "已删除", gone: "平台已无", cancelled: "已取消", unsupported: "未接入",
 };
 const statusChip = (status) => chip(
   ["done", "submitted", "published"].includes(status) ? "pass" : ["failed", "rejected"].includes(status) ? "err"
@@ -35,7 +35,7 @@ function batchMarkup(info, current) {
     // 不能拿三坑位总和当分母（80 个视频显示成 240 个任务，看起来像扫了 240 条）。
     const short = { main: "主图", soutui: "搜推", guanghe: "光合" };
     const entries = Object.entries(row.targets || {});
-    const used = entries.filter(([, target]) => ["published", "failed", "active", "review", "deleted"]
+    const used = entries.filter(([, target]) => ["published", "failed", "active", "review", "deleted", "gone"]
       .some((key) => Number(target[key] || 0) > 0));
     if (!used.length) return "未开始（三个坑位都尚未发布）";
     return used.map(([key, target]) => {
@@ -44,6 +44,7 @@ function batchMarkup(info, current) {
       if (target.review) parts.push(`待核对${fmt.n(target.review)}`);
       if (target.failed) parts.push(`失败${fmt.n(target.failed)}`);
       if (target.deleted) parts.push(`已删除${fmt.n(target.deleted)}`);
+      if (target.gone) parts.push(`平台已无${fmt.n(target.gone)}`);
       return parts.join(" · ");
     }).join(" ｜ ");
   };
@@ -404,8 +405,8 @@ export async function render(root, ctx) {
             continue;
           }
           if (state && state.status === "done") {
-            toast(`删除完成：已删除 ${fmt.n(state.deleted || 0)}｜跳过 ${fmt.n(state.skipped || 0)}`
-              + `｜失败 ${fmt.n(state.failed || 0)}`, "ok");
+            toast(`删除完成：已删除 ${fmt.n(state.deleted || 0)}｜平台已无 ${fmt.n(state.missing || 0)}`
+              + `｜跳过 ${fmt.n(state.skipped || 0)}｜失败 ${fmt.n(state.failed || 0)}`, "ok");
             await ctx.reload();
             return;
           }

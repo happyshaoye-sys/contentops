@@ -122,6 +122,7 @@ BATCH_STATUS_GROUPS = {
     "published": {"done", "submitted", "published"},
     "failed": {"failed", "rejected"},
     "deleted": {"deleted"},
+    "gone": {"gone"},
     "active": {"queued", "running", "pending_attach", "waiting_review", "review",
                "occupied", "available", "full"},
 }
@@ -149,10 +150,10 @@ def create_batch(connection, *, shop_id="", name="", source="", note="", batch_i
 def _empty_batch_summary():
     return {
         "videos": 0, "tasks": 0, "published": 0, "failed": 0, "active": 0,
-        "review": 0, "deleted": 0, "idle": 0,
+        "review": 0, "deleted": 0, "gone": 0, "idle": 0,
         "targets": {target: {"label": TARGET_LABEL[target], "total": 0, "counts": {},
                              "published": 0, "failed": 0, "active": 0,
-                             "review": 0, "deleted": 0, "idle": 0}
+                             "review": 0, "deleted": 0, "gone": 0, "idle": 0}
                     for target in TARGETS},
     }
 
@@ -1010,7 +1011,7 @@ def apply_guanghe_delete_results(connection, result):
     """把执行端「删除成功」的作品写回为 deleted；跳过/失败的保持原样。"""
     facts = (result or {}).get("facts") if isinstance((result or {}).get("facts"), dict) else {}
     results = facts.get("results") if isinstance(facts.get("results"), list) else []
-    summary = {"deleted": 0, "failed": 0, "skipped": 0}
+    summary = {"deleted": 0, "missing": 0, "failed": 0, "skipped": 0}
     for item in results:
         if not isinstance(item, dict):
             continue
@@ -1022,6 +1023,17 @@ def apply_guanghe_delete_results(connection, result):
                 set_target(connection, row["video_id"], "guanghe", "deleted", "",
                            f"已删除审核不通过作品（作品 {work_id}）", work_id=work_id)
                 summary["deleted"] += 1
+        elif work_id and (item.get("missing") is True
+                          or any(word in str(item.get("message") or "")
+                                 for word in ("没找到作品", "找不到作品", "作品不存在"))):
+            # 连续多次搜索都确认平台没有这个作品（旧任务没有 missing 字段，兼容按文字识别），
+            # 标成 gone，别再把已经不在的作品长期堆在「审核不通过」里反复删。
+            for row in connection.execute(
+                    "SELECT video_id FROM video_targets WHERE target='guanghe' AND work_id=?",
+                    (work_id,)).fetchall():
+                set_target(connection, row["video_id"], "guanghe", "gone", "",
+                           f"平台已搜不到该作品，标记为平台已无（作品 {work_id}）", work_id=work_id)
+                summary["missing"] += 1
         elif item.get("skipped"):
             summary["skipped"] += 1
         else:

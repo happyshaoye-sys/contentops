@@ -92,6 +92,33 @@ class GuangheAuditTest(unittest.TestCase):
                              " AND target='guanghe'", (VIDEO,)).fetchone()
         self.assertEqual((row["status"], row["work_id"]), ("deleted", WORK))
 
+    def test_repeatedly_missing_work_is_marked_gone_and_stops_counting(self):
+        """2027-01-01：平台已搜不到的旧审核失败作品要退出待删清单，不能永远卡在 25 条。"""
+        self.c.execute(
+            "UPDATE video_targets SET status='failed', message=? WHERE video_id=?"
+            " AND target='guanghe'", (f"回采：审核不通过（作品 {WORK}）", VIDEO))
+        self.assertEqual(len(videos.guanghe_rejected_works(self.c)), 1)
+        summary = videos.apply_guanghe_delete_results(self.c, {
+            "facts": {"results": [{"id": WORK, "ok": False, "missing": True,
+                                    "message": "搜索后没找到作品"}]},
+        })
+        row = self.c.execute("SELECT status, work_id FROM video_targets WHERE video_id=?"
+                             " AND target='guanghe'", (VIDEO,)).fetchone()
+        self.assertEqual(summary["missing"], 1)
+        self.assertEqual((row["status"], row["work_id"]), ("gone", WORK))
+        self.assertEqual(videos.guanghe_rejected_works(self.c), [])
+
+    def test_old_delete_result_without_missing_flag_is_also_cleared(self):
+        """兼容之前已跑完的删除任务：旧结果没有 missing 字段，只写了「搜索后没找到作品」。"""
+        self.c.execute(
+            "UPDATE video_targets SET status='failed', message=? WHERE video_id=?"
+            " AND target='guanghe'", (f"回采：审核不通过（作品 {WORK}）", VIDEO))
+        summary = videos.apply_guanghe_delete_results(self.c, {
+            "facts": {"results": [{"id": WORK, "ok": False, "message": "搜索后没找到作品"}]},
+        })
+        self.assertEqual(summary["missing"], 1)
+        self.assertEqual(videos.guanghe_rejected_works(self.c), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14551,7 +14551,7 @@ async function runGuangheWorkDelete(item, config, payload) {
       await wait(2600);
       const before = await readCard(workId);
       if (!before) {
-        results.push({id: workId, ok: false, message: "搜索后没找到作品"});
+        results.push({id: workId, ok: false, missing: true, message: "搜索后没找到作品"});
         record(`作品 ${workId}`, false, "搜索后没找到作品");
         continue;
       }
@@ -14595,10 +14595,11 @@ async function runGuangheWorkDelete(item, config, payload) {
       record(`作品 ${workId}`, gone, gone ? "已删除" : `仍可搜到（${after?.status || "未知"}）`);
     }
     const deleted = results.filter((row) => row.ok).length;
+    const missing = results.filter((row) => row.missing).length;
     const skipped = results.filter((row) => row.skipped).length;
-    const failed = results.length - deleted - skipped;
+    const failed = results.length - deleted - skipped - missing;
     await report(config, item.rpa_id, {
-      state: "ok", message: `删除审核不通过：成功 ${deleted}｜跳过 ${skipped}｜失败 ${failed}`,
+      state: "ok", message: `删除审核不通过：成功 ${deleted}｜平台已无 ${missing}｜跳过 ${skipped}｜失败 ${failed}`,
       facts: {url, results, steps},
     });
   } catch (error) {
