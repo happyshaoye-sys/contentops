@@ -51,7 +51,7 @@ def ensure_tables(connection):
         );
         CREATE TABLE IF NOT EXISTS video_targets (
             video_id TEXT, target TEXT, status TEXT DEFAULT '', rpa_id TEXT DEFAULT '',
-            message TEXT DEFAULT '', updated_at TEXT,
+            message TEXT DEFAULT '', updated_at TEXT, work_id TEXT DEFAULT '',
             PRIMARY KEY (video_id, target)
         );
         CREATE TABLE IF NOT EXISTS video_batches (
@@ -72,6 +72,24 @@ def ensure_tables(connection):
         if name not in columns:
             connection.execute(f"ALTER TABLE video_assets ADD COLUMN {name} {definition}")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_video_assets_batch ON video_assets (batch_id)")
+    target_columns = {row["name"] for row in connection.execute("PRAGMA table_info(video_targets)")}
+    if "work_id" not in target_columns:
+        connection.execute("ALTER TABLE video_targets ADD COLUMN work_id TEXT DEFAULT ''")
+
+
+def backfill_work_ids(connection):
+    """历史行补齐作品 ID：只在独立读写调用里跑，不能塞进 ensure_tables（发布事务内会撞锁）。"""
+    try:
+        connection.execute(
+            """UPDATE video_targets SET work_id = COALESCE((
+                   SELECT TRIM(CAST(json_extract(q.result, '$.facts.work_id') AS TEXT))
+                   FROM rpa_queue q WHERE q.rpa_id=video_targets.rpa_id), '')
+               WHERE target='guanghe' AND COALESCE(work_id,'')='' AND COALESCE(rpa_id,'')<>''
+                 AND EXISTS (SELECT 1 FROM rpa_queue q WHERE q.rpa_id=video_targets.rpa_id
+                   AND json_valid(q.result)
+                   AND COALESCE(json_extract(q.result,'$.facts.work_id'),'')<>'')""")
+    except sqlite3.OperationalError:
+        pass
 
 
 BATCH_STATUS_GROUPS = {
@@ -206,13 +224,14 @@ def register(connection, *, path, run_id="", product_id="", idx=0, archive_dir="
     return vid
 
 
-def set_target(connection, video_id, target, status, rpa_id="", message=""):
+def set_target(connection, video_id, target, status, rpa_id="", message="", work_id=""):
     connection.execute(
-        "INSERT INTO video_targets (video_id, target, status, rpa_id, message, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(video_id, target) DO UPDATE SET"
+        "INSERT INTO video_targets (video_id, target, status, rpa_id, message, updated_at, work_id)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(video_id, target) DO UPDATE SET"
         " status=excluded.status, rpa_id=excluded.rpa_id, message=excluded.message,"
-        " updated_at=excluded.updated_at",
-        (video_id, target, status, rpa_id or "", str(message or "")[:300], db.now()))
+        " updated_at=excluded.updated_at, work_id=excluded.work_id",
+        (video_id, target, status, rpa_id or "", str(message or "")[:300], db.now(),
+         str(work_id or "").strip()))
 
 
 def _json_object(value):
@@ -270,6 +289,12 @@ def _target_info(row):
     queue_status = row["queue_status"]
     payload = _json_object(row["payload"])
     receipt = _json_object(row["receipt"])
+    work_id = str(row["work_id"] or "").strip()
+    facts = receipt.get("facts") if isinstance(receipt.get("facts"), dict) else {}
+    work_id = work_id or str(facts.get("work_id") or "").strip()
+    if not work_id:
+        found = re.search(r"光合作品\s*([0-9]{6,})", str(message or ""))
+        work_id = found.group(1) if found else ""
     resume_uploaded = target == "main" and payload.get("resume_uploaded") is True
     # 续传有时效：超过 MAIN_VIDEO_RESUME_HOURS 就不再按旧素材找，改为重新上传
     resume_fresh = True
@@ -323,12 +348,17 @@ def _target_info(row):
     # （视频发布后回执只有「已提交」，真实状态要靠 sync_video_guanghe.py 回采写入）
     if str(row["status"] or "") == "published":
         status = "published"
-        message = message or "已发布（回采确认）"
+        message = (f"光合作品 {work_id}" if work_id
+                   else (message or "已发布（回采确认）"))
+    elif status == "submitted" and work_id:
+        # 发布回执已拿到作品 ID，状态说明直接给作品号，不再把整段调试步骤摆到列表里
+        message = f"光合作品 {work_id}"
     # 2026-12-24 用户要看「发光合用的标题」：就是那条发布任务里实际带出去的标题
     task_block = payload.get("task") if isinstance(payload.get("task"), dict) else {}
     submitted_title = str(payload.get("title") or task_block.get("title") or "")[:60]
     return {
         "status": status, "rpa_id": row["rpa_id"], "message": message,
+        "work_id": work_id,
         "updated_at": row["updated_at"], "supported": TARGET_SUPPORTED.get(target, False),
         "label": TARGET_LABEL.get(target, ""), "can_publish": status in RETRYABLE_TARGETS,
         "next_review_at": next_review_at,
@@ -766,7 +796,7 @@ GUANGHE_WORKSPACE_URL = "https://creator.guanghe.taobao.com/page/workspace/tb"
 def _guanghe_work_items(connection, video_ids=None):
     """找出「光合视频」里还没确认发布、但回执里带作品 ID 的坑位。"""
     rows = connection.execute(
-        "SELECT t.video_id, t.rpa_id, q.result FROM video_targets t"
+        "SELECT t.video_id, t.rpa_id, t.work_id, q.result FROM video_targets t"
         " LEFT JOIN rpa_queue q ON q.rpa_id=t.rpa_id"
         " WHERE t.target='guanghe' AND COALESCE(t.status,'')<>'published'").fetchall()
     items = []
@@ -779,7 +809,7 @@ def _guanghe_work_items(connection, video_ids=None):
         except ValueError:
             continue
         facts = receipt.get("facts") if isinstance(receipt.get("facts"), dict) else {}
-        work_id = str(facts.get("work_id") or "")
+        work_id = str(row["work_id"] or "") or str(facts.get("work_id") or "")
         if work_id:
             items.append({"video_id": row["video_id"], "work_id": work_id})
     return items
@@ -874,7 +904,7 @@ def guanghe_sync_state(connection, rpa_id, video_ids=None):
             new_status = "submitted"
         summary[new_status] += 1
         set_target(connection, item["video_id"], "guanghe", new_status, "",
-                   f"回采：{text}（作品 {item['work_id']}）")
+                   f"回采：{text}（作品 {item['work_id']}）", work_id=item["work_id"])
     connection.commit()
     summary["status"] = "done"
     summary["message"] = "回采完成"

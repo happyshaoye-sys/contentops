@@ -199,7 +199,10 @@ export async function render(root, ctx) {
               <input type="checkbox" data-vs-target="1" data-id="${esc(row.video_id)}"
                 data-target="${esc(target.key)}" ${why ? "disabled" : ""} />
               ${statusChip(state.status)}
-            </label>${state.message ? `<div class="hint" title="${esc(state.message)}">${esc(String(state.message).slice(0, 64))}</div>` : ""}
+            </label>
+            ${state.work_id ? `<div class="hint" title="回写的光合作品 ID">作品ID
+              <span class="mono">${esc(state.work_id)}</span></div>` : ""}
+            ${state.message ? `<div class="hint" title="${esc(state.message)}">${esc(String(state.message).slice(0, 64))}</div>` : ""}
             ${state.status === "waiting_review" && state.next_review_at ? `<div class="hint">下次检查 ${esc(fmt.time(state.next_review_at))}</div>` : ""}
             ${state.status === "review" ? `<button class="btn btn-sm" type="button" data-act="vs-reset-target"
               data-id="${esc(row.video_id)}" data-target="${esc(target.key)}"

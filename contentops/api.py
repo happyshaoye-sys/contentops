@@ -1867,6 +1867,7 @@ def videos_list():
     from . import videos as videos_module
     with db.connect() as connection:
         videos_module.sync_from_posts(connection)
+        videos_module.backfill_work_ids(connection)
         batch_id = str(request.args.get("batch_id") or "").strip()
         items = videos_module.list_videos(
             connection, int(request.args.get("limit") or 200), batch_id=batch_id or None)
